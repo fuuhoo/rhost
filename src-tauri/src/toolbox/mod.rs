@@ -35,6 +35,10 @@ pub(crate) const SUDO_INCORRECT: &str = "SUDO_PASSWORD_INCORRECT";
 
 /// 只读列举超时：慢主机上 ss/ps/docker 三段也要留余量
 const LIST_TIMEOUT: Duration = Duration::from_secs(12);
+/// Docker 列表超时：脚本要连跑 ps / images / network inspect / volume inspect /
+/// 逐容器 inspect（挂载段）。容器上百、卷两位数时单在远端就要 6s 以上，
+/// 共用 LIST_TIMEOUT 会把排在最后的挂载段整段掐掉（`timed_out: true`）。
+const DOCKER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 防火墙变更超时：firewall-cmd --reload 与 systemctl 启停较慢
 const ACTION_TIMEOUT: Duration = Duration::from_secs(20);
 /// 容器日志读取超时：大行数 + 慢磁盘留余量
@@ -590,6 +594,8 @@ pub struct DockerResult {
     pub elevated: bool,
     pub docker_version: Option<String>,
     pub compose_version: Option<String>,
+    /// false 表示挂载段因超时截断，空挂载不代表没有挂载
+    pub mounts_complete: bool,
     pub containers: Vec<docker::ContainerRow>,
     pub images: Vec<docker::ImageRow>,
     pub networks: Vec<docker::NetworkRow>,
@@ -610,7 +616,7 @@ pub async fn toolbox_docker_list(
         &session_id,
         &script,
         sudo_password.as_deref(),
-        LIST_TIMEOUT,
+        DOCKER_LIST_TIMEOUT,
     )
     .await?;
     let parsed = docker::parse_list(&exec.out.output).map_err(|e| {
@@ -634,6 +640,7 @@ pub async fn toolbox_docker_list(
         elevated: exec.elevated || parsed.uid == Some(0),
         docker_version: parsed.docker_version,
         compose_version: parsed.compose_version,
+        mounts_complete: parsed.mounts_complete,
         containers: parsed.containers,
         images: parsed.images,
         networks: parsed.networks,
@@ -648,6 +655,7 @@ pub async fn toolbox_docker_list(
         Some(serde_json::json!({
             "containers": result.containers.len(),
             "running": result.containers.iter().filter(|c| c.state == "running").count(),
+            "mounts": result.containers.iter().map(|c| c.mounts.len()).sum::<usize>(),
             "images": result.images.len(),
             "networks": result.networks.len(),
             "volumes": result.volumes.len(),
@@ -656,6 +664,7 @@ pub async fn toolbox_docker_list(
             "elevated": result.elevated,
             "elapsed_ms": started.elapsed().as_millis() as u64,
             "timed_out": exec.out.timed_out,
+            "mounts_complete": result.mounts_complete,
         })),
     );
     Ok(result)

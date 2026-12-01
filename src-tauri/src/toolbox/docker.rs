@@ -8,6 +8,8 @@
 //! 操作目标（容器名 / ID、镜像引用）、远端文件路径与 daemon.json 里的字段
 //! 均先经白名单校验，再由后端重建 shell 脚本，前端文本不直接拼进命令。
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use serde_json::json;
 
@@ -75,13 +77,15 @@ fn permission_case() -> String {
     )
 }
 
-/// 列表脚本：先确认 CLI 与 daemon 可用，再输出容器 / 镜像 / 网络 / 数据卷四段。
+/// 列表脚本：先确认 CLI 与 daemon 可用，再输出容器 / 镜像 / 网络 / 数据卷 / 挂载五段。
 ///
 /// `--no-trunc` 保留完整 ID 供操作；`\t` 分隔，状态、端口、创建时间里的
 /// 空格不会打乱列。daemon 不可用时区分权限不足与未启动，前者交给提权重试。
 /// 容器状态由 `Status` 文本推导：19.03 等旧版 `docker ps` 模板没有 `.State` 字段。
 /// 网络用 `docker network inspect` 的 JSON：一次拿齐驱动、IPAM 与已连接容器；
 /// 数据卷同样用 `docker volume inspect`，拿到驱动、挂载点与创建时间。
+/// 挂载单独走 `docker inspect --format`：`ps` 模板里的 `.Mounts` 在旧版 daemon
+/// 上不一定存在，模板解析失败会拖垮整段容器列表，单独一段失败只丢挂载。
 pub(super) fn build_list_script() -> String {
     format!(
         r#"{prelude}echo '@@DIAG@@'
@@ -118,6 +122,11 @@ vol_names=$("$DOCKER" volume ls -q 2>/dev/null)
 if [ -n "$vol_names" ]; then
   "$DOCKER" volume inspect $vol_names 2>&1
 fi
+echo '@@MOUNTS@@'
+cids=$("$DOCKER" ps -aq --no-trunc 2>/dev/null)
+if [ -n "$cids" ]; then
+  "$DOCKER" inspect --format '{{{{.Id}}}} @@MOUNT@@ {{{{json .Mounts}}}}' $cids 2>/dev/null
+fi
 echo '@@END@@'
 "#,
         prelude = prelude(),
@@ -137,6 +146,21 @@ pub struct ContainerRow {
     pub status: String,
     pub ports: String,
     pub created: String,
+    /// 挂载目录，按容器内目标路径排序；读取失败时为空
+    pub mounts: Vec<MountRow>,
+}
+
+/// 容器挂载：bind / volume / tmpfs 等。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountRow {
+    /// Docker 的挂载类型：bind / volume / tmpfs / npipe / cluster
+    pub kind: String,
+    /// bind 为宿主机路径，volume 为卷名，tmpfs 为空
+    pub source: String,
+    /// 容器内路径
+    pub destination: String,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -191,6 +215,8 @@ pub(super) struct DockerList {
     pub docker_version: Option<String>,
     /// Docker Compose 版本（v2 插件或独立的 docker-compose）
     pub compose_version: Option<String>,
+    /// 挂载段是否读到脚本结尾：超时截断时为 false，此时空挂载不代表容器没有挂载
+    pub mounts_complete: bool,
     pub containers: Vec<ContainerRow>,
     pub images: Vec<ImageRow>,
     pub networks: Vec<NetworkRow>,
@@ -224,6 +250,7 @@ pub(super) fn parse_list(output: &str) -> Result<DockerList, String> {
     let mut images_out = String::new();
     let mut networks_out = String::new();
     let mut volumes_out = String::new();
+    let mut mounts_out = String::new();
     let mut section = "";
     for line in output.lines() {
         match line.trim_end() {
@@ -245,6 +272,10 @@ pub(super) fn parse_list(output: &str) -> Result<DockerList, String> {
             }
             "@@VOLUMES@@" => {
                 section = "volumes";
+                continue;
+            }
+            "@@MOUNTS@@" => {
+                section = "mounts";
                 continue;
             }
             "@@END@@" => {
@@ -279,16 +310,26 @@ pub(super) fn parse_list(output: &str) -> Result<DockerList, String> {
                 volumes_out.push_str(line);
                 volumes_out.push('\n');
             }
+            "mounts" => {
+                mounts_out.push_str(line);
+                mounts_out.push('\n');
+            }
             _ => {}
         }
     }
 
-    let containers = parse_containers(&containers_out);
+    let mut containers = parse_containers(&containers_out);
     if containers.is_empty() && has_content(&containers_out) {
         return Err(format!(
             "无法解析 docker 容器列表：{}",
             one_line(&containers_out)
         ));
+    }
+    let mounts = parse_mounts(&mounts_out);
+    for row in containers.iter_mut() {
+        if let Some(items) = mounts.get(&row.id) {
+            row.mounts = items.clone();
+        }
     }
     let images = parse_images(&images_out);
     if images.is_empty() && has_content(&images_out) {
@@ -303,6 +344,7 @@ pub(super) fn parse_list(output: &str) -> Result<DockerList, String> {
         uid,
         docker_version,
         compose_version,
+        mounts_complete: output.contains("@@END@@"),
         containers,
         images,
         networks,
@@ -354,9 +396,75 @@ fn parse_containers(text: &str) -> Vec<ContainerRow> {
                 status: status.to_string(),
                 ports: ports.to_string(),
                 created: created.to_string(),
+                mounts: Vec::new(),
             })
         })
         .collect()
+}
+
+/// 解析 `docker inspect --format '{{.Id}} @@MOUNT@@ {{json .Mounts}}'` 的输出。
+///
+/// 单行缺标记或 JSON 不合法只跳过该容器的挂载，不影响容器 / 镜像等其它段；
+/// 旧版 daemon 不支持 `.Mounts` 时整段为空，列表照常显示。
+fn parse_mounts(text: &str) -> HashMap<String, Vec<MountRow>> {
+    let mut out: HashMap<String, Vec<MountRow>> = HashMap::new();
+    for line in text.lines() {
+        let Some((id, payload)) = line.split_once(" @@MOUNT@@ ") else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload.trim()) else {
+            continue;
+        };
+        let Some(items) = value.as_array() else {
+            continue;
+        };
+        let mut rows: Vec<MountRow> = items.iter().filter_map(mount_row).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_by(|a, b| a.destination.cmp(&b.destination));
+        out.insert(id.to_string(), rows);
+    }
+    out
+}
+
+fn mount_row(value: &serde_json::Value) -> Option<MountRow> {
+    let destination = value
+        .get("Destination")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
+    let kind = value
+        .get("Type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 数据卷展示卷名比宿主机上的 _data 目录更可读；缺失时退回 Source
+    let source = match kind.as_str() {
+        "volume" => value
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .or_else(|| value.get("Source").and_then(|v| v.as_str())),
+        _ => value.get("Source").and_then(|v| v.as_str()),
+    }
+    .unwrap_or("")
+    .trim()
+    .to_string();
+    Some(MountRow {
+        kind,
+        source,
+        destination: destination.to_string(),
+        read_only: value
+            .get("RW")
+            .and_then(|v| v.as_bool())
+            .map(|rw| !rw)
+            .unwrap_or(false),
+    })
 }
 
 /// 从 `docker ps` 的 Status 文本推导状态（旧版模板没有 `.State`）。
@@ -1767,6 +1875,10 @@ sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\t<none>\
 [{\"Name\":\"bridge\",\"Id\":\"f1f1f1f1f1f1\",\"Scope\":\"local\",\"Driver\":\"bridge\",\"EnableIPv6\":false,\"Internal\":false,\"IPAM\":{\"Config\":[{\"Subnet\":\"172.17.0.0/16\",\"Gateway\":\"172.17.0.1\"}]},\"Containers\":{\"c1ffffff\":{\"Name\":\"web-1\",\"IPv4Address\":\"172.17.0.2/16\"}}}]
 @@VOLUMES@@
 [{\"CreatedAt\":\"2026-10-01T08:00:00+08:00\",\"Driver\":\"local\",\"Labels\":null,\"Mountpoint\":\"/var/lib/docker/volumes/app-data/_data\",\"Name\":\"app-data\",\"Options\":null,\"Scope\":\"local\"},{\"CreatedAt\":\"2026-10-02T09:30:00+08:00\",\"Driver\":\"local\",\"Mountpoint\":\"/var/lib/docker/volumes/pgdata/_data\",\"Name\":\"pgdata\",\"Scope\":\"local\"}]
+@@MOUNTS@@
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa @@MOUNT@@ [{\"Type\":\"bind\",\"Source\":\"/srv/www\",\"Destination\":\"/usr/share/nginx/html\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"rprivate\"},{\"Type\":\"volume\",\"Name\":\"app-data\",\"Source\":\"/var/lib/docker/volumes/app-data/_data\",\"Destination\":\"/var/log/app\",\"Driver\":\"local\",\"Mode\":\"z\",\"RW\":false,\"Propagation\":\"\"}]
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb @@MOUNT@@ [{\"Type\":\"tmpfs\",\"Source\":\"\",\"Destination\":\"/tmp/app\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"}]
+not-a-mount-line
 @@END@@
 ";
 
@@ -1816,6 +1928,50 @@ sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\t<none>\
         assert_eq!(container_state("Dead"), "dead");
         assert_eq!(container_state("Removal In Progress"), "removing");
         assert_eq!(container_state(""), "unknown");
+    }
+
+    #[test]
+    fn parses_container_mounts() {
+        let list = parse_list(SAMPLE).unwrap();
+        let web = &list.containers[0];
+        assert_eq!(web.mounts.len(), 2);
+        assert_eq!(web.mounts[0].kind, "bind");
+        assert_eq!(web.mounts[0].source, "/srv/www");
+        assert_eq!(web.mounts[0].destination, "/usr/share/nginx/html");
+        assert!(!web.mounts[0].read_only);
+        assert_eq!(web.mounts[1].kind, "volume");
+        assert_eq!(web.mounts[1].source, "app-data");
+        assert_eq!(web.mounts[1].destination, "/var/log/app");
+        assert!(web.mounts[1].read_only);
+        let pg = &list.containers[1];
+        assert_eq!(pg.mounts.len(), 1);
+        assert_eq!(pg.mounts[0].kind, "tmpfs");
+        assert_eq!(pg.mounts[0].source, "");
+        assert_eq!(pg.mounts[0].destination, "/tmp/app");
+
+        // 单行损坏只丢该条，不影响其它容器与整个列表
+        let broken = "@@DIAG@@\n@@CONTAINERS@@\n\
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tweb-1\tnginx:latest\tUp 3 days\t\t2026-11-01 09:00:00 +0800 CST\n\
+            @@MOUNTS@@\n\
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa @@MOUNT@@ not-json\n\
+            bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb @@MOUNT@@ [{\"Type\":\"bind\",\"Source\":\"/data\",\"Destination\":\"/data\",\"RW\":true}]\n\
+            @@END@@\n";
+        let list = parse_list(broken).unwrap();
+        assert!(list.containers[0].mounts.is_empty());
+        assert_eq!(list.containers.len(), 1);
+        assert!(list.mounts_complete);
+    }
+
+    #[test]
+    fn truncated_output_marks_mounts_incomplete() {
+        // 模拟挂载段被超时掐断：没有 @@END@@，前面的段仍可用
+        let cut = "@@DIAG@@\nUID=0\n@@CONTAINERS@@\n\
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tweb-1\tnginx:latest\tUp 3 days\t\t2026-11-01 09:00:00 +0800 CST\n\
+            @@IMAGES@@\n@@NETWORKS@@\n@@VOLUMES@@\n@@MOUNTS@@\n";
+        let list = parse_list(cut).unwrap();
+        assert!(!list.mounts_complete);
+        assert_eq!(list.containers.len(), 1);
+        assert!(list.containers[0].mounts.is_empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { showToolbox } from '../../lib/uiBus'
 import { cachedSudo, forgetSudo, rememberSudo } from '../../lib/toolboxSudo'
@@ -65,6 +65,15 @@ interface PubkeyDeployResult {
   added: boolean
 }
 
+interface ContainerMount {
+  /** bind / volume / tmpfs / npipe / cluster */
+  kind: string
+  /** bind 为宿主机路径，volume 为卷名，tmpfs 为空 */
+  source: string
+  destination: string
+  readOnly: boolean
+}
+
 interface DockerContainer {
   id: string
   name: string
@@ -73,6 +82,7 @@ interface DockerContainer {
   status: string
   ports: string
   created: string
+  mounts: ContainerMount[]
 }
 
 interface DockerImage {
@@ -112,6 +122,8 @@ interface DockerListResult {
   elevated: boolean
   dockerVersion: string | null
   composeVersion: string | null
+  /** false 表示挂载段被超时截断，空挂载不代表没有挂载 */
+  mountsComplete: boolean
   containers: DockerContainer[]
   images: DockerImage[]
   networks: DockerNetwork[]
@@ -370,6 +382,31 @@ const dockerNetworks = computed(() => docker.value?.networks ?? [])
 const dockerVolumes = computed(() => docker.value?.volumes ?? [])
 const netCreate = ref<{ name: string, driver: string, subnet: string, gateway: string } | null>(null)
 const volCreate = ref<{ name: string, driver: string } | null>(null)
+/** 容器详情弹窗：只存 ID，列表刷新后内容跟着更新，容器被删则自动关闭 */
+const detailContainerId = ref<string | null>(null)
+const detailContainer = computed(
+  () => dockerContainers.value.find(c => c.id === detailContainerId.value) ?? null,
+)
+
+function openContainerDetail(c: DockerContainer) {
+  detailContainerId.value = c.id
+}
+
+function closeContainerDetail() {
+  detailContainerId.value = null
+}
+
+const MOUNT_KINDS: Record<string, string> = {
+  bind: '绑定',
+  volume: '数据卷',
+  tmpfs: 'tmpfs',
+  npipe: '管道',
+  cluster: '集群',
+}
+
+function mountKindLabel(kind: string): string {
+  return MOUNT_KINDS[kind] ?? (kind || '挂载')
+}
 
 /** 悬空镜像没有标签，用镜像 ID 作为删除目标 */
 function imageRef(img: DockerImage): string {
@@ -405,7 +442,10 @@ const filteredContainers = computed(() => {
       }
     }
     if (!q) return true
-    return [c.name, c.image, dockerStateLabel(c.state), c.state, c.status, c.ports, c.id].some(v =>
+    return [
+      c.name, c.image, dockerStateLabel(c.state), c.state, c.status, c.ports, c.id,
+      ...(c.mounts ?? []).flatMap(m => [m.source, m.destination]),
+    ].some(v =>
       v.toLowerCase().includes(q),
     )
   })
@@ -710,45 +750,137 @@ const logsTail = ref(200)
 const logsTimestamps = ref(false)
 const logsBusy = ref(false)
 const logsCopied = ref(false)
+const logsQuery = ref('')
+const logsFollow = ref(false)
 const LOG_TAIL_OPTIONS = [100, 200, 500, 1000, 2000, 5000]
+const LOGS_FOLLOW_INTERVAL_MS = 3000
 
-async function loadDockerLogs() {
+const logsLines = computed(() => {
+  const out = logs.value?.output ?? ''
+  if (!out) return [] as string[]
+  const arr = out.split('\n')
+  if (arr.length && arr[arr.length - 1] === '') arr.pop()
+  return arr
+})
+
+/** 空格分隔的关键词全部命中才显示；`!词` 表示排除含该词的行（grep -v 语义） */
+const logsTerms = computed(() => logsQuery.value.trim().toLowerCase().split(/\s+/).filter(Boolean))
+
+const logsFiltered = computed(() => {
+  const terms = logsTerms.value
+  if (!terms.length) return logsLines.value
+  const hits = terms.filter(t => !t.startsWith('!'))
+  const excludes = terms.filter(t => t.startsWith('!')).map(t => t.slice(1)).filter(Boolean)
+  return logsLines.value.filter(line => {
+    const low = line.toLowerCase()
+    return hits.every(t => low.includes(t)) && !excludes.some(t => low.includes(t))
+  })
+})
+
+const logsFilteredText = computed(() => logsFiltered.value.join('\n'))
+
+const logsDisplay = computed(() => {
+  if (!logs.value) return ''
+  if (logsFiltered.value.length) return logsFilteredText.value
+  return logsTerms.value.length ? '（没有匹配筛选条件的日志）' : '（无输出）'
+})
+
+const logsCountLabel = computed(() => {
+  if (!logs.value) return ''
+  const total = logsLines.value.length
+  const shown = logsFiltered.value.length
+  return shown === total ? `共 ${total} 行` : `命中 ${shown} / ${total} 行`
+})
+
+/* 贴底跟随：视图本就贴底时才自动滚到最新，回看历史不被打断 */
+const logsEl = ref<HTMLElement | null>(null)
+const logsAtBottom = ref(true)
+function onLogsScroll() {
+  const el = logsEl.value
+  if (!el) return
+  logsAtBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+}
+watch(logsFiltered, async () => {
+  if (!logsAtBottom.value) return
+  await nextTick()
+  const el = logsEl.value
+  if (el) el.scrollTop = el.scrollHeight
+})
+
+async function loadDockerLogs(silent = false) {
   const sid = backendId.value
   const target = dockerLogs.value
   if (!sid || !target) return
-  logsBusy.value = true
-  logsCopied.value = false
-  error.value = ''
+  if (!silent) {
+    logsBusy.value = true
+    logsCopied.value = false
+    error.value = ''
+  }
   try {
-    logs.value = await runElevated(pw => invoke<DockerLogsResult>('toolbox_docker_logs', {
+    const run = (pw?: string) => invoke<DockerLogsResult>('toolbox_docker_logs', {
       sessionId: sid,
       container: target.container,
       tail: logsTail.value,
       timestamps: logsTimestamps.value,
       sudoPassword: pw,
-    }))
+    })
+    // 跟随轮询只用已缓存的 sudo：避免每次 tick 弹密码框，缺权限时直接停跟随
+    logs.value = silent ? await run(cachedSudo(sid)) : await runElevated(run)
   } catch (e) {
-    reportError(e)
+    if (silent) {
+      logsFollow.value = false
+      stopLogsFollow()
+      if (errText(e) !== SUDO_REQUIRED) reportError(e)
+    } else {
+      reportError(e)
+    }
   } finally {
-    logsBusy.value = false
+    if (!silent) logsBusy.value = false
   }
 }
+
+/* ---- 实时跟随（-f）：轮询读取最新末尾窗口 ---- */
+let logsFollowTimer: ReturnType<typeof setInterval> | null = null
+function stopLogsFollow() {
+  if (logsFollowTimer) {
+    clearInterval(logsFollowTimer)
+    logsFollowTimer = null
+  }
+}
+function resetLogsFollow() {
+  logsFollow.value = false
+  stopLogsFollow()
+}
+watch(logsFollow, v => {
+  stopLogsFollow()
+  if (!v) return
+  logsFollowTimer = setInterval(() => {
+    if (!dockerLogs.value || logsBusy.value) return
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    void loadDockerLogs(true)
+  }, LOGS_FOLLOW_INTERVAL_MS)
+})
 
 function openDockerLogs(c: DockerContainer) {
   dockerTerm.value = null
   dockerLogs.value = { container: c.name }
   logs.value = null
+  logsQuery.value = ''
+  resetLogsFollow()
+  logsAtBottom.value = true
   void loadDockerLogs()
 }
 
 function closeDockerLogs() {
+  resetLogsFollow()
   dockerLogs.value = null
   logs.value = null
 }
 
 async function copyDockerLogs() {
-  if (!logs.value?.output) return
-  if (await copyText(logs.value.output)) {
+  const text = logsFilteredText.value
+  if (!text) return
+  if (await copyText(text)) {
     logsCopied.value = true
     setTimeout(() => { logsCopied.value = false }, 1500)
   }
@@ -764,7 +896,7 @@ function logsFileName(container: string) {
 
 async function downloadDockerLogs() {
   const target = dockerLogs.value
-  const content = logs.value?.output
+  const content = logsFilteredText.value
   if (!target || !content) return
   const path = await saveDialog({
     title: '保存容器日志',
@@ -784,6 +916,7 @@ async function downloadDockerLogs() {
 const dockerTerm = ref<{ container: string } | null>(null)
 
 function openDockerTerm(c: DockerContainer) {
+  resetLogsFollow()
   dockerLogs.value = null
   dockerTerm.value = { container: c.name }
 }
@@ -1309,8 +1442,10 @@ function setDockerView(view: DockerView) {
 
 function resetDocker() {
   dockerTerm.value = null
+  resetLogsFollow()
   dockerLogs.value = null
   logs.value = null
+  logsQuery.value = ''
   transfer.value = null
   netCreate.value = null
   volCreate.value = null
@@ -1323,6 +1458,7 @@ function resetDocker() {
   dockerView.value = 'containers'
   dockerQuery.value = ''
   dockerStateFilter.value = 'all'
+  detailContainerId.value = null
 }
 
 async function loadDocker() {
@@ -1790,6 +1926,7 @@ watch(backendId, () => {
 function close() {
   // 先卸掉 Docker 浮层：终端组件卸载时会关闭远端 docker exec 通道
   dockerTerm.value = null
+  resetLogsFollow()
   dockerLogs.value = null
   transfer.value = null
   // 独立窗口模式下「关闭」= 关掉这个窗口（弹窗本身没有可回退的主界面）
@@ -1853,12 +1990,14 @@ function onKey(e: KeyboardEvent) {
   if (passwordPromptState.visible.value || confirmState.visible.value) return
   if (showToolbox.value && e.key === 'Escape') {
     e.preventDefault()
-    close()
+    if (detailContainer.value) closeContainerDetail()
+    else close()
   }
 }
 document.addEventListener('keydown', onKey)
 onUnmounted(() => {
   document.removeEventListener('keydown', onKey)
+  stopLogsFollow()
   if (colDrag) endColResize()
 })
 </script>
@@ -2223,23 +2362,39 @@ onUnmounted(() => {
                   {{ dockerLogs.container }}
                 </strong>
                 <span class="spacer"></span>
-                <select v-model.number="logsTail" class="tbx-input tbx-select" title="显示行数" @change="loadDockerLogs">
+                <select v-model.number="logsTail" class="tbx-input tbx-select" title="显示行数" @change="loadDockerLogs()">
                   <option v-for="n in LOG_TAIL_OPTIONS" :key="n" :value="n">末尾 {{ n }} 行</option>
                 </select>
                 <label class="dk-check">
-                  <input v-model="logsTimestamps" type="checkbox" @change="loadDockerLogs" />
+                  <input v-model="logsTimestamps" type="checkbox" @change="loadDockerLogs()" />
                   时间戳
                 </label>
-                <button class="tbx-btn" :disabled="logsBusy" @click="loadDockerLogs">刷新</button>
-                <button class="tbx-btn" :disabled="!logs?.output" @click="copyDockerLogs">
+                <button class="tbx-btn" :disabled="logsBusy" @click="loadDockerLogs()">刷新</button>
+                <button class="tbx-btn" :disabled="!logsFiltered.length" @click="copyDockerLogs">
                   {{ logsCopied ? '已复制' : '复制' }}
                 </button>
-                <button class="tbx-btn" :disabled="!logs?.output" @click="downloadDockerLogs">下载</button>
+                <button class="tbx-btn" :disabled="!logsFiltered.length" @click="downloadDockerLogs">下载</button>
+              </div>
+              <div class="dk-log-bar">
+                <input
+                  v-model="logsQuery" class="tbx-input dk-log-filter" type="text"
+                  placeholder="筛选日志内容（空格分隔多个关键词，全部命中；! 开头表示排除）"
+                  spellcheck="false" autocomplete="off"
+                  @keydown.esc.stop.prevent="logsQuery = ''"
+                />
+                <label class="dk-check" title="每 3 秒自动刷新，等同 docker compose logs -f">
+                  <input v-model="logsFollow" type="checkbox" />
+                  跟随 (-f)
+                </label>
+                <span v-if="logsCountLabel" class="dk-hint">{{ logsCountLabel }}</span>
               </div>
               <p v-if="logs?.truncated" class="dk-hint">日志过长，仅显示末尾部分。</p>
               <div class="dk-logs-wrap">
                 <div v-if="logsBusy" class="tbx-empty">正在读取容器日志…</div>
-                <pre v-else-if="logs" class="dk-logs">{{ logs.output || '（无输出）' }}</pre>
+                <pre
+                  v-else-if="logs" ref="logsEl" class="dk-logs"
+                  @scroll="onLogsScroll"
+                >{{ logsDisplay }}</pre>
                 <div v-else class="tbx-empty">尚未读取</div>
               </div>
             </template>
@@ -2302,7 +2457,7 @@ onUnmounted(() => {
                   <input
                     v-model="dockerQuery" class="tbx-input dk-search"
                     :placeholder="dockerView === 'containers'
-                      ? '搜索名称 / 镜像 / 状态 / 端口…'
+                      ? '搜索名称 / 镜像 / 状态 / 端口 / 挂载…'
                       : dockerView === 'images'
                         ? '搜索仓库 / 标签 / 镜像 ID…'
                         : dockerView === 'networks'
@@ -2324,6 +2479,11 @@ onUnmounted(() => {
                   <span v-if="docker" class="pt-tool">{{ dockerVersionLabel }}</span>
                   <span v-if="docker" class="pt-tool">{{ docker.elevated ? 'root 视图' : '当前用户视图' }}</span>
                   <span v-if="docker" class="pt-count">{{ dockerCountLabel }}</span>
+                  <span
+                    v-if="docker && !docker.mountsComplete && dockerView === 'containers'"
+                    class="pt-warn"
+                    title="挂载目录段未在超时前读完，空挂载不代表没有挂载；可点刷新重试"
+                  >挂载未读全</span>
                   <button
                     v-if="dockerView === 'images'" class="tbx-btn"
                     :disabled="!!busy || !!transfer" @click="startPull"
@@ -2380,7 +2540,9 @@ onUnmounted(() => {
                   >
                     <span class="dk-name">
                       <span class="ellipsis" :title="c.name">{{ c.name }}</span>
-                      <span class="dk-id mono" :title="c.id">{{ shortId(c.id) }}</span>
+                      <span class="dk-id mono" :title="c.id">
+                        {{ shortId(c.id) }}<template v-if="c.mounts?.length"> · {{ c.mounts.length }} 挂载</template>
+                      </span>
                     </span>
                     <span class="ellipsis mono" :title="c.image">{{ c.image }}</span>
                     <span class="dk-state" :class="c.state" :title="c.status">
@@ -2390,6 +2552,7 @@ onUnmounted(() => {
                     <span class="ellipsis mono" :title="c.ports">{{ c.ports || '—' }}</span>
                     <span class="ellipsis" :title="c.created">{{ c.created }}</span>
                     <span class="dk-ops">
+                      <button class="tbx-link" :disabled="!!busy" @click="openContainerDetail(c)">详情</button>
                       <button class="tbx-link" :disabled="!!busy" @click="openDockerLogs(c)">日志</button>
                       <button
                         v-if="c.state === 'running'" class="tbx-link" :disabled="!!busy"
@@ -2786,6 +2949,55 @@ onUnmounted(() => {
           </span>
           <span class="spacer"></span>
           <button class="tbx-btn" @click="close">关闭</button>
+        </div>
+
+        <!-- 容器详情：叠在工具箱之上的二级弹窗 -->
+        <div
+          v-if="detailContainer" class="dk-detail-mask"
+          @click.self="closeContainerDetail"
+        >
+          <div class="dk-detail" role="dialog" aria-modal="true" aria-label="容器详情">
+            <div class="dk-detail-head">
+              <strong class="ellipsis" :title="detailContainer.name">{{ detailContainer.name }}</strong>
+              <span class="dk-pill">{{ dockerStateLabel(detailContainer.state) }}</span>
+              <span class="spacer"></span>
+              <button class="modal-close" title="关闭 (Esc)" @click="closeContainerDetail">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                     stroke-linecap="round">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            </div>
+            <div class="dk-detail-body">
+              <dl class="dk-detail-grid">
+                <dt>容器 ID</dt><dd class="mono">{{ detailContainer.id }}</dd>
+                <dt>镜像</dt><dd class="mono">{{ detailContainer.image }}</dd>
+                <dt>状态</dt><dd>{{ dockerStateLabel(detailContainer.state) }} · {{ detailContainer.status }}</dd>
+                <dt>端口</dt><dd class="mono">{{ detailContainer.ports || '—' }}</dd>
+                <dt>创建时间</dt><dd>{{ detailContainer.created }}</dd>
+              </dl>
+              <div class="dk-detail-sec">
+                <h4>
+                  挂载目录
+                  <span class="dk-hint">{{ docker?.mountsComplete === false && !detailContainer.mounts?.length ? '读取不完整' : `共 ${detailContainer.mounts?.length ?? 0} 项` }}</span>
+                </h4>
+                <p v-if="!detailContainer.mounts?.length && docker?.mountsComplete === false" class="dk-hint">
+                  挂载信息未读取（列表读取超时被截断），请关闭后点刷新重试。
+                </p>
+                <p v-else-if="!detailContainer.mounts?.length" class="dk-hint">该容器没有挂载目录。</p>
+                <div v-for="(m, i) in detailContainer.mounts" :key="i" class="dk-mount-line">
+                  <span class="dk-pill">{{ mountKindLabel(m.kind) }}</span>
+                  <template v-if="m.source">
+                    <span class="mono dk-mount-path" :title="m.source">{{ m.source }}</span>
+                    <span class="dk-mount-arrow">→</span>
+                  </template>
+                  <span class="mono dk-mount-path" :title="m.destination">{{ m.destination }}</span>
+                  <span v-if="m.readOnly" class="dk-pill">只读</span>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -3198,6 +3410,7 @@ onUnmounted(() => {
 .pt-bar .tbx-input:first-child { flex: 1; }
 .pt-tool { font-size: 10.5px; color: var(--muted-2); white-space: nowrap; }
 .pt-count { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.pt-warn { font-size: 10.5px; color: var(--rhost-status-warning); white-space: nowrap; }
 .pt-head, .pt-row {
   display: grid;
   grid-template-columns: 70px 52px minmax(0, 1.1fr) minmax(0, 1fr) 90px minmax(0, 1fr) 60px;
@@ -3444,6 +3657,95 @@ onUnmounted(() => {
   min-width: 0;
 }
 .dk-id { font-size: 9.5px; color: var(--muted-2); }
+
+/* ---- 容器详情弹窗（叠在工具箱内） ---- */
+.dk-detail-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(3, 6, 10, 0.45);
+}
+.dk-detail {
+  display: flex;
+  flex-direction: column;
+  width: min(620px, 100%);
+  max-height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--panel);
+  box-shadow: 0 24px 60px color-mix(in srgb, var(--shadow-color) 65%, transparent);
+  overflow: hidden;
+}
+.dk-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  flex-shrink: 0;
+}
+.dk-detail-head strong {
+  font-size: 12.5px;
+  color: var(--text-strong);
+  min-width: 0;
+}
+.dk-detail-body {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.dk-detail-grid {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  gap: 6px 10px;
+  margin: 0;
+  font-size: 11.5px;
+}
+.dk-detail-grid dt { color: var(--muted); }
+.dk-detail-grid dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-all;
+}
+.dk-detail-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dk-detail-sec h4 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.dk-mount-line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border-radius: 7px;
+  background: var(--panel-2);
+  font-size: 11px;
+}
+.dk-mount-line .dk-pill { flex-shrink: 0; }
+.dk-mount-path {
+  color: var(--text);
+  word-break: break-all;
+}
+.dk-mount-arrow { color: var(--muted-2); }
 .dk-state {
   display: flex;
   flex-direction: column;
@@ -3482,6 +3784,14 @@ onUnmounted(() => {
   white-space: nowrap;
   cursor: pointer;
 }
+.dk-log-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.dk-log-filter { flex: 1; }
 .dk-logs-wrap {
   flex: 1;
   min-height: 0;
