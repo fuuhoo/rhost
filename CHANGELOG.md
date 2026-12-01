@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.13.0] - 2026-12-01
+
+### Added
+
+- Container details and mounts: the Docker container list gains a "Details" view showing the full container ID, image, state, ports, creation time and every mount — kind (bind / volume / tmpfs), host path or volume name → container path, with read-only mounts marked. Mounts come from `docker inspect --format`; on older daemons that do not return mounts the view says the container has none. The list script timeout is raised from 12 s to 30 s; with hundreds of containers the mounts section may still not finish, in which case the toolbar shows "mounts not fully read" instead of presenting missing data as "no mounts". The search box also matches mount source and destination paths
+- Container log filtering and follow: the log panel gains a filter box that works like `docker compose logs -f | grep` — space-separated terms must all match (case-insensitive), a `!term` excludes lines containing it (e.g. `error !healthcheck`), Esc clears it, and the header shows "hits X / Y lines". Ticking "Follow (-f)" re-reads the latest tail window every 3 seconds, scrolls to the newest line only when the view is already pinned to the bottom, pauses while the page is hidden, and only uses an already-cached sudo password — if privileges are missing, following stops instead of prompting again. Copy and download act on the filtered view
+
 ## [2.12.2] - 2026-11-25
 
 ### Fixed
