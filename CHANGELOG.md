@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.14.0] - 2026-12-01
+
+### Added
+
+- Host list ordered by recency: the host list is now sorted by last save time, newest first. Hosts you have just added or edited appear at the top instead of at the bottom, where they used to sit in the order they were first written to `connections.json`. The timestamp comes from the already-persisted `updatedAt` field, which the backend refreshes on every save; the frontend now mirrors it for newly added, edited and freshly detected hosts, so the order during a session and the order after a restart agree. Entries with an identical timestamp (e.g. one batch import) fall back to sorting by name, so the order never shuffles between renders. The grouped view and the "Hosts" tab of the workbench sidebar use the same ordering, so switching views never makes hosts jump around
+
 ## [2.13.0] - 2026-12-01
 
 ### Added
