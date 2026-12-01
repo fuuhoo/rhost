@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { hosts } from '../../stores/hosts'
+import { hosts, sortByRecency } from '../../stores/hosts'
 import { activeSession, openSession } from '../../stores/session'
 
 const q = ref('')
@@ -16,7 +16,9 @@ const groups = computed(() => {
     list.push(h)
     map.set(h.group, list)
   })
-  return [...map.entries()].map(([name, list]) => ({ name, list }))
+  // 组内主机按最后保存时间倒序（最近改动的排最前），与首页主机列表同一口径；
+  // 分组本身的先后不动，避免每次打开右栏分组都在跳
+  return [...map.entries()].map(([name, list]) => ({ name, list: sortByRecency(list) }))
 })
 </script>
 

@@ -1,6 +1,6 @@
 import { computed, ref, watch } from 'vue'
 import type { Host, HostColor } from '../types'
-import { hosts } from './hosts'
+import { hosts, sortedHosts } from './hosts'
 import { isTauri } from '../lib/tauri'
 import { onConfigLoad, persistSectionNow, schedulePersist } from './appConfig'
 
@@ -90,10 +90,11 @@ const unregistered = computed<GroupDef[]>(() => {
 /** 渲染用全量分组列表 */
 export const allGroups = computed<GroupDef[]>(() => [...groups.value, ...unregistered.value])
 
-/** 各分组统计（主机列表、状态计数） */
+/** 各分组统计（主机列表、状态计数）
+ *  组内主机沿用平铺列表的排序（最近添加/修改的排最前），两种视图顺序一致 */
 export const groupStats = computed<GroupStat[]>(() =>
   allGroups.value.map(def => {
-    const list = hosts.value.filter(h => h.group === def.name)
+    const list = sortedHosts.value.filter(h => h.group === def.name)
     const onlineList = list.filter(h => h.status === 'online')
     return {
       def,

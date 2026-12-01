@@ -4,43 +4,46 @@ import type { Host, HostColor } from '../types'
  * 纯浏览器开发（`npm run dev` 不带 Tauri）时的主机列表种子：此时没有 IPC，
  * stores/hosts.ts 会用它填充首页，方便脱离原生壳调试界面。
  * Tauri 环境下不生效——主机数据一律走持久化存储与 invoke 通道。
+ *
+ * updatedAt 是列表排序键（倒序 = 最近保存的排最前）。这里给递减的时间戳，
+ * 使渲染顺序与声明顺序相反，正好验证倒序生效。
  */
 export const MOCK_HOSTS: Host[] = [
   {
     id: 'web-prod-01', user: 'root', ip: '192.168.1.101', port: 22,
     os: 'Ubuntu 22.04.3 LTS', color: 'green', label: 'WP',
     tag: '生产', status: 'online', lat: 12, cpu: '22%', mem: '31%',
-    uptime: '42 天', group: '生产环境',
+    uptime: '42 天', group: '生产环境', updatedAt: 1796000000000,
   },
   {
     id: 'db-master', user: 'root', ip: '192.168.1.102', port: 22,
     os: 'CentOS 7.9', color: 'blue', label: 'DB',
     tag: '数据库', status: 'online', lat: 18, cpu: '46%', mem: '68%',
-    uptime: '128 天', group: '生产环境',
+    uptime: '128 天', group: '生产环境', updatedAt: 1796000100000,
   },
   {
     id: 'cache-01', user: 'ubuntu', ip: '192.168.1.103', port: 22,
     os: 'Ubuntu 20.04.6 LTS', color: 'cyan', label: 'CA',
     tag: '缓存', status: 'online', lat: 9, cpu: '8%', mem: '24%',
-    uptime: '12 天', group: '生产环境',
+    uptime: '12 天', group: '生产环境', updatedAt: 1796000200000,
   },
   {
     id: 'staging-web', user: 'ubuntu', ip: '10.0.3.30', port: 22,
     os: 'Ubuntu 22.04.3 LTS', color: 'purple', label: 'ST',
     tag: '测试', status: 'online', lat: 23, cpu: '15%', mem: '42%',
-    uptime: '6 天', group: '测试环境',
+    uptime: '6 天', group: '测试环境', updatedAt: 1796000300000,
   },
   {
     id: 'test-env-02', user: 'deploy', ip: '10.0.3.21', port: 2222,
     os: 'Debian 12', color: 'yellow', label: 'TE',
     tag: '测试', status: 'offline', lat: null, cpu: '—', mem: '—',
-    uptime: '—', group: '测试环境',
+    uptime: '—', group: '测试环境', updatedAt: 1796000400000,
   },
   {
     id: 'backup-nas', user: 'admin', ip: '192.168.1.200', port: 22,
     os: 'Synology DSM 7.2', color: 'red', label: 'NA',
     tag: '存储', status: 'warn', lat: 64, cpu: '72%', mem: '81%',
-    uptime: '256 天', group: '其他',
+    uptime: '256 天', group: '其他', updatedAt: 1796000500000,
   },
 ]
 

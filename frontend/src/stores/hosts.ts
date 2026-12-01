@@ -12,10 +12,37 @@ export const filter = ref('')
 export const groupFilter = ref('')
 export const showNewConn = ref(false)
 
+/**
+ * 主机列表排序：**按最后保存时间倒序**（最近添加/修改的排最前面）。
+ *
+ * 落盘时后端 `upsert_host` 会把 `updated_at` 刷成当前时间，所以这个字段就是
+ * 「这台机器最后一次被添加或改动」的时间。新加的主机排在最前，翻旧记录时不用往下翻。
+ *
+ * 没有 updatedAt 的记录（浏览器 mock、尚未落盘的临时记录）按 0 处理，排在最后；
+ * 时间完全相同（同一次批量导入、或同一毫秒内保存）时按 id 升序兜底，
+ * 保证每次渲染顺序一致，不会出现两台机器来回跳位。
+ *
+ * 返回新数组，不改原数组（调用方大多拿的是 computed 的结果，不能就地改）。
+ */
+export function sortByRecency(list: Host[]): Host[] {
+  return [...list].sort((a, b) => {
+    const ta = a.updatedAt ?? 0
+    const tb = b.updatedAt ?? 0
+    if (ta !== tb) return tb - ta
+    return a.id.localeCompare(b.id, 'zh-CN')
+  })
+}
+
+/**
+ * 已排序的主机列表。平铺视图（filtered）、分组视图（groupStats）与工作台右栏
+ * 主机页签都从这里派生，三处顺序保证一致，切换视图时不会出现主机跳位。
+ */
+export const sortedHosts = computed(() => sortByRecency(hosts.value))
+
 export const filtered = computed(() => {
   const q = filter.value.trim().toLowerCase()
   const g = groupFilter.value
-  return hosts.value.filter(h => {
+  return sortedHosts.value.filter(h => {
     if (g && h.group !== g) return false
     if (!q) return true
     return (
@@ -64,6 +91,8 @@ function storedToHost(s: StoredHost): Host {
     uptime: '—',
     group: s.group,
     keyPath: s.keyPath ?? undefined,
+    // 最后保存时间：列表按它倒序（最近改动的排最前）
+    updatedAt: s.updatedAt,
     tunnels: Array.isArray(extra.tunnels) ? (extra.tunnels as Host['tunnels']) : undefined,
     keepalive:
       typeof extra.keepalive === 'number' && extra.keepalive >= 0
@@ -125,6 +154,9 @@ export async function loadHosts() {
 }
 
 export async function addHost(h: Host, connType = 'ssh') {
+  // 后端 upsert_host 落盘时会把 updated_at 刷成当前时间；前端先补上同样的值，
+  // 否则新主机在本次运行期间没有时间戳，列表排序会把它甩到最后面
+  h.updatedAt = Date.now()
   hosts.value.push(h)
   if (!isTauri) return
   try {
@@ -152,6 +184,8 @@ export async function updateHost(
   const idx = hosts.value.findIndex(h => h.id === id)
   if (idx === -1) return null
   const updated = { ...hosts.value[idx]!, ...patch }
+  // 改过就是「最近改动」，刷新时间戳让它排到列表最前（与后端落盘后的 updated_at 一致）
+  updated.updatedAt = Date.now()
   hosts.value[idx] = updated
   if (!isTauri) return updated
   try {
@@ -173,6 +207,8 @@ export function setHostOs(id: string, os: string) {
   if (!h || !os || h.os === os) return
   h.os = os
   if (!isTauri) return
+  // 这里会落盘（后端 updated_at 随之刷新），前端同步补上，免得下次启动列表顺序变了
+  h.updatedAt = Date.now()
   void invoke('save_connection', { host: hostToStored(h, 'ssh') }).catch(() => {})
 }
 

@@ -74,6 +74,12 @@ export interface Host {
   mem: string
   uptime: string
   group: string
+  /**
+   * 最后保存时间戳（毫秒）：与后端 StoredHost.updatedAt 同源。
+   * 主机列表按它倒序排列（最近添加/修改的排最前）；未落盘的记录（如浏览器 mock）
+   * 没有该字段，排在最后。
+   */
+  updatedAt?: number
   /** SSH 端口转发规则列表（持久化在 StoredHost.extra.tunnels） */
   tunnels?: TunnelRule[]
   /** 登录密码：仅运行期内存缓存（落盘的 StoredHost 不含此字段，真源是系统钥匙串）。
