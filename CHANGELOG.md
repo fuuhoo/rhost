@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.14.1] - 2026-12-02
+
+### Fixed
+
+- Selecting text in the toolbox and releasing the mouse outside the dialog closed it: dragging a text selection in container logs, system logs or container details and releasing beyond the dialog used to close the whole toolbox (or the container details view) and discard the selection. The backdrop's `@click.self` handler was the cause: when press and release land on different elements, the browser dispatches `click` to their common ancestor — the backdrop — which was treated as a click on empty space. Closing now requires the press itself to happen on the backdrop, so a drag that leaves the dialog no longer closes it, while a plain click on the backdrop still does. The container details dialog is fixed the same way
+
 ## [2.14.0] - 2026-12-01
 
 ### Added
