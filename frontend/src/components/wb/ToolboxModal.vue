@@ -1980,9 +1980,29 @@ async function openDetached() {
   }
 }
 
-/** 点遮罩空白处关闭；独立窗口里铺满客户区的就是弹窗本身，没有可点的空白 */
+/** 点遮罩空白处关闭；独立窗口里铺满客户区的就是弹窗本身，没有可点的空白。
+    只有按下也落在遮罩上才算点击：拖选日志文本时松手落在遮罩上，click 的 target
+    也会变成遮罩，仅靠 @click.self 会把整个弹窗误关 */
+let maskPressed = false
+function onMaskDown(e: MouseEvent) {
+  maskPressed = e.target === e.currentTarget
+}
+
 function onMaskClick() {
-  if (!props.detached) close()
+  const pressed = maskPressed
+  maskPressed = false
+  if (pressed && !props.detached) close()
+}
+
+let detailMaskPressed = false
+function onDetailMaskDown(e: MouseEvent) {
+  detailMaskPressed = e.target === e.currentTarget
+}
+
+function onDetailMaskClick() {
+  const pressed = detailMaskPressed
+  detailMaskPressed = false
+  if (pressed) closeContainerDetail()
 }
 
 function onKey(e: KeyboardEvent) {
@@ -2006,7 +2026,7 @@ onUnmounted(() => {
   <Teleport to="body">
     <div
       class="mask" :class="{ show: showToolbox, detached: props.detached }"
-      @click.self="onMaskClick"
+      @mousedown="onMaskDown" @click.self="onMaskClick"
     >
       <div
         class="modal tbx-modal" :class="{ 'is-home': view === 'home' }"
@@ -2954,7 +2974,7 @@ onUnmounted(() => {
         <!-- 容器详情：叠在工具箱之上的二级弹窗 -->
         <div
           v-if="detailContainer" class="dk-detail-mask"
-          @click.self="closeContainerDetail"
+          @mousedown="onDetailMaskDown" @click.self="onDetailMaskClick"
         >
           <div class="dk-detail" role="dialog" aria-modal="true" aria-label="容器详情">
             <div class="dk-detail-head">
