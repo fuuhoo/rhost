@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.15.1] - 2026-12-03
+
+### Fixed
+
+- The workbench empty state now lists your **recent connections**: it used to show the first three hosts of the host list (online first), which had nothing to do with what you had recently used. It now uses the actual session history, newest first, skipping hosts that have since been deleted and greying out hosts that are currently offline
+- The "本地终端" button in the workbench empty state no longer opens the "新建连接" dialog: it triggered the same action as the "新建连接" button next to it, so either one showed the new-connection dialog. It now opens the **system terminal** (Terminal.app on macOS) in your home directory; the backend accepts an empty path and falls back to the home directory instead of the app's working directory
+- The "新建连接" button was removed from the workbench empty state: the global ⌘T shortcut still opens it, and the shortcut hints remain
+
 ## [2.15.0] - 2026-12-03
 
 ### Added

@@ -352,21 +352,38 @@ pub async fn local_copy(src: String, dst: String) -> Result<(), String> {
 }
 
 /// 在系统终端中打开指定目录（本地栏"在终端打开"，与远程栏菜单对等）。
-/// 传入文件时打开其所在目录。进程 spawn 放阻塞线程池。
+/// 传入文件时打开其所在目录；路径为空时打开用户主目录（工作台空态的「本地终端」入口）。
+/// 进程 spawn 放阻塞线程池。
 #[tauri::command]
 pub async fn local_open_terminal(path: String) -> Result<(), String> {
     crate::slow_span!("local_open_terminal");
-    let p = std::path::Path::new(&path);
-    let dir = if p.is_dir() {
-        p.to_path_buf()
+    let dir = if path.trim().is_empty() {
+        user_home_dir()
     } else {
-        p.parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf()
+        let p = std::path::Path::new(&path);
+        if p.is_dir() {
+            p.to_path_buf()
+        } else {
+            p.parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf()
+        }
     };
     tauri::async_runtime::spawn_blocking(move || open_terminal(&dir))
         .await
         .map_err(|e| format!("终端任务失败：{e}"))?
+}
+
+/// 用户主目录：跨平台取环境变量（`HOME` / `USERPROFILE`），取不到时回退当前目录
+fn user_home_dir() -> std::path::PathBuf {
+    let raw = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    if raw.trim().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        std::path::PathBuf::from(raw)
+    }
 }
 
 /// macOS：`open -a Terminal <dir>`

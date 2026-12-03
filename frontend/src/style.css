@@ -1961,6 +1961,9 @@ html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.v
     cursor:pointer;text-align:left;transition:all .13s ease;
 }
 .tp-empty .recent-item:hover{background:var(--hover);border-color:var(--border-soft);color:var(--text)}
+/* 主机离线：置灰不可点（点击直接建连会失败） */
+.tp-empty .recent-item:disabled{cursor:default;opacity:.45}
+.tp-empty .recent-item:disabled:hover{background:transparent;border-color:transparent;color:var(--muted)}
 .tp-empty .recent-item .rname{font-weight:500;color:var(--text-soft);transition:color .13s}
 .tp-empty .recent-item:hover .rname{color:var(--text-strong)}
 .tp-empty .recent-item .raddr{margin-left:auto;font-family:var(--ui);font-size:11px;color:var(--muted-2)}

@@ -6,6 +6,7 @@ import { SearchAddon } from '@xterm/addon-search'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openUrl } from '@tauri-apps/plugin-opener'
+import { invoke } from '@tauri-apps/api/core'
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager'
 import '@xterm/xterm/css/xterm.css'
 import AppLogo from '../AppLogo.vue'
@@ -15,12 +16,13 @@ import { registerTerm, unregisterTerm } from '../../lib/termRegistry'
 import { termFindTick } from '../../lib/uiBus'
 import { ENTER_LABEL, comboParts, fmtCombo } from '../../lib/keyHint'
 import { addToAiChat } from '../../stores/aiQuote'
-import { hosts, showNewConn } from '../../stores/hosts'
+import { hosts } from '../../stores/hosts'
 import { clampBgImgBlur, clampBgImgOpacity, resolveTerminalFontFamily, savedSettings, termBgImageTint, termPalette } from '../../stores/settings'
 import { resolveTermBgImage } from '../../lib/termThemes'
 import {
   activeReconnectAttempt, activeSession, activeSessionId, appView, attachTerminal,
-  autoReconnectDelayMs, clearRecentConnections, detachTerminal, disconnectSession, isBlankSession, openSession, recentConnections, reconnectBackend,
+  autoReconnectDelayMs, clearRecentConnections, detachTerminal, disconnectSession, isBlankSession,
+  openSession, recentConnections, reconnectBackend,
   reconnectTick, resizeTerminal, sendInput, sessions,
 } from '../../stores/session'
 import type { Session, SessionState } from '../../stores/session'
@@ -967,11 +969,27 @@ const hasSessions = computed(() => sessions.value.length > 0)
 /* ---- 空白终端窗口（新建窗口）：未连接主机时给一层可发现性提示 ---- */
 const activeBlank = computed(() => isBlankSession(activeSession.value))
 
-const recentHosts = computed(() =>
-  [...hosts.value]
-    .sort((a, b) => (a.status === 'online' ? 0 : 1) - (b.status === 'online' ? 0 : 1))
-    .slice(0, 3),
-)
+/* ---- 空态「最近的连接」：只列最近连过的主机（按连接时间倒序），
+   主机已从列表删除的条目不展示；点击直接建连 ---- */
+const recentConnRows = computed(() => {
+  const byId = new Map(hosts.value.map(h => [h.id, h]))
+  const rows: { host: (typeof hosts.value)[number]; at: number }[] = []
+  for (const r of recentConnections.value) {
+    const h = byId.get(r.hostId)
+    if (h) rows.push({ host: h, at: r.connectedAt })
+  }
+  return rows.sort((a, b) => b.at - a.at)
+})
+
+/** 打开本机终端（系统终端程序，工作目录为用户主目录）：
+ *  应用内暂无本地 Shell 会话通道，这里走系统终端——与 SFTP 本地栏「在终端打开」同一条命令 */
+async function openLocalTerminal() {
+  try {
+    await invoke('local_open_terminal', { path: '' })
+  } catch (e) {
+    toast(`打开本地终端失败：${typeof e === 'string' ? e : (e as Error)?.message ?? e}`, 'err', 2600)
+  }
+}
 
 /* ---- 快速连接列表（标签栏「+」/⌘⇧T 空白标签内容）：最近连接优先，其余按名称 ---- */
 const quickRows = computed(() => {
@@ -1258,16 +1276,10 @@ function dotClass(status: HostStatus) {
         </div>
       </div>
       <h1>没有活动的会话</h1>
-      <p>连接到远程主机，或打开一个本地终端开始工作。</p>
+      <p>从下面的最近连接里选一台继续，或打开一个新的终端窗口。</p>
 
       <div class="actions">
-        <button class="btn primary" @click="showNewConn = true">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-            <path d="M12 5v14M5 12h14"/>
-          </svg>
-          新建连接
-        </button>
-        <button class="btn" @click="showNewConn = true">
+        <button class="btn primary" @click="openLocalTerminal">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M7 9.5L9.5 12L7 14.5"/><path d="M13 14.5h4"/>
             <rect x="2.5" y="4" width="19" height="16" rx="3"/>
@@ -1276,13 +1288,17 @@ function dotClass(status: HostStatus) {
         </button>
       </div>
 
-      <div v-if="recentHosts.length" class="recent">
-        <div class="recent-label">可用主机</div>
+      <div v-if="recentConnRows.length" class="recent">
+        <div class="recent-label">最近的连接</div>
         <div class="recent-list">
-          <button v-for="h in recentHosts" :key="h.id" class="recent-item" @click="openSession(h.id)">
-            <span class="dot" :class="dotClass(h.status)"></span>
-            <span class="rname">{{ h.id }}</span>
-            <span class="raddr">{{ h.user }}@{{ h.ip }}</span>
+          <button
+            v-for="r in recentConnRows" :key="r.host.id" class="recent-item"
+            :disabled="r.host.status === 'offline'"
+            @click="openSession(r.host.id)"
+          >
+            <span class="dot" :class="dotClass(r.host.status)"></span>
+            <span class="rname">{{ r.host.id }}</span>
+            <span class="raddr">{{ r.host.user }}@{{ r.host.ip }}</span>
             <span class="rgo">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M9 6l6 6-6 6"/>
