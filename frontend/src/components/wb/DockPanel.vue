@@ -2576,11 +2576,20 @@ function onRowClick(side: Side, entry: FsEntry, e: MouseEvent) {
     sel.value = new Set([entry.name])
   }
 }
-/** SFTP → Shell：让远端交互式终端 `cd` 到指定目录，保持两侧 CWD 一致 */
+/** SFTP → Shell：让远端交互式终端 `cd` 到指定目录，保持两侧 CWD 一致。
+ *  终端里有未回车的半截命令时后端会跳过注入（避免半截命令被一起执行），
+ *  此时提示用户：按 Enter 或 Ctrl-C 后自动恢复同步。 */
 function syncShellCwd(path: string) {
   const backendId = activeSession.value?.backendId
   if (!backendId) return
-  void invoke('sftp_sync_cwd', { sessionId: backendId, path }).catch(() => {})
+  void invoke('sftp_sync_cwd', { sessionId: backendId, path }).catch((e) => {
+    const msg = String(e)
+    if (msg.startsWith('SHELL_BUSY')) {
+      toast('终端有未回车的输入，已跳过目录同步（按 Enter 或 Ctrl-C 后恢复）', 'warn', 2600)
+      return
+    }
+    console.warn('sftp_sync_cwd 失败:', e)
+  })
 }
 
 function onRowDblClick(side: Side, entry: FsEntry) {

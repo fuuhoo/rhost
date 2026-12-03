@@ -214,8 +214,10 @@ html[data-theme="light"] .qc-spin{border-color:rgba(255,255,255,.28);border-top-
 html[data-theme="light"] .bp-check.on svg{color:#fff}
 html[data-theme="light"] .km-link:hover{color:var(--green)}
 /* xterm 自绘滚动条（DOM 滑块，需 !important 压过内联样式） */
-html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.vertical > .slider{background-color:rgba(18,32,54,.25) !important}
-html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.vertical:hover > .slider{background-color:rgba(18,32,54,.38) !important}
+html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.vertical{background:rgba(18,32,54,.05)}
+html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.vertical > .slider{background-color:rgba(18,32,54,.28) !important}
+html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.vertical:hover > .slider{background-color:rgba(18,32,54,.45) !important}
+html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.vertical.invisible{background:rgba(18,32,54,.035)}
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{height:100%}
 body{
@@ -1721,22 +1723,36 @@ html[data-theme="light"] .tab-home{color:#3b82f6}
    屏上仍是黑的）。强制透明，让 .term-instance 的配色底与图片层透出来。 */
 .term-instance .xterm-viewport{background-color:transparent !important}
 /* xterm 6 自绘 VSCode 风格滚动条（DOM 滑块，非原生 ::-webkit-scrollbar，
-   全局滚动条规则管不到它）*/
+   全局滚动条规则管不到它）。深色终端底上要够显眼才看得到：轨道半透明灰、
+   滑块半透明白，悬停加深、拖动中转品牌蓝。*/
 .term-instance .xterm-scrollable-element > .scrollbar.vertical{
-    width:6px !important;
+    width:9px !important;
+    background:transparent;
+    border-radius:5px;
+}
+.term-instance .xterm-scrollable-element > .scrollbar.vertical.visible{
+    background:rgba(255,255,255,.05);
 }
 .term-instance .xterm-scrollable-element > .scrollbar.vertical > .slider{
-    width:6px !important;
-    background-color:rgba(42,58,77,.9) !important;
+    width:7px !important;
+    background-color:rgba(255,255,255,.3) !important;
     border-radius:4px;
+    transition:background-color .15s;
 }
 .term-instance .xterm-scrollable-element > .scrollbar.vertical:hover > .slider{
-    background-color:rgba(62,83,107,.95) !important;
+    background-color:rgba(255,255,255,.42) !important;
 }
 /* 拖动中用品牌蓝给出明确反馈 */
 .term-instance .xterm-scrollable-element > .scrollbar.vertical.active > .slider{
-    background-color:rgba(88,166,255,.7) !important;
+    background-color:rgba(88,166,255,.75) !important;
 }
+/* 没有可滚动内容时（xterm 标记 invisible）仍留一条淡轨道，
+   让「右侧有滚动条」这件事一直成立；内容变多后滑块自动出现 */
+.term-instance .xterm-scrollable-element > .scrollbar.vertical.invisible{
+    opacity:1 !important;
+    background:rgba(255,255,255,.035);
+}
+html[data-theme="light"] .term-instance .xterm-scrollable-element > .scrollbar.vertical.visible{background:rgba(18,32,54,.05)}
 /* 广播条展开时终端底部避让（.term-stage.bcast-on 的 padding 对绝对定位子元素无效） */
 .term-stage.bcast-on .term-instance{bottom:56px}
 .line{min-height:1.72em}

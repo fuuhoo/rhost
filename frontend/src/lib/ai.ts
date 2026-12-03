@@ -269,11 +269,17 @@ export interface AiTestResult {
   models: string[]
 }
 
-/** 请求模型列表验证地址与 Key；apiKey 传空串时后端回退钥匙串/已保存值 */
-export function aiTestConnection(baseUrl: string, apiKey: string): Promise<AiTestResult> {
+/** 请求模型列表验证地址与 Key；apiKey 传空串时后端回退钥匙串/已保存值
+ *  format：'openai'（默认，Bearer 鉴权 + /models）/ 'anthropic'（x-api-key + /v1/models） */
+export function aiTestConnection(
+  baseUrl: string,
+  apiKey: string,
+  format: string = 'openai',
+): Promise<AiTestResult> {
   return invoke<AiTestResult>('ai_test_connection', {
     baseUrl,
     apiKey: apiKey || null,
+    format,
   })
 }
 

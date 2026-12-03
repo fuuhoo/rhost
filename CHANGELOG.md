@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.15.0] - 2026-12-03
+
+### Added
+
+- Anthropic protocol support for the AI assistant: a new "接口协议" setting switches to Anthropic's native `/v1/messages` API (`x-api-key` auth plus the `anthropic-version` header). Internal messages stay OpenAI-shaped and the protocol layer translates them — `system` becomes a top-level parameter, `tool_calls` become `tool_use` blocks, `tool` results become `tool_result` blocks, multimodal images become `image` blocks, and `content_block_delta` SSE frames are mapped to the same incremental events the OpenAI path emits, so the frontend is protocol-agnostic. The provider dropdown gains an Anthropic preset (auto-switches the protocol and fills the address), and a new "最大输出 Token" setting covers Anthropic's required `max_tokens` (default 8192)
+- Batch image export in the Docker toolbox: the image table gains a checkbox column with a select-all header; selected images are packed into **one** tar by a single `docker save` (shared layers are stored once, so the archive is far smaller than exporting one by one), to either a local file or a remote path
+- Batch image import in the Docker toolbox: the remote import path field accepts several tar paths (comma / space / newline separated) and loads them one by one — a single failure does not stop the rest, and the summary distinguishes full success, partial failure and total failure. The existing multi-file local import is unchanged
+- Tag existing images in the Docker toolbox: a new "打标签" action on each image row takes a full image reference (e.g. `nginx:my-tag`) and runs `docker tag` without copying image layers
+- The terminal's vertical scrollbar is now thicker and brighter: the previous 6px dark-grey slider was nearly invisible against the deep-blue terminal background. The track is now 9px with a semi-transparent white slider that brightens on hover and turns brand-blue while dragging; the light theme matches. A faint track remains visible even when there is nothing to scroll
+
+### Fixed
+
+- Switching directories in the SFTP panel could execute a half-typed terminal command: directory sync injects `cd <path>` into the interactive terminal, so if you were part-way through typing (e.g. `ls -la /tm`), the injected command was appended to your input line and submitted, immediately running your partial command. The backend now tracks whether the remote shell sits at an idle prompt (set idle when the prompt refreshes, busy as soon as you type) and **skips the injection** while busy, showing "终端有未回车的输入，已跳过目录同步（按 Enter 或 Ctrl-C 后恢复）". Switching directories while a command is still running no longer interferes either
+
+### Documentation
+
+- New "AI 助手总体设计" document: explains that the assistant is a hand-written protocol layer (no Agent framework or LLM SDK), the split of responsibilities between frontend and backend, the mapping for both upstream protocols, the Agent loop timing, the four permission gates (tool classification / session permission level / high-risk rules / allowlist) and the five anti-hallucination defences (tool_call receipts, explicit refusal instructions, same-round mutual-exclusion detection, forced `tool_choice`, success signals, and result feedback off by default)
+
 ## [2.14.1] - 2026-12-02
 
 ### Fixed

@@ -1153,20 +1153,28 @@ pub(super) fn temp_tar_path(label: &str) -> String {
     format!("/tmp/rhost-{label}-{nanos}-{seq:x}.tar")
 }
 
-pub(super) fn build_export_script(
-    image: &str,
+/// 批量导出脚本：`docker save -o <path> <img1> <img2> …`
+/// 多镜像打进同一个 tar（共享层只存一份，体积远小于逐个导出）。
+pub(super) fn build_export_script_multi(
+    images: &[String],
     path: &str,
     overwrite: bool,
-
 ) -> Result<String, String> {
-    let image = validate_target("image", image)?;
+    if images.is_empty() {
+        return Err("未选择要导出的镜像".into());
+    }
     let path = validate_remote_path(path)?;
+    let mut quoted: Vec<String> = Vec::with_capacity(images.len());
+    for img in images {
+        quoted.push(sq(&validate_target("image", img)?));
+    }
+    let image_args = quoted.join(" ");
     Ok(format!(
         r#"{prelude}if [ -e {path_q} ] && [ {overwrite} -ne 1 ]; then
   echo '{exists}'
   exit 6
 fi
-out=$("$DOCKER" save -o {path_q} {image_q} 2>&1)
+out=$("$DOCKER" save -o {path_q} {image_args} 2>&1)
 rc=$?
 if [ $rc -ne 0 ]; then
   case "$out" in
@@ -1183,7 +1191,7 @@ printf 'SIZE=%s\n' "$size"
         path_q = sq(&path),
         overwrite = if overwrite { 1 } else { 0 },
         exists = EXPORT_EXISTS,
-        image_q = sq(&image),
+        image_args = image_args,
         denied = DOCKER_PERMISSION_DENIED,
         failed = EXPORT_FAILED,
         ok = EXPORT_OK,
@@ -1233,7 +1241,21 @@ pub(super) fn build_import_script(
     tag: Option<&str>,
 
 ) -> Result<String, String> {
-    let path = validate_remote_path(path)?;
+    build_import_script_multi(&[path.to_string()], tag)
+}
+
+/// 批量导入脚本：逐个 `docker load -i <path>`，成功/失败分别计数，
+/// 单个文件失败不影响其余文件继续导入。
+///
+/// 脚本按路径「展开」而非 shell 循环：每个路径生成一段独立分支，
+/// 路径以字面量出现在 `load -i` 参数里（与单文件形态一致，便于审计）。
+pub(super) fn build_import_script_multi(
+    paths: &[String],
+    tag: Option<&str>,
+) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("未指定镜像文件路径".into());
+    }
     let tag_block = match tag {
         Some(t) => format!(
             r#"ref=$(printf '%s\n' "$out" | sed -n 's/^Loaded image: //p' | head -n 1)
@@ -1258,29 +1280,45 @@ printf 'TAGGED=%s\n' {tag_q}
         ),
         None => String::new(),
     };
-    Ok(format!(
-        r#"{prelude}if [ ! -f {path_q} ]; then
+    let mut blocks = String::new();
+    for p in paths {
+        let path = validate_remote_path(p)?;
+        blocks.push_str(&format!(
+            r#"
+if [ ! -f {path_q} ]; then
   echo '{missing}'
-  exit 6
+  failed=$((failed+1))
+else
+  out=$("$DOCKER" load -i {path_q} 2>&1)
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    case "$out" in
+      *[Pp]ermission*denied*) echo '{denied}' ;;
+      *) echo '{failed}'; printf '%s\n' "$out" ;;
+    esac
+    failed=$((failed+1))
+  else
+    {tag_block}ok=$((ok+1))
+    printf '%s\n' "$out"
+  fi
 fi
-out=$("$DOCKER" load -i {path_q} 2>&1)
-rc=$?
-if [ $rc -ne 0 ]; then
-  case "$out" in
-    *[Pp]ermission*denied*) echo '{denied}' ;;
-    *) echo '{failed}'; printf '%s\n' "$out" ;;
-  esac
-  exit 5
-fi
-{tag_block}printf '%s\n' '{ok}'
-printf '%s\n' "$out"
+"#,
+            path_q = sq(&path),
+            missing = IMPORT_MISSING,
+            denied = DOCKER_PERMISSION_DENIED,
+            failed = IMPORT_FAILED,
+            tag_block = tag_block,
+        ));
+    }
+    Ok(format!(
+        r#"{prelude}ok=0
+failed=0
+{blocks}printf '%s\n' '{ok}'
+printf 'IMPORTED=%s\n' "$ok"
+printf 'FAILED=%s\n' "$failed"
 "#,
         prelude = prelude(),
-        path_q = sq(&path),
-        missing = IMPORT_MISSING,
-        denied = DOCKER_PERMISSION_DENIED,
-        failed = IMPORT_FAILED,
-        tag_block = tag_block,
+        blocks = blocks,
         ok = IMPORT_OK,
     ))
 }
@@ -1331,12 +1369,60 @@ pub(super) fn validate_import_tag(raw: Option<&str>) -> Result<Option<String>, S
 }
 
 /// 导入结果：提取 `Loaded image:` 行作为摘要；打了标签时附加目标引用。
+///
+/// 批量形态（脚本带 `IMPORTED=`/`FAILED=` 计数）按成功/失败数量汇总：
+/// 全失败时保留单文件形态的错误语义；部分失败时给出「已导入 N 个，M 个失败」。
 pub(super) fn import_result(output: &ExecOutput) -> Result<String, String> {
     if output.timed_out {
         return Err("导入超时，镜像包可能过大或磁盘较慢".into());
     }
     if output.output.contains(DOCKER_PERMISSION_DENIED) {
         return Err(DOCKER_PERMISSION_DENIED.into());
+    }
+    let imported = marker_count(output, "IMPORTED=");
+    let failed = marker_count(output, "FAILED=");
+    if imported > 0 || failed > 0 {
+        if let Some((_, rest)) = output.output.split_once(TAG_FAILED) {
+            let detail = one_line(rest);
+            return Err(if detail.is_empty() {
+                "镜像已导入，但打标签失败".into()
+            } else {
+                format!("镜像已导入，但打标签失败：{detail}")
+            });
+        }
+        let loaded: Vec<&str> = output
+            .output
+            .lines()
+            .filter(|l| l.trim_start().starts_with("Loaded image"))
+            .collect();
+        if imported == 0 {
+            // 一个都没成功：沿用单文件形态的错误提示
+            if output.output.contains(IMPORT_MISSING) {
+                return Err("远端文件不存在，请确认路径".into());
+            }
+            if let Some((_, rest)) = output.output.split_once(IMPORT_FAILED) {
+                let detail = one_line(rest);
+                return Err(if detail.is_empty() {
+                    "导入失败".into()
+                } else {
+                    format!("导入失败：{detail}")
+                });
+            }
+            return Err("导入失败".into());
+        }
+        let mut msg = if loaded.is_empty() {
+            format!("已导入 {imported} 个镜像")
+        } else {
+            loaded.join("；")
+        };
+        if failed > 0 {
+            msg.push_str(&format!("，{failed} 个失败"));
+        }
+        if let Some(tag) = tagged_ref(output) {
+            msg.push_str("，已打标签 ");
+            msg.push_str(tag);
+        }
+        return Ok(msg);
     }
     if output.output.contains(IMPORT_MISSING) {
         return Err("远端文件不存在，请确认路径".into());
@@ -1355,18 +1441,12 @@ pub(super) fn import_result(output: &ExecOutput) -> Result<String, String> {
             .lines()
             .filter(|l| l.trim_start().starts_with("Loaded image"))
             .collect();
-        let tagged = output
-            .output
-            .lines()
-            .find_map(|l| l.strip_prefix("TAGGED="))
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
         let mut msg = if loaded.is_empty() {
             "镜像已导入".to_string()
         } else {
             loaded.join("；")
         };
-        if let Some(tag) = tagged {
+        if let Some(tag) = tagged_ref(output) {
             msg.push_str("，已打标签 ");
             msg.push_str(tag);
         }
@@ -1385,6 +1465,86 @@ pub(super) fn import_result(output: &ExecOutput) -> Result<String, String> {
     }
     Err(format!(
         "导入失败（退出码 {:?}）：{}",
+        output.exit_code.unwrap_or(-1),
+        one_line(&output.output)
+    ))
+}
+
+/// 读取脚本输出里的 `KEY=<数字>` 计数标记（缺失按 0）
+fn marker_count(output: &ExecOutput, key: &str) -> u32 {
+    output
+        .output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(key))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// 读取脚本输出里的 `TAGGED=<标签>` 标记
+fn tagged_ref(output: &ExecOutput) -> Option<&str> {
+    output
+        .output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("TAGGED="))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/* =========================================================
+ *  给现有镜像打标签（docker tag）
+ * ========================================================= */
+
+/// 打标签脚本：`docker tag <image> <tag>`；目标标签需为完整镜像引用
+pub(super) fn build_tag_script(image: &str, tag: &str) -> Result<String, String> {
+    let image = validate_target("image", image)?;
+    let tag = validate_target("image", tag)?;
+    Ok(format!(
+        r#"{prelude}out=$("$DOCKER" tag {image_q} {tag_q} 2>&1)
+rc=$?
+if [ $rc -ne 0 ]; then
+  case "$out" in
+    *[Pp]ermission*denied*) echo '{denied}' ;;
+    *) echo '{failed}'; printf '%s\n' "$out" ;;
+  esac
+  exit 7
+fi
+printf 'TAGGED=%s\n' {tag_q}
+printf '%s\n' '{ok}'
+"#,
+        prelude = prelude(),
+        image_q = sq(&image),
+        tag_q = sq(&tag),
+        denied = DOCKER_PERMISSION_DENIED,
+        failed = TAG_FAILED,
+        ok = ACTION_OK,
+    ))
+}
+
+/// 打标签结果：成功给出「镜像 → 新标签」
+pub(super) fn tag_result(output: &ExecOutput, image: &str) -> Result<String, String> {
+    if output.timed_out {
+        return Err("打标签超时".into());
+    }
+    if output.output.contains(DOCKER_PERMISSION_DENIED) {
+        return Err(DOCKER_PERMISSION_DENIED.into());
+    }
+    if let Some((_, rest)) = output.output.split_once(TAG_FAILED) {
+        let detail = one_line(rest);
+        return Err(if detail.is_empty() {
+            "打标签失败".into()
+        } else {
+            format!("打标签失败：{detail}")
+        });
+    }
+    if output.output.contains(ACTION_OK) {
+        let tag = tagged_ref(output).unwrap_or("");
+        return Ok(format!("已为 {image} 打上标签 {tag}"));
+    }
+    if output.output.contains(DOCKER_MISSING) {
+        return Err("远端未安装 docker CLI".into());
+    }
+    Err(format!(
+        "打标签失败（退出码 {:?}）：{}",
         output.exit_code.unwrap_or(-1),
         one_line(&output.output)
     ))
@@ -2297,7 +2457,12 @@ not-a-mount-line
 
     #[test]
     fn builds_export_and_parses() {
-        let s = build_export_script("nginx:latest", "/tmp/nginx.tar", false).unwrap();
+        let s = build_export_script_multi(
+            &["nginx:latest".to_string()],
+            "/tmp/nginx.tar",
+            false,
+        )
+        .unwrap();
         assert!(s.contains("\"$DOCKER\" save -o '/tmp/nginx.tar' 'nginx:latest'"));
         assert!(s.contains("[ 0 -ne 1 ]"));
         assert_eq!(
@@ -2314,6 +2479,27 @@ not-a-mount-line
     }
 
     #[test]
+    fn builds_batch_export_script() {
+        let s = build_export_script_multi(
+            &["nginx:latest".to_string(), "redis:7".to_string()],
+            "/tmp/multi.tar",
+            true,
+        )
+        .unwrap();
+        // 多个镜像进同一个 save 命令
+        assert!(s.contains(
+            "\"$DOCKER\" save -o '/tmp/multi.tar' 'nginx:latest' 'redis:7'"
+        ));
+        assert!(s.contains("[ 1 -ne 1 ]"));
+        // 空列表直接拒绝
+        assert!(build_export_script_multi(&[], "/tmp/x.tar", false).is_err());
+        // 非法镜像名被拦下
+        assert!(
+            build_export_script_multi(&["bad image".to_string()], "/tmp/x.tar", false).is_err()
+        );
+    }
+
+    #[test]
     fn builds_import_and_parses() {
         let s = build_import_script("/tmp/nginx.tar", None).unwrap();
         assert!(s.contains("\"$DOCKER\" load -i '/tmp/nginx.tar'"));
@@ -2325,6 +2511,71 @@ not-a-mount-line
         assert!(import_result(&out("DOCKER_IMPORT_MISSING\n", 5))
             .unwrap_err()
             .contains("不存在"));
+    }
+
+    #[test]
+    fn builds_batch_import_script_and_summarizes() {
+        let s = build_import_script_multi(
+            &["/tmp/a.tar".to_string(), "/tmp/b.tar".to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(s.contains("\"$DOCKER\" load -i '/tmp/a.tar'"));
+        assert!(s.contains("\"$DOCKER\" load -i '/tmp/b.tar'"));
+        assert!(s.contains("IMPORTED=%s"));
+        assert!(s.contains("FAILED=%s"));
+        // 两个都成功
+        assert_eq!(
+            import_result(&out(
+                "Loaded image: nginx:latest\nLoaded image: redis:7\nDOCKER_IMPORT_OK\nIMPORTED=2\nFAILED=0\n",
+                0
+            ))
+            .unwrap(),
+            "Loaded image: nginx:latest；Loaded image: redis:7"
+        );
+        // 部分失败：成功数与失败数都报出来
+        let partial = import_result(&out(
+            "Loaded image: nginx:latest\nDOCKER_IMPORT_MISSING\nDOCKER_IMPORT_OK\nIMPORTED=1\nFAILED=1\n",
+            0
+        ))
+        .unwrap();
+        assert!(partial.contains("1 个失败"));
+        // 全部失败：保留单文件形态的错误语义
+        assert!(import_result(&out(
+            "DOCKER_IMPORT_MISSING\nDOCKER_IMPORT_OK\nIMPORTED=0\nFAILED=1\n",
+            0
+        ))
+        .unwrap_err()
+        .contains("不存在"));
+        assert!(import_result(&out(
+            "DOCKER_IMPORT_FAILED\nno space left\nDOCKER_IMPORT_OK\nIMPORTED=0\nFAILED=1\n",
+            5
+        ))
+        .unwrap_err()
+        .contains("no space left"));
+        // 空列表直接拒绝
+        assert!(build_import_script_multi(&[], None).is_err());
+    }
+
+    #[test]
+    fn tags_existing_image() {
+        let s = build_tag_script("nginx:latest", "nginx:my-tag").unwrap();
+        assert!(s.contains("\"$DOCKER\" tag 'nginx:latest' 'nginx:my-tag'"));
+        assert!(s.contains(TAG_FAILED));
+        assert_eq!(
+            tag_result(
+                &out("TAGGED=nginx:my-tag\nDOCKER_ACTION_OK\n", 0),
+                "nginx:latest"
+            )
+            .unwrap(),
+            "已为 nginx:latest 打上标签 nginx:my-tag"
+        );
+        assert!(tag_result(&out("DOCKER_TAG_FAILED\nconflict: unable to delete\n", 7), "nginx:latest")
+            .unwrap_err()
+            .contains("打标签失败"));
+        // 标签必须是完整镜像引用（非法字符被拦下）
+        assert!(build_tag_script("nginx:latest", "bad tag").is_err());
+        assert!(build_tag_script("nginx:latest", "nginx:my-tag").is_ok());
     }
 
     #[test]

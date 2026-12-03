@@ -471,6 +471,7 @@ pub fn run() {
             toolbox::toolbox_docker_import,
             toolbox::toolbox_docker_import_local,
             toolbox::toolbox_docker_pull,
+            toolbox::toolbox_docker_tag,
             toolbox::toolbox_docker_config_get,
             toolbox::toolbox_docker_config_save,
             toolbox::toolbox_docker_terminal_open,

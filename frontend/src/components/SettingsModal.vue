@@ -573,16 +573,23 @@ const PANELS: PanelDef[] = [
       {
         label: '连接与凭据',
         rows: [
-          { key: 'aiProvider', title: '服务商', desc: '选择后自动填充兼容 API 地址，仍可手动修改；均走 OpenAI 兼容协议', kind: 'select', width: 160, disabledKey: 'aiEnabled', keywords: 'AI 服务商 provider openai deepseek ollama 自定义',
+          { key: 'aiProvider', title: '服务商', desc: '选择后自动填充接口地址，仍可手动修改；Anthropic 预设会同时切换到原生协议', kind: 'select', width: 160, disabledKey: 'aiEnabled', keywords: 'AI 服务商 provider openai deepseek ollama anthropic 自定义 claude',
             options: [
               { v: 'custom', t: '自定义' },
               { v: 'openai', t: 'OpenAI' },
               { v: 'deepseek', t: 'DeepSeek' },
               { v: 'ollama', t: 'Ollama（本地）' },
+              { v: 'anthropic', t: 'Anthropic' },
             ] },
-          { key: 'aiBaseUrl', title: '接口地址 Base URL', desc: 'OpenAI 兼容接口地址', kind: 'text', width: 240, placeholder: 'https://api.openai.com/v1', disabledKey: 'aiEnabled', keywords: 'AI API 地址 base url openai' },
+          { key: 'aiApiFormat', title: '接口协议', desc: 'OpenAI 兼容走 chat/completions；Anthropic 原生走 /v1/messages（x-api-key 鉴权）', kind: 'select', width: 200, disabledKey: 'aiEnabled', keywords: 'AI 协议 格式 format openai 兼容 anthropic 原生 claude messages',
+            options: [
+              { v: 'openai', t: 'OpenAI 兼容' },
+              { v: 'anthropic', t: 'Anthropic 原生' },
+            ] },
+          { key: 'aiBaseUrl', title: '接口地址 Base URL', desc: 'OpenAI 兼容填 /v1 结尾；Anthropic 原生填 https://api.anthropic.com', kind: 'text', width: 240, placeholder: 'https://api.openai.com/v1', disabledKey: 'aiEnabled', keywords: 'AI API 地址 base url openai anthropic' },
           { key: 'aiApiKey', title: 'API 密钥', desc: '已加密存储于系统钥匙串；Ollama 本地服务可留空', kind: 'password', width: 240, placeholder: 'sk-…', disabledKey: 'aiEnabled', keywords: 'AI API Key 密钥 token 凭据' },
           { key: 'aiModel', title: '模型', desc: '命令生成场景推荐使用中等规模模型，延迟更低', kind: 'text', width: 240, placeholder: 'gpt-4o-mini', disabledKey: 'aiEnabled', keywords: 'AI 模型 model' },
+          { key: 'aiMaxTokens', title: '最大输出 Token', desc: 'Anthropic 原生协议必填（单次回复上限）；OpenAI 兼容协议不使用此项', kind: 'number', width: 140, min: 256, max: 200000, step: 1024, disabledKey: 'aiEnabled', keywords: 'AI token 上限 max tokens 输出 长度 anthropic' },
           { title: '测试连接', desc: '使用上方配置请求模型列表，验证地址与密钥是否可用', kind: 'buttons', disabledKey: 'aiEnabled', keywords: 'AI 测试 连接 test connection',
             actions: [{ id: 'testAiConnection', label: '测试连接' }] },
         ],
@@ -651,9 +658,12 @@ const AI_PROVIDER_URLS: Record<string, string> = {
   openai: 'https://api.openai.com/v1',
   deepseek: 'https://api.deepseek.com/v1',
   ollama: 'http://localhost:11434/v1',
+  anthropic: 'https://api.anthropic.com',
 }
-/** 切换服务商时快捷填充地址：仅当地址为空或仍停留在旧预设地址时跟随，保留用户手改值 */
+/** Anthropic 预设同时切到原生协议（其余预设保持当前协议不动） */
 watch(() => draft.aiProvider, (v, old) => {
+  if (v === 'anthropic') draft.aiApiFormat = 'anthropic'
+  else if (old === 'anthropic') draft.aiApiFormat = 'openai'
   const next = AI_PROVIDER_URLS[v]
   if (!next) return
   const prev = (old && AI_PROVIDER_URLS[old]) || ''
@@ -1433,7 +1443,7 @@ async function testAi() {
   }
   aiTesting.value = true
   try {
-    const r = await aiTestConnection(baseUrl, draft.aiApiKey.trim())
+    const r = await aiTestConnection(baseUrl, draft.aiApiKey.trim(), draft.aiApiFormat || 'openai')
     toast(`检测通过：${r.latencyMs} ms · HTTP ${r.status} · ${r.modelCount} 个可用模型`, 'ok', 3200)
   } catch (e) {
     toast(`连接失败：${typeof e === 'string' ? e : (e as Error)?.message ?? e}`, 'err', 4000)

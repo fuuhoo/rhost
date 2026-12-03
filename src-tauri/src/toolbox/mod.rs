@@ -927,20 +927,27 @@ pub async fn toolbox_docker_logs(
     Ok(result)
 }
 
-/// 导出镜像到远端 tar 文件；文件已存在返回 `DOCKER_EXPORT_EXISTS` 交给前端确认。
+/// 导出镜像到远端 tar 文件；支持一次导出多个镜像（打进同一个 tar）。
+/// 文件已存在返回 `DOCKER_EXPORT_EXISTS` 交给前端确认。
 #[tauri::command]
 pub async fn toolbox_docker_export(
     session_id: String,
-    image: String,
+    images: Vec<String>,
     path: String,
     overwrite: bool,
     sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<String, String> {
     let started = Instant::now();
-    let image = docker::validate_target("image", &image)?;
+    if images.is_empty() {
+        return Err("未选择要导出的镜像".to_string());
+    }
+    let mut checked: Vec<String> = Vec::with_capacity(images.len());
+    for img in &images {
+        checked.push(docker::validate_target("image", img)?);
+    }
     let path = docker::validate_remote_path(&path)?;
-    let script = docker::build_export_script(&image, &path, overwrite)?;
+    let script = docker::build_export_script_multi(&checked, &path, overwrite)?;
     let exec = run_docker(
         &manager,
         &session_id,
@@ -958,7 +965,7 @@ pub async fn toolbox_docker_export(
             "镜像导出失败",
             Some(serde_json::json!({
                 "op": "export",
-                "image": image,
+                "images": checked,
                 "path": path,
                 "overwrite": overwrite,
                 "elevated": exec.elevated,
@@ -977,7 +984,7 @@ pub async fn toolbox_docker_export(
         "镜像导出完成",
         Some(serde_json::json!({
             "op": "export",
-            "image": image,
+            "images": checked,
             "path": path,
             "size": size,
             "elevated": exec.elevated,
@@ -988,11 +995,12 @@ pub async fn toolbox_docker_export(
 }
 
 /// 导出镜像到本地文件：远端 `docker save` 到临时 tar → SFTP 下载 → 删除临时文件。
+/// 支持一次导出多个镜像（打进同一个 tar，共享层只存一份）。
 /// 下载进度经 [`Channel`] 推送；返回人读大小。
 #[tauri::command]
 pub async fn toolbox_docker_export_local(
     session_id: String,
-    image: String,
+    images: Vec<String>,
     local_path: String,
     sudo_password: Option<String>,
     task_id: u64,
@@ -1000,10 +1008,20 @@ pub async fn toolbox_docker_export_local(
     manager: State<'_, SessionManager>,
 ) -> Result<String, String> {
     let started = Instant::now();
-    let image = docker::validate_target("image", &image)?;
+    if images.is_empty() {
+        return Err("未选择要导出的镜像".to_string());
+    }
+    let mut checked: Vec<String> = Vec::with_capacity(images.len());
+    for img in &images {
+        checked.push(docker::validate_target("image", img)?);
+    }
     let local_path = docker::validate_local_path(&local_path)?;
-    let temp = docker::temp_tar_path(&image);
-    let script = docker::build_export_script(&image, &temp, true)?;
+    let label = checked
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or("image");
+    let temp = docker::temp_tar_path(label);
+    let script = docker::build_export_script_multi(&checked, &temp, true)?;
     let exec = run_docker(
         &manager,
         &session_id,
@@ -1032,7 +1050,7 @@ pub async fn toolbox_docker_export_local(
                 "镜像导出到本地失败",
                 Some(serde_json::json!({
                     "op": "export_local",
-                    "image": image,
+                    "images": checked,
                     "local": local_path,
                     "elevated": exec.elevated,
                     "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -1074,7 +1092,7 @@ pub async fn toolbox_docker_export_local(
             "镜像下载到本地失败",
             Some(serde_json::json!({
                 "op": "export_local",
-                "image": image,
+                "images": checked,
                 "local": local_path,
                 "size": size,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -1092,7 +1110,7 @@ pub async fn toolbox_docker_export_local(
         "镜像已导出到本地",
         Some(serde_json::json!({
             "op": "export_local",
-            "image": image,
+            "images": checked,
             "local": local_path,
             "size": size,
             "elevated": exec.elevated,
@@ -1225,19 +1243,31 @@ pub async fn toolbox_docker_import_local(
     Ok(summary)
 }
 
-/// 从远端 tar 文件导入镜像；`custom_tag` 为可选完整镜像引用，导入后追加标签。
+/// 从远端 tar 文件导入镜像；支持一次导入多个文件（逐个 `docker load`）。
+/// `custom_tag` 为可选完整镜像引用，导入后追加标签（仅单文件时可用）。
 #[tauri::command]
 pub async fn toolbox_docker_import(
     session_id: String,
-    path: String,
+    paths: Vec<String>,
     custom_tag: Option<String>,
     sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<String, String> {
     let started = Instant::now();
-    let path = docker::validate_remote_path(&path)?;
-    let tag = docker::validate_import_tag(custom_tag.as_deref())?;
-    let script = docker::build_import_script(&path, tag.as_deref())?;
+    if paths.is_empty() {
+        return Err("未指定镜像文件路径".to_string());
+    }
+    let mut checked: Vec<String> = Vec::with_capacity(paths.len());
+    for p in &paths {
+        checked.push(docker::validate_remote_path(p)?);
+    }
+    // 多文件时自定义标签会互相覆盖（同一标签只能指向一个镜像），直接忽略
+    let tag = if checked.len() == 1 {
+        docker::validate_import_tag(custom_tag.as_deref())?
+    } else {
+        None
+    };
+    let script = docker::build_import_script_multi(&checked, tag.as_deref())?;
     let exec = run_docker(
         &manager,
         &session_id,
@@ -1255,7 +1285,7 @@ pub async fn toolbox_docker_import(
             "镜像导入失败",
             Some(serde_json::json!({
                 "op": "import",
-                "path": path,
+                "paths": checked,
                 "tagged": tag.is_some(),
                 "elevated": exec.elevated,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -1273,7 +1303,64 @@ pub async fn toolbox_docker_import(
         "镜像导入完成",
         Some(serde_json::json!({
             "op": "import",
-            "path": path,
+            "paths": checked,
+            "tag": tag,
+            "elevated": exec.elevated,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        })),
+    );
+    Ok(summary)
+}
+
+/// 给现有镜像追加一个标签（`docker tag <image> <tag>`），不复制镜像层。
+/// 目标标签必须是完整镜像引用（如 `nginx:my-tag`）。
+#[tauri::command]
+pub async fn toolbox_docker_tag(
+    session_id: String,
+    image: String,
+    tag: String,
+    sudo_password: Option<String>,
+    manager: State<'_, SessionManager>,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let image = docker::validate_target("image", &image)?;
+    let script = docker::build_tag_script(&image, &tag)?;
+    let exec = run_docker(
+        &manager,
+        &session_id,
+        &script,
+        sudo_password.as_deref(),
+        LIST_TIMEOUT,
+    )
+    .await?;
+    let summary = docker::tag_result(&exec.out, &image).map_err(|e| {
+        applog::emit(
+            log::Level::Warn,
+            "toolbox",
+            ev::TOOLBOX_DOCKER_TRANSFER,
+            Some(&session_id),
+            "镜像打标签失败",
+            Some(serde_json::json!({
+                "op": "tag",
+                "image": image,
+                "tag": tag,
+                "elevated": exec.elevated,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "exit_code": exec.out.exit_code,
+                "err": e,
+            })),
+        );
+        e
+    })?;
+    applog::emit(
+        log::Level::Info,
+        "toolbox",
+        ev::TOOLBOX_DOCKER_TRANSFER,
+        Some(&session_id),
+        "镜像打标签完成",
+        Some(serde_json::json!({
+            "op": "tag",
+            "image": image,
             "tag": tag,
             "elevated": exec.elevated,
             "elapsed_ms": started.elapsed().as_millis() as u64,

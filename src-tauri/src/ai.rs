@@ -2,6 +2,8 @@
 //!
 //! 职责分层（后续 Agent/ReAct 在本层之上演进，协议层刻意不引 SDK）：
 //! - 协议：OpenAI 兼容 `chat/completions` 流式（SSE）与 `GET /models` 探活；
+//!   另支持 Anthropic 原生 Messages API（`/v1/messages`，见 [`anthropic`] 子模块），
+//!   两条协议在内部统一为 OpenAI 形状的消息，前端事件语义完全一致；
 //! - 凭据：API Key 仅存系统钥匙串（复用 [`crate::store`] 的跨平台封装），
 //!   旧版明文 `settings.aiApiKey` 作为只读回退，前端保存后即完成迁移；
 //! - 会话记录：按 scope（"global" | SSH 会话 id）落盘到 `app_config_dir/ai/chats/`；
@@ -26,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 use crate::applog;
 use crate::applog::persisted::{self, APP_CONFIG_FILE_NAME};
 use crate::store;
+
+pub(crate) mod anthropic;
 
 /// API Key 在系统钥匙串中的 account 名（service 复用 com.rhost.app）
 const AI_KEYRING_ACCOUNT: &str = "ai-api-key";
@@ -99,7 +103,43 @@ struct AiCfg {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    /// 接口协议：OpenAI 兼容（默认）/ Anthropic 原生 Messages API
+    format: AiFormat,
+    /// 单次回复的最大输出 token 数（Anthropic 协议必填；OpenAI 路径不使用）
+    max_tokens: u32,
 }
+
+/// 上游接口协议
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AiFormat {
+    /// OpenAI 兼容：`POST {base}/chat/completions`
+    Openai,
+    /// Anthropic 原生：`POST {base}/v1/messages`
+    Anthropic,
+}
+
+impl AiFormat {
+    /// 设置项字符串 → 协议（未知值按 OpenAI 兼容处理）
+    pub(crate) fn from_setting(v: Option<&str>) -> Self {
+        match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("anthropic") => AiFormat::Anthropic,
+            _ => AiFormat::Openai,
+        }
+    }
+
+    /// 协议 → 设置项字符串
+    pub(crate) fn as_setting(self) -> &'static str {
+        match self {
+            AiFormat::Openai => "openai",
+            AiFormat::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// Anthropic 协议的最大输出 token 缺省值（Claude 系列上下文上限内较稳的档位）
+const AI_MAX_TOKENS_DEFAULT: u32 = 8192;
+/// 最大输出 token 上限（防止误填撑爆计费）
+const AI_MAX_TOKENS_CEILING: u32 = 200_000;
 
 /// 读取 app_config.json 中的 AI 设置。
 /// Key 解析顺序：系统钥匙串 → 旧版明文 settings.aiApiKey（兼容迁移前版本）。
@@ -131,10 +171,18 @@ fn read_ai_settings(app: &AppHandle) -> Result<AiCfg, String> {
         return Err("未配置模型".to_string());
     }
     let api_key = keyring_or_legacy(s.get("aiApiKey").and_then(|v| v.as_str()))?;
+    let format = AiFormat::from_setting(s.get("aiApiFormat").and_then(|v| v.as_str()));
+    let max_tokens = s
+        .get("aiMaxTokens")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(1, AI_MAX_TOKENS_CEILING as u64) as u32)
+        .unwrap_or(AI_MAX_TOKENS_DEFAULT);
     Ok(AiCfg {
         base_url,
         model,
         api_key,
+        format,
+        max_tokens,
     })
 }
 
@@ -270,6 +318,7 @@ pub async fn ai_chat_stream(
         "AI 流式对话开始",
         Some(serde_json::json!({
             "model": cfg.model,
+            "protocol": cfg.format.as_setting(),
             "message_count": messages.len(),
             "enable_tools": enable_tools.unwrap_or(false),
             "plan_forced": plan_forced,
@@ -827,19 +876,43 @@ async fn run_stream(
     tool_choice: Option<serde_json::Value>,
 ) -> Result<(), String> {
     let client = http_client()?;
-    let url = format!("{}/chat/completions", cfg.base_url);
-    let mut req = client
-        .post(&url)
-        .json(&ChatRequest {
-            model: &cfg.model,
-            messages,
-            stream: true,
-            tools,
-            tool_choice,
-        });
-    if let Some(key) = &cfg.api_key {
-        req = req.bearer_auth(key);
-    }
+    // 两条协议各自构造请求：OpenAI 兼容 chat/completions / Anthropic 原生 messages
+    let req = match cfg.format {
+        AiFormat::Openai => {
+            let url = format!("{}/chat/completions", cfg.base_url);
+            let mut r = client.post(&url).json(&ChatRequest {
+                model: &cfg.model,
+                messages,
+                stream: true,
+                tools,
+                tool_choice,
+            });
+            if let Some(key) = &cfg.api_key {
+                r = r.bearer_auth(key);
+            }
+            r
+        }
+        AiFormat::Anthropic => {
+            let url = anthropic::messages_endpoint(&cfg.base_url);
+            let converted = anthropic::convert_messages(messages);
+            let body = anthropic::build_body(
+                &cfg.model,
+                cfg.max_tokens,
+                converted.system,
+                converted.messages,
+                tools.as_ref().and_then(anthropic::convert_tools),
+                tool_choice.as_ref().and_then(anthropic::convert_tool_choice),
+                true,
+            );
+            let mut r = client.post(&url).json(&body);
+            if let Some(key) = &cfg.api_key {
+                r = r
+                    .header("x-api-key", key)
+                    .header("anthropic-version", anthropic::ANTHROPIC_VERSION);
+            }
+            r
+        }
+    };
 
     // 建连阶段也可被中止
     let send_fut = req.send();
@@ -960,7 +1033,7 @@ async fn run_stream(
                 // 按行消费所有完整行，残余字节留待下个 chunk
                 while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                     let line: Vec<u8> = buf.drain(..=pos).collect();
-                    handle_sse_line(app, scope, &line, &mut acc)?;
+                    handle_sse_line(app, scope, &line, &mut acc, cfg.format)?;
                     if line_stops(&line) {
                         finish_stream(app, scope, &acc);
                         emit_done!("completed");
@@ -1059,13 +1132,14 @@ fn line_stops(line: &[u8]) -> bool {
     payload == "[DONE]"
 }
 
-/// 解析单行 SSE：`data: {json}` → 提取 delta.content / delta.reasoning_content 并推送，
-/// delta.tool_calls 分片累积进 acc，finish_reason 记录待流结束时裁决（M2.3）
+/// 解析单行 SSE：`data: {json}` → 按协议分派到 OpenAI / Anthropic 的帧处理，
+/// 两者产出的增量语义一致（正文 / 思考 / 工具调用分片）。
 fn handle_sse_line(
     app: &AppHandle,
     scope: &str,
     line: &[u8],
     acc: &mut StreamAcc,
+    format: AiFormat,
 ) -> Result<(), String> {
     let text = String::from_utf8_lossy(line);
     let Some(payload) = text.trim().strip_prefix("data:") else {
@@ -1079,7 +1153,7 @@ fn handle_sse_line(
         Ok(v) => v,
         Err(_) => return Ok(()), // 个别非 JSON 心跳行不致命
     };
-    // 上游错误帧（HTTP 200 但体内报错）
+    // 上游错误帧（HTTP 200 但体内报错）；两种协议都是顶层 error 对象
     if let Some(msg) = v.get("error").and_then(|e| {
         e.get("message")
             .and_then(|m| m.as_str())
@@ -1099,6 +1173,19 @@ fn handle_sse_line(
         );
         return Err(msg.to_string());
     }
+    match format {
+        AiFormat::Openai => handle_openai_frame(app, scope, &v, acc),
+        AiFormat::Anthropic => handle_anthropic_frame(app, scope, &v, acc),
+    }
+}
+
+/// OpenAI 兼容帧：`choices[0].delta` 取正文 / 思考 / tool_calls 分片
+fn handle_openai_frame(
+    app: &AppHandle,
+    scope: &str,
+    v: &serde_json::Value,
+    acc: &mut StreamAcc,
+) -> Result<(), String> {
     if let Some(fr) = v
         .pointer("/choices/0/finish_reason")
         .and_then(|f| f.as_str())
@@ -1142,6 +1229,78 @@ fn handle_sse_line(
     Ok(())
 }
 
+/// Anthropic 帧：事件类型在 `type` 字段
+/// - `content_block_start`（tool_use）→ 建立工具调用槽（id/name）
+/// - `content_block_delta` → text_delta（正文）/ thinking_delta（思考）/ input_json_delta（参数）
+/// - `message_delta` → stop_reason
+fn handle_anthropic_frame(
+    app: &AppHandle,
+    scope: &str,
+    v: &serde_json::Value,
+    acc: &mut StreamAcc,
+) -> Result<(), String> {
+    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    match ty {
+        "content_block_start" => {
+            if let Some(cb) = v.get("content_block") {
+                if cb.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                    let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    let slot = acc.tool_calls.entry(idx).or_default();
+                    if let Some(id) = cb.get("id").and_then(|x| x.as_str()) {
+                        slot.id = id.to_string();
+                    }
+                    if let Some(n) = cb.get("name").and_then(|x| x.as_str()) {
+                        slot.name = n.to_string();
+                    }
+                }
+            }
+        }
+        "content_block_delta" => {
+            let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+            let Some(delta) = v.get("delta") else {
+                return Ok(());
+            };
+            match delta.get("type").and_then(|t| t.as_str()) {
+                Some("text_delta") => {
+                    if let Some(t) = delta.get("text").and_then(|t| t.as_str()) {
+                        if !t.is_empty() {
+                            acc.content.push_str(t);
+                            let _ = app.emit(
+                                "ai-token",
+                                serde_json::json!({ "scope": scope, "kind": "content", "delta": t }),
+                            );
+                        }
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(t) = delta.get("thinking").and_then(|t| t.as_str()) {
+                        if !t.is_empty() {
+                            let _ = app.emit(
+                                "ai-token",
+                                serde_json::json!({ "scope": scope, "kind": "reasoning", "delta": t }),
+                            );
+                        }
+                    }
+                }
+                Some("input_json_delta") => {
+                    if let Some(pj) = delta.get("partial_json").and_then(|t| t.as_str()) {
+                        let slot = acc.tool_calls.entry(idx).or_default();
+                        slot.arguments.push_str(pj);
+                    }
+                }
+                _ => {}
+            }
+        }
+        "message_delta" => {
+            if let Some(sr) = v.pointer("/delta/stop_reason").and_then(|s| s.as_str()) {
+                acc.finish_reason = Some(sr.to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// 累积单个 tool_call 分片（独立函数便于单元测试）
 fn acc_tool_call(acc: &mut StreamAcc, tc: &serde_json::Value) {
     let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
@@ -1177,22 +1336,37 @@ pub struct AiTestResult {
 
 /// 测试连接：使用设置面板草稿值（可能尚未保存）请求模型列表。
 /// `api_key` 为空串/None 时依次回退：钥匙串 → 已保存明文。
+/// `format` 决定鉴权与端点形态：OpenAI 兼容走 `Bearer`，Anthropic 走 `x-api-key`
+/// + `anthropic-version`，端点为 `/v1/models`。
 #[tauri::command]
 pub async fn ai_test_connection(
     app: AppHandle,
     base_url: String,
     api_key: Option<String>,
+    format: Option<String>,
 ) -> Result<AiTestResult, String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("未配置接口地址 Base URL".to_string());
     }
     let key = resolve_api_key(&app, api_key.as_deref())?;
+    let fmt = AiFormat::from_setting(format.as_deref());
 
     let client = http_client()?;
-    let mut req = client.get(format!("{base}/models"));
+    let url = match fmt {
+        AiFormat::Openai => format!("{base}/models"),
+        AiFormat::Anthropic => anthropic::models_endpoint(base),
+    };
+    let mut req = client.get(url);
     if let Some(k) = &key {
-        req = req.bearer_auth(k);
+        match fmt {
+            AiFormat::Openai => req = req.bearer_auth(k),
+            AiFormat::Anthropic => {
+                req = req
+                    .header("x-api-key", k)
+                    .header("anthropic-version", anthropic::ANTHROPIC_VERSION)
+            }
+        }
     }
 
     let started = Instant::now();
@@ -1397,16 +1571,46 @@ async fn chat_non_stream(
     wired.extend(messages);
 
     let client = http_client()?;
-    let url = format!("{}/chat/completions", cfg.base_url);
-    let mut req = client.post(&url).json(&ChatRequest {
-        model: &cfg.model,
-        messages: &wired,
-        stream: false,
-        tools: None,
-        tool_choice: None,
-    });
+    // 两条协议各自的请求体；响应解析同样分派
+    let (url, body, anthropic) = match cfg.format {
+        AiFormat::Openai => (
+            format!("{}/chat/completions", cfg.base_url),
+            serde_json::to_value(ChatRequest {
+                model: &cfg.model,
+                messages: &wired,
+                stream: false,
+                tools: None,
+                tool_choice: None,
+            })
+            .unwrap_or_else(|_| serde_json::json!({})),
+            false,
+        ),
+        AiFormat::Anthropic => {
+            let converted = anthropic::convert_messages(&wired);
+            (
+                anthropic::messages_endpoint(&cfg.base_url),
+                anthropic::build_body(
+                    &cfg.model,
+                    cfg.max_tokens,
+                    converted.system,
+                    converted.messages,
+                    None,
+                    None,
+                    false,
+                ),
+                true,
+            )
+        }
+    };
+    let mut req = client.post(&url).json(&body);
     if let Some(key) = &cfg.api_key {
-        req = req.bearer_auth(key);
+        if anthropic {
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", anthropic::ANTHROPIC_VERSION);
+        } else {
+            req = req.bearer_auth(key);
+        }
     }
 
     let resp = timeout(std::time::Duration::from_secs(180), req.send())
@@ -1419,15 +1623,22 @@ async fn chat_non_stream(
         let snippet: String = body.chars().take(300).collect();
         return Err(format!("模型服务返回 HTTP {status}: {snippet}"));
     }
-    let data: NonStreamResp = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析响应失败: {e}"))?;
-    let content = data
-        .choices
-        .first()
-        .map(|c| c.message.content.trim().to_string())
-        .unwrap_or_default();
+    let content = if anthropic {
+        let data: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析响应失败: {e}"))?;
+        anthropic::parse_text_response(&data)
+    } else {
+        let data: NonStreamResp = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析响应失败: {e}"))?;
+        data.choices
+            .first()
+            .map(|c| c.message.content.trim().to_string())
+            .unwrap_or_default()
+    };
     if content.is_empty() {
         return Err("模型返回了空内容".to_string());
     }
@@ -1768,6 +1979,16 @@ mod tests {
         assert!(line_stops(b"data:[DONE] \r\n"));
         assert!(!line_stops(b"data: {}\n"));
         assert!(!line_stops(b"\n"));
+    }
+
+    #[test]
+    fn ai_format_setting_parsing() {
+        assert_eq!(AiFormat::from_setting(None), AiFormat::Openai);
+        assert_eq!(AiFormat::from_setting(Some("openai")), AiFormat::Openai);
+        assert_eq!(AiFormat::from_setting(Some("Anthropic")), AiFormat::Anthropic);
+        assert_eq!(AiFormat::from_setting(Some(" unknown ")), AiFormat::Openai);
+        assert_eq!(AiFormat::Anthropic.as_setting(), "anthropic");
+        assert_eq!(AiFormat::Openai.as_setting(), "openai");
     }
 
     #[test]

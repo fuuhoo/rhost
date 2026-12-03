@@ -115,14 +115,18 @@ export interface AppSettings {
   /* ---- AI 助手 ---- */
   /** AI 功能总开关：关闭后右侧栏隐藏 AI 入口 */
   aiEnabled: boolean
-  /** 模型服务商预设：custom 自定义 / openai / deepseek / ollama（仅快捷填充 aiBaseUrl，不锁定） */
+  /** 模型服务商预设：custom 自定义 / openai / deepseek / ollama / anthropic（仅快捷填充 aiBaseUrl，不锁定） */
   aiProvider: string
-  /** 模型服务地址（OpenAI 兼容 API） */
+  /** 接口协议：openai（OpenAI 兼容 chat/completions）/ anthropic（Anthropic 原生 /v1/messages） */
+  aiApiFormat: string
+  /** 模型服务地址（OpenAI 兼容 API；Anthropic 原生协议填 https://api.anthropic.com） */
   aiBaseUrl: string
   /** API 密钥（仅保存时一次性使用，真实值存于系统钥匙串；此处常态为空，留空表示不修改） */
   aiApiKey: string
   /** 模型名称 */
   aiModel: string
+  /** 单次回复最大输出 token 数（Anthropic 协议必填项；OpenAI 协议不使用） */
+  aiMaxTokens: number
   /** 启用技能注入（app_config_dir/ai/skills/ 目录下的 .md 文件） */
   aiSkillsEnabled: boolean
   /** 技能禁用名单：fileName 数组，命中即不注入（默认 [] 全部启用） */
@@ -298,9 +302,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
 
   aiEnabled: true,
   aiProvider: 'custom',
+  aiApiFormat: 'openai',
   aiBaseUrl: '',
   aiApiKey: '',
   aiModel: '',
+  aiMaxTokens: 8192,
   aiSkillsEnabled: true,
   aiSkillsDisabled: [],
   aiRulesEnabled: true,

@@ -953,7 +953,8 @@ const transfer = ref<{
   kind: 'export' | 'import' | 'pull'
   /** 本地：原生文件选择 + SFTP 中转；远端：直接读写远端路径 */
   mode: 'local' | 'remote'
-  image?: string
+  /** 导出：待导出的镜像（1..n 张打进同一个 tar）；拉取：镜像地址 */
+  images: string[]
   path: string
   /** 导入时选中的本地文件（选文件夹时展开为其中全部镜像文件） */
   localFiles: string[]
@@ -968,12 +969,45 @@ const transfer = ref<{
   pct: number
 } | null>(null)
 
+/* ---- 镜像多选（批量导出/批量打标签的来源） ---- */
+const imageSel = ref<Set<string>>(new Set())
+const selectedImages = computed(() => [...imageSel.value])
+
+function toggleImageSel(ref: string) {
+  const next = new Set(imageSel.value)
+  if (next.has(ref)) next.delete(ref)
+  else next.add(ref)
+  imageSel.value = next
+}
+
+const allImagesSelected = computed(
+  () => sortedImages.value.length > 0 && sortedImages.value.every(img => imageSel.value.has(imageRef(img))),
+)
+
+function toggleAllImages() {
+  if (allImagesSelected.value) {
+    imageSel.value = new Set()
+    return
+  }
+  imageSel.value = new Set(sortedImages.value.map(img => imageRef(img)))
+}
+
+/** 镜像列表刷新后剔除已不存在的选中项 */
+function pruneImageSel() {
+  const alive = new Set((docker.value?.images ?? []).map(img => imageRef(img)))
+  const next = new Set([...imageSel.value].filter(r => alive.has(r)))
+  if (next.size !== imageSel.value.size) imageSel.value = next
+}
+
 let transferTaskSeq = 0
 const nextTransferTask = () => ++transferTaskSeq
 
 const transferTitle = computed(() => {
   const kind = transfer.value?.kind
-  if (kind === 'export') return '导出镜像'
+  if (kind === 'export') {
+    const n = transfer.value?.images.length ?? 0
+    return n > 1 ? `批量导出 ${n} 个镜像` : '导出镜像'
+  }
   if (kind === 'import') return '导入镜像'
   return '拉取镜像'
 })
@@ -981,9 +1015,13 @@ const transferTitle = computed(() => {
 /** docker load 可识别的压缩包扩展名 */
 const TAR_EXT = /\.(tar|tar\.gz|tgz|tar\.xz|txz|tar\.bz2|tbz2|tar\.zst|tar\.zstd)$/i
 
-function exportFileName(image?: string) {
-  const name = (image ?? 'image').replace(/[^A-Za-z0-9._-]+/g, '_') || 'image'
-  return `${name}.tar`
+/** 导出文件名：单镜像用镜像名，多镜像用 images-N */
+function exportFileName(images: string[]) {
+  if (images.length === 1) {
+    const name = (images[0] ?? 'image').replace(/[^A-Za-z0-9._-]+/g, '_') || 'image'
+    return `${name}.tar`
+  }
+  return `images-${images.length}.tar`
 }
 
 /** 拼接本地路径：沿用目录自身的分隔符（Windows 反斜杠） */
@@ -1001,21 +1039,26 @@ const importSourceLabel = computed(() => {
 const tagDisabled = computed(() => {
   const t = transfer.value
   if (!t || t.busy) return true
-  return t.kind === 'import' && t.mode === 'local' && t.localFiles.length > 1
+  if (t.kind !== 'import') return false
+  // 批量导入不支持自定义标签：同一标签只能指向一个镜像，多份时标签会互相覆盖
+  if (t.mode === 'local') return t.localFiles.length > 1
+  return t.path.split(/[\s,;]+/).filter(s => s.trim()).length > 1
 })
 
-function startExport(img: DockerImage) {
-  const name = imageRef(img).replace(/[^A-Za-z0-9._-]+/g, '_') || 'image'
+/** 打开导出面板：单张镜像或选中的多张（多张打进同一个 tar） */
+function startExport(images: string[]) {
+  if (!images.length) return
+  const name = exportFileName(images)
   transfer.value = {
-    kind: 'export', mode: 'local', image: imageRef(img),
-    path: `/tmp/${name}.tar`, localFiles: [], localTarget: '', localFolder: false,
+    kind: 'export', mode: 'local', images: [...images],
+    path: `/tmp/${name}`, localFiles: [], localTarget: '', localFolder: false,
     tag: '', busy: false, stage: '', pct: 0,
   }
 }
 
 function startImport() {
   transfer.value = {
-    kind: 'import', mode: 'local', path: '/tmp/image.tar',
+    kind: 'import', mode: 'local', images: [], path: '/tmp/image.tar',
     localFiles: [], localTarget: '', localFolder: false,
     tag: '', busy: false, stage: '', pct: 0,
   }
@@ -1023,9 +1066,48 @@ function startImport() {
 
 function startPull() {
   transfer.value = {
-    kind: 'pull', mode: 'remote', image: '', path: '',
+    kind: 'pull', mode: 'remote', images: [], path: '',
     localFiles: [], localTarget: '', localFolder: false,
     tag: '', busy: false, stage: '', pct: 0,
+  }
+}
+
+/* ---- 给现有镜像打标签 ---- */
+const tagDialog = ref<{ image: string; tag: string; busy: boolean } | null>(null)
+
+function startTag(img: DockerImage) {
+  tagDialog.value = { image: imageRef(img), tag: '', busy: false }
+}
+
+function closeTag() {
+  if (!tagDialog.value?.busy) tagDialog.value = null
+}
+
+async function submitTag() {
+  const sid = backendId.value
+  const d = tagDialog.value
+  if (!sid || !d) return
+  const tag = d.tag.trim()
+  if (!tag) {
+    error.value = '请填写目标标签，例如 nginx:my-tag'
+    return
+  }
+  d.busy = true
+  error.value = ''
+  try {
+    const msg = await runElevated(pw => invoke<string>('toolbox_docker_tag', {
+      sessionId: sid,
+      image: d.image,
+      tag,
+      sudoPassword: pw,
+    }))
+    toast(msg, 'ok', 2600)
+    tagDialog.value = null
+    await loadDocker()
+  } catch (e) {
+    reportError(e)
+  } finally {
+    if (tagDialog.value) tagDialog.value.busy = false
   }
 }
 
@@ -1036,7 +1118,7 @@ function closeTransfer() {
 async function pickExportTarget(kind: 'file' | 'folder') {
   const t = transfer.value
   if (!t || t.kind !== 'export') return
-  const name = exportFileName(t.image)
+  const name = exportFileName(t.images)
   if (kind === 'file') {
     const path = await saveDialog({
       title: '导出镜像到本地',
@@ -1104,7 +1186,7 @@ async function submitTransfer() {
   const customTag = t.tag.trim() || null
 
   if (t.kind === 'pull') {
-    const image = (t.image ?? '').trim()
+    const image = (t.images[0] ?? '').trim()
     if (!image) {
       error.value = '请填写镜像地址'
       return
@@ -1151,8 +1233,8 @@ async function submitTransfer() {
         return
       }
     }
-    const image = t.image
-    if (!image) return
+    const images = t.images
+    if (!images.length) return
     t.busy = true
     t.stage = '正在打包镜像'
     t.pct = 0
@@ -1168,7 +1250,7 @@ async function submitTransfer() {
     try {
       const size = await runElevated(pw => invoke<string>('toolbox_docker_export_local', {
         sessionId: sid,
-        image,
+        images,
         localPath: target,
         sudoPassword: pw,
         taskId: nextTransferTask(),
@@ -1176,6 +1258,7 @@ async function submitTransfer() {
       }))
       toast(`镜像已导出到 ${target}（${size}）`, 'ok', 3200)
       transfer.value = null
+      imageSel.value = new Set()
     } catch (e) {
       reportError(e)
     } finally {
@@ -1243,20 +1326,24 @@ async function submitTransfer() {
     return
   }
 
-  const path = t.path.trim()
-  if (!path) {
-    error.value = '请填写远端文件路径'
-    return
-  }
-  t.busy = true
-  error.value = ''
-  try {
-    if (t.kind === 'export' && t.image) {
-      const image = t.image
+  if (t.kind === 'export') {
+    const images = t.images
+    if (!images.length) {
+      error.value = '未选择要导出的镜像'
+      return
+    }
+    const path = t.path.trim()
+    if (!path) {
+      error.value = '请填写远端文件路径'
+      return
+    }
+    t.busy = true
+    error.value = ''
+    try {
       const run = (overwrite: boolean) => runElevated(pw =>
         invoke<string>('toolbox_docker_export', {
           sessionId: sid,
-          image,
+          images,
           path,
           overwrite,
           sudoPassword: pw,
@@ -1280,17 +1367,36 @@ async function submitTransfer() {
       }
       toast(`镜像已导出到 ${path}（${size}）`, 'ok', 2800)
       transfer.value = null
-    } else {
-      const summary = await runElevated(pw => invoke<string>('toolbox_docker_import', {
-        sessionId: sid,
-        path,
-        customTag,
-        sudoPassword: pw,
-      }))
-      toast(summary, 'ok', 2800)
-      transfer.value = null
-      await loadDocker()
+      imageSel.value = new Set()
+    } catch (e) {
+      reportError(e)
+    } finally {
+      if (transfer.value) transfer.value.busy = false
     }
+    return
+  }
+
+  // 导入（远端）：路径可填多个，逗号/换行/空格分隔
+  const paths = t.path
+    .split(/[\s,;]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  if (!paths.length) {
+    error.value = '请填写远端文件路径'
+    return
+  }
+  t.busy = true
+  error.value = ''
+  try {
+    const summary = await runElevated(pw => invoke<string>('toolbox_docker_import', {
+      sessionId: sid,
+      paths,
+      customTag: paths.length === 1 ? customTag : null,
+      sudoPassword: pw,
+    }))
+    toast(summary, 'ok', 2800)
+    transfer.value = null
+    await loadDocker()
   } catch (e) {
     reportError(e)
   } finally {
@@ -1471,6 +1577,7 @@ async function loadDocker() {
       sessionId: sid,
       sudoPassword: pw,
     }))
+    pruneImageSel()
   } catch (e) {
     reportError(e)
   } finally {
@@ -2513,6 +2620,12 @@ onUnmounted(() => {
                     :disabled="!!busy || !!transfer" @click="startImport"
                   >导入镜像</button>
                   <button
+                    v-if="dockerView === 'images'" class="tbx-btn"
+                    :disabled="!!busy || !!transfer || !imageSel.size"
+                    :title="imageSel.size ? `导出选中的 ${imageSel.size} 个镜像（同一个 tar）` : '先勾选要导出的镜像'"
+                    @click="startExport(selectedImages)"
+                  >批量导出{{ imageSel.size ? ` (${imageSel.size})` : '' }}</button>
+                  <button
                     v-if="dockerView === 'networks'" class="tbx-btn"
                     :disabled="!!busy" @click="netCreate ? (netCreate = null) : openNetCreate()"
                   >{{ netCreate ? '取消新建' : '新建网络' }}</button>
@@ -2601,12 +2714,30 @@ onUnmounted(() => {
 
               <!-- 镜像列表 -->
               <template v-else-if="dockerView === 'images'">
+                <!-- 打标签：给已有镜像追加一个标签 -->
+                <div v-if="tagDialog" class="dk-transfer">
+                  <span class="dk-transfer-title">打标签</span>
+                  <span class="mono ellipsis dk-transfer-img" :title="tagDialog.image">
+                    {{ tagDialog.image }}
+                  </span>
+                  <input
+                    v-model="tagDialog.tag" class="tbx-input dk-transfer-tag"
+                    placeholder="目标标签（完整引用），如 nginx:my-tag"
+                    :disabled="tagDialog.busy" autocomplete="off" spellcheck="false"
+                    @keydown.enter.prevent="submitTag"
+                  />
+                  <button class="tbx-btn primary" :disabled="tagDialog.busy" @click="submitTag">
+                    {{ tagDialog.busy ? '处理中…' : '打标签' }}
+                  </button>
+                  <button class="tbx-link" :disabled="tagDialog.busy" @click="closeTag">取消</button>
+                </div>
                 <div v-if="transfer" class="dk-transfer">
                   <span class="dk-transfer-title">{{ transferTitle }}</span>
                   <span
-                    v-if="transfer.kind === 'export' && transfer.image"
-                    class="mono ellipsis dk-transfer-img" :title="transfer.image"
-                  >{{ transfer.image }}</span>
+                    v-if="transfer.kind === 'export' && transfer.images.length"
+                    class="mono ellipsis dk-transfer-img"
+                    :title="transfer.images.join('\n')"
+                  >{{ transfer.images.length > 1 ? `${transfer.images.length} 个镜像` : transfer.images[0] }}</span>
                   <select
                     v-if="transfer.kind !== 'pull'" v-model="transfer.mode"
                     class="tbx-input tbx-select dk-transfer-mode" :disabled="transfer.busy"
@@ -2617,7 +2748,7 @@ onUnmounted(() => {
                   </select>
 
                   <input
-                    v-if="transfer.kind === 'pull'" v-model="transfer.image"
+                    v-if="transfer.kind === 'pull'" v-model="transfer.images[0]"
                     class="tbx-input dk-transfer-path"
                     placeholder="镜像地址，如 harbor.example.com/team/app:1.0"
                     :disabled="transfer.busy" autocomplete="off" spellcheck="false"
@@ -2660,12 +2791,12 @@ onUnmounted(() => {
                     </template>
                     <input
                       v-else v-model="transfer.path" class="tbx-input dk-transfer-path"
-                      placeholder="远端 tar 路径，如 /tmp/image.tar"
+                      placeholder="远端 tar 路径，如 /tmp/image.tar；多个路径用逗号或空格分隔"
                       :disabled="transfer.busy" autocomplete="off" spellcheck="false"
                     />
                     <input
                       v-model="transfer.tag" class="tbx-input dk-transfer-tag"
-                      :placeholder="transfer.mode === 'local' && transfer.localFiles.length > 1
+                      :placeholder="tagDisabled
                         ? '批量导入不支持自定义标签'
                         : '自定义标签（可选，完整引用），如 nginx:my-tag'"
                       :disabled="tagDisabled" autocomplete="off" spellcheck="false"
@@ -2683,6 +2814,13 @@ onUnmounted(() => {
                   <button class="tbx-link" :disabled="transfer.busy" @click="closeTransfer">取消</button>
                 </div>
                 <div class="dk-head dk-cols-image" :style="dockerGridStyle('images')">
+                  <span class="dk-th dk-check" title="全选 / 取消全选">
+                    <input
+                      type="checkbox" :checked="allImagesSelected"
+                      :disabled="!sortedImages.length"
+                      @change="toggleAllImages"
+                    />
+                  </span>
                   <span
                     v-for="(col, i) in DOCKER_COLUMNS.images" :key="col.label"
                     class="dk-th"
@@ -2695,7 +2833,7 @@ onUnmounted(() => {
                     </span>
                     <span
                       v-if="i < DOCKER_COLUMNS.images.length - 1" class="dk-resizer"
-                      @click.stop @pointerdown.stop.prevent="startColResize('images', $event, i)"
+                      @click.stop @pointerdown.stop.prevent="startColResize('images', $event, i + 1)"
                     ></span>
                   </span>
                 </div>
@@ -2709,12 +2847,21 @@ onUnmounted(() => {
                     v-for="img in sortedImages" :key="imageRef(img)" class="dk-row dk-cols-image"
                     :style="dockerGridStyle('images')"
                   >
+                    <span class="dk-check">
+                      <input
+                        type="checkbox" :checked="imageSel.has(imageRef(img))"
+                        :title="`选择 ${imageRef(img)}`"
+                        @click.stop
+                        @change="toggleImageSel(imageRef(img))"
+                      />
+                    </span>
                     <span class="ellipsis mono" :title="imageRef(img)">{{ imageRef(img) }}</span>
                     <span class="mono muted" :title="img.id">{{ shortId(img.id) }}</span>
                     <span>{{ img.size }}</span>
                     <span class="ellipsis" :title="img.created">{{ img.created }}</span>
                     <span class="dk-ops">
-                      <button class="tbx-link" :disabled="!!busy || !!transfer?.busy" @click="startExport(img)">导出</button>
+                      <button class="tbx-link" :disabled="!!busy || !!transfer?.busy" @click="startExport([imageRef(img)])">导出</button>
+                      <button class="tbx-link" :disabled="!!busy || !!tagDialog?.busy" @click="startTag(img)">打标签</button>
                       <button class="tbx-link danger" :disabled="!!busy" @click="removeImage(img)">删除</button>
                     </span>
                   </div>
@@ -3586,7 +3733,20 @@ onUnmounted(() => {
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.1fr) 140px minmax(0, 1fr) 110px 170px;
 }
 .dk-cols-image {
-  grid-template-columns: minmax(0, 1.6fr) 110px 76px 110px 76px;
+  grid-template-columns: 22px minmax(0, 1.6fr) 110px 76px 110px 76px;
+}
+/* 镜像表勾选列：表头全选 + 行内单选 */
+.dk-check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dk-check input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--green);
 }
 .dk-cols-network {
   grid-template-columns: minmax(0, 1.1fr) 58px minmax(0, 1.35fr) minmax(0, 1.35fr) 138px 56px;

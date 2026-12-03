@@ -116,6 +116,11 @@ pub enum SshError {
     Channel(String),
     #[error("会话不存在或已关闭")]
     NotFound,
+    /// 远端 shell 正忙（用户有未回车的半截命令）：SFTP→Shell 的 cd 同步被跳过，
+    /// 避免把半截命令一起执行。前缀 SHELL_BUSY 是前后端约定的协议标记，
+    /// 前端据此提示「终端有未完成的输入，已跳过目录同步」
+    #[error("SHELL_BUSY: {0}")]
+    ShellBusy(String),
     #[error("会话已关闭")]
     Closed,
     #[error("传输已取消")]

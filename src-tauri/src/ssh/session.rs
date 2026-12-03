@@ -898,6 +898,12 @@ pub struct SshSession {
     /// 写侧 sync_shell_cd 武装，读侧 merge_task/flush 消费（见 [`cd_gate`]）。
     /// 用 Vec 而非单槽：连续快速切目录时多条 cd 的回显都要剥。
     pub(super) cd_strip: Arc<Mutex<Vec<(Vec<u8>, Instant)>>>,
+    /// 远端 shell 是否停在空闲提示符（行编辑缓冲区为空、可以安全注入命令）。
+    /// true：刚收到提示符刷新标记（OSC 6667）且用户此后没有键入；
+    /// false：用户键入过（行缓冲区里可能有半截命令）。
+    /// SFTP→Shell 的 cd 同步据此决定是否注入——用户正在敲命令时注入
+    /// `cd <path>\n` 会把半截命令一起执行（见 [`SshSession::sync_shell_cd`]）。
+    pub(super) shell_at_prompt: Arc<AtomicBool>,
     /// 端口转发管理器：与 ClientHandler 共享 RemoteRegistry / 全局闸门，
     /// 与 SFTP 子系统、metrics 采集器平级，共用同一条已认证主连接
     tunnel: TunnelManager,
@@ -912,6 +918,17 @@ pub struct SshSession {
     /// `sftp://` 外部连接：本会话没有 PTY，那条唯一通道就是 SFTP 子系统。
     /// 据此放行 SFTP（否则会被 single_channel 误拦）、并让 PTY 相关调用静默空转
     sftp_only: bool,
+}
+
+/// 用户键入 → 远端 shell 的行编辑缓冲区可能残留半截命令，禁止注入命令。
+/// （提示符刷新标记到达前都视为「有未完成输入」）
+fn mark_shell_input(flag: &AtomicBool) {
+    flag.store(false, Ordering::Release);
+}
+
+/// 提示符刷新（OSC 6667 CWD 标记）→ 行编辑缓冲区为空，恢复允许注入
+fn mark_shell_prompt(flag: &AtomicBool) {
+    flag.store(true, Ordering::Release);
 }
 
 /// 展开路径开头的 ~ 为当前用户家目录（不引入 shellexpand 依赖）
@@ -1421,6 +1438,8 @@ impl SshSession {
         });
         let cwd = Arc::new(Mutex::new(None));
         let cd_strip = Arc::new(Mutex::new(Vec::new()));
+        // 刚建连时远端 shell 停在提示符上（行编辑缓冲区为空），可安全注入命令
+        let shell_at_prompt = Arc::new(AtomicBool::new(true));
 
         let metrics_frame_tx = if cfg.sftp_only {
             drop(event_tx);
@@ -1479,6 +1498,7 @@ impl SshSession {
                 init_inject,
                 cwd.clone(),
                 cd_strip.clone(),
+                shell_at_prompt.clone(),
             ));
             tokio::spawn(write_task(write_half, write_rx, cancel.clone()));
             metrics_frame_tx
@@ -1538,6 +1558,7 @@ impl SshSession {
                 sftp,
                 cwd,
                 cd_strip,
+                shell_at_prompt,
                 tunnel,
                 dc_state,
                 init_script_path,
@@ -1553,6 +1574,11 @@ impl SshSession {
         // sftp:// 外部连接没有 PTY：输入无处可去，静默空转而不是报错
         if self.sftp_only {
             return Ok(());
+        }
+        // 用户键入过：行编辑缓冲区可能残留半截命令，
+        // 此时禁止 SFTP→Shell 注入 cd（否则半截命令会被一起执行）
+        if !data.is_empty() {
+            mark_shell_input(&self.shell_at_prompt);
         }
         self.write_tx
             .send(WriteReq::Data(data))
@@ -1639,6 +1665,14 @@ impl SshSession {
         // 没有 PTY 就没有 shell 可同步（SFTP 面板会忽略本返回值）
         if self.sftp_only {
             return Ok(());
+        }
+        // 用户在终端里敲了半截命令还没回车：此时注入 `cd <path>\n` 会把那半截
+        // 命令一起执行（用户只是切了个目录，却把半截命令跑了）。跳过注入，
+        // 由前端提示用户；用户按完 Enter / Ctrl-C 后提示符刷新即可恢复同步。
+        if !self.shell_at_prompt.load(Ordering::Acquire) {
+            return Err(super::SshError::ShellBusy(
+                "终端有未回车的输入，已跳过目录同步（按 Enter 或 Ctrl-C 后自动恢复）".into(),
+            ));
         }
         let quoted = format!("'{}'", path.replace('\'', "'\\''"));
         let cmd = format!("cd {quoted}\n");
@@ -2162,6 +2196,7 @@ async fn merge_task(
     init_inject: Option<(Vec<u8>, Vec<u8>, mpsc::Sender<WriteReq>)>,
     cwd: Arc<Mutex<Option<String>>>,
     cd_strip: Arc<Mutex<Vec<(Vec<u8>, Instant)>>>,
+    shell_at_prompt: Arc<AtomicBool>,
 ) {
     let mut buf = BytesMut::with_capacity(MERGE_BYTES * 2);
     // 合并窗口定时器：仅在窗口开启时参与 select
@@ -2221,6 +2256,8 @@ async fn merge_task(
                         // OSC 字节仍留在 buf 中随 PTY 流下发，xterm.js 对未知 OSC 码静默丢弃。
                         if let Some(path) = scan_cwd(&buf) {
                             *cwd.lock().await = Some(path.clone());
+                            // 提示符刚刷新：行编辑缓冲区为空，可以安全注入命令
+                            mark_shell_prompt(&shell_at_prompt);
                             let _ = frame_tx
                                 .send(encode_frame(FrameType::Cwd, path.as_bytes()))
                                 .await;
@@ -2534,6 +2571,30 @@ async fn rtt_task(
             _ = cancel.cancelled() => break,
             _ = time::sleep(RTT_INTERVAL) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_prompt_state_tests {
+    use super::{mark_shell_input, mark_shell_prompt};
+    use std::sync::atomic::AtomicBool;
+
+    /// 用户敲了半截命令（未回车）时必须禁止注入 cd，
+    /// 否则注入的 `cd <path>\n` 会把半截命令一起执行（本次修复的 bug）
+    #[test]
+    fn input_blocks_injection_until_prompt_returns() {
+        let flag = AtomicBool::new(true);
+        // 刚建连：shell 停在提示符上，允许注入
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        // 用户键入 → 禁止注入
+        mark_shell_input(&flag);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+        // 提示符刷新（命令执行完）→ 恢复允许注入
+        mark_shell_prompt(&flag);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        // 再次键入 → 再次禁止
+        mark_shell_input(&flag);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
     }
 }
 
