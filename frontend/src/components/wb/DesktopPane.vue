@@ -135,14 +135,14 @@ function onKeyDown(ev: KeyboardEvent) {
   if (!id) return
   // 浏览器默认行为会吃掉这些键（Tab 切焦点、F5 刷新、⌘R 刷新等）
   ev.preventDefault()
-  void sendDesktopInput(id, { type: 'key', key: ev.key, down: true })
+  void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: true })
 }
 
 function onKeyUp(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
   ev.preventDefault()
-  void sendDesktopInput(id, { type: 'key', key: ev.key, down: false })
+  void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
 }
 
 function onMouseMove(ev: MouseEvent) {

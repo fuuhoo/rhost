@@ -113,8 +113,15 @@ pub trait DesktopSession: Send + Sync {
 - 客户端身份（build / dir / name / platform）协议栈要求必填，照填即可；
 - 客户端的 future **不是 Send**（内部跨 await 持有非 Send 状态），因此放进
   独立线程 + 自己的运行时，而不是 `tokio::spawn`；
-- 输入：指针与滚轮走 fast-path 鼠标事件；可打印字符走 fast-path 的 Unicode
-  键盘事件（无需扫描码表），功能键走扫描码；
+- 输入：指针与滚轮走 fast-path 鼠标事件；**键盘一律走扫描码**（PC/AT set-1），
+  物理键取自浏览器的 `KeyboardEvent.code`（`KeyA` / `ShiftLeft`），
+  字符取自 `KeyboardEvent.key`；
+  - **不能只用 Unicode 键盘事件**：Windows 侧的 RDP 服务端基本不处理它
+    （motty 的设计文档也记着「忽略 Unicode 事件的应用只会显示一部分字符」），
+    表现为远端输入框打不进字——与真实 RDP 客户端（mstsc）一致，键盘必须发扫描码；
+  - 扫描码按 **QWERTY 键盘位置**排布（Q=0x10、Z=0x2C、B=0x30），不是字母序，
+    写错会打成别的字母（单测逐个校验）；
+  - 物理键不认识时才退回 Unicode 事件（输入法提交的字符走这条）。
 - **限制**：客户端引擎自己拨号（目的地只能是 TCP），因此 **RDP 暂不支持经跳板机
   连接**；要走 SSH 通道需改用底层 `ironrdp-session` + `ironrdp-connector` 自行
   组装（连接器支持手工传入字节流），工作量另计。

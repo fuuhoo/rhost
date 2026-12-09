@@ -250,7 +250,7 @@ impl DesktopSession for VncSession {
                 });
                 return Ok(());
             }
-            DesktopInput::Key { key, down } => {
+            DesktopInput::Key { key, down, .. } => {
                 let Some(ks) = keysym::from_key(&key) else {
                     return Ok(());
                 };

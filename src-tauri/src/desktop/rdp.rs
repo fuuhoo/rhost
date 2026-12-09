@@ -187,55 +187,125 @@ fn to_bgra(buffer: &[u32]) -> Vec<u8> {
     out
 }
 
-/// 浏览器按键 → RDP 扫描码（功能键用；可打印字符走 Unicode 事件，无需扫描码）
-fn scancode(key: &str) -> Option<u8> {
-    let code = match key {
-        "Enter" => 0x1c,
-        "Tab" => 0x0f,
-        "Backspace" => 0x0e,
-        "Escape" => 0x01,
-        "Delete" => 0xe0,
-        "Insert" => 0xe2,
-        "Home" => 0xe0,
-        "End" => 0xe0,
-        "PageUp" => 0xe1,
-        "PageDown" => 0xe1,
-        "ArrowLeft" => 0xe0,
-        "ArrowUp" => 0xe0,
-        "ArrowRight" => 0xe0,
-        "ArrowDown" => 0xe0,
-        "F1" => 0x3b,
-        "F2" => 0x3c,
-        "F3" => 0x3d,
-        "F4" => 0x3e,
-        "F5" => 0x3f,
-        "F6" => 0x40,
-        "F7" => 0x41,
-        "F8" => 0x42,
-        "F9" => 0x43,
-        "F10" => 0x44,
-        "F11" => 0x45,
-        "F12" => 0x46,
+/// 浏览器物理键（`KeyboardEvent.code`）→ PC/AT set-1 扫描码。
+///
+/// Windows 侧的 RDP 服务端基本不处理 Unicode 键盘事件（只认扫描码），
+/// 因此可打印字符也走扫描码：服务端按**自己的**键盘布局解释修饰键与字符，
+/// 与真实 RDP 客户端（mstsc）的做法一致。
+///
+/// 返回 `(扫描码, 是否扩展键)`：扩展键要带 `EXTENDED` 标志位。
+fn scancode(code: &str) -> Option<(u8, bool)> {
+    // 字母：set-1 扫描码按 QWERTY 键盘位置排布，不是字母序，必须逐个列
+    let (sc, ext) = match code {
+        "KeyQ" => (0x10, false),
+        "KeyW" => (0x11, false),
+        "KeyE" => (0x12, false),
+        "KeyR" => (0x13, false),
+        "KeyT" => (0x14, false),
+        "KeyY" => (0x15, false),
+        "KeyU" => (0x16, false),
+        "KeyI" => (0x17, false),
+        "KeyO" => (0x18, false),
+        "KeyP" => (0x19, false),
+        "KeyA" => (0x1e, false),
+        "KeyS" => (0x1f, false),
+        "KeyD" => (0x20, false),
+        "KeyF" => (0x21, false),
+        "KeyG" => (0x22, false),
+        "KeyH" => (0x23, false),
+        "KeyJ" => (0x24, false),
+        "KeyK" => (0x25, false),
+        "KeyL" => (0x26, false),
+        "KeyZ" => (0x2c, false),
+        "KeyX" => (0x2d, false),
+        "KeyC" => (0x2e, false),
+        "KeyV" => (0x2f, false),
+        "KeyB" => (0x30, false),
+        "KeyN" => (0x31, false),
+        "KeyM" => (0x32, false),
+        "Digit1" => (0x02, false),
+        "Digit2" => (0x03, false),
+        "Digit3" => (0x04, false),
+        "Digit4" => (0x05, false),
+        "Digit5" => (0x06, false),
+        "Digit6" => (0x07, false),
+        "Digit7" => (0x08, false),
+        "Digit8" => (0x09, false),
+        "Digit9" => (0x0a, false),
+        "Digit0" => (0x0b, false),
+        "Escape" => (0x01, false),
+        "Minus" => (0x0c, false),
+        "Equal" => (0x0d, false),
+        "Backspace" => (0x0e, false),
+        "Tab" => (0x0f, false),
+        "BracketLeft" => (0x1a, false),
+        "BracketRight" => (0x1b, false),
+        "Enter" => (0x1c, false),
+        "Semicolon" => (0x27, false),
+        "Quote" => (0x28, false),
+        "Backquote" => (0x29, false),
+        "Backslash" => (0x2b, false),
+        "IntlBackslash" => (0x56, false),
+        "IntlRo" => (0x73, false),
+        "IntlYen" => (0x7d, false),
+        "Comma" => (0x33, false),
+        "Period" => (0x34, false),
+        "Slash" => (0x35, false),
+        "Space" => (0x39, false),
+        "CapsLock" => (0x3a, false),
+        "ShiftLeft" => (0x2a, false),
+        "ShiftRight" => (0x36, false),
+        "ControlLeft" => (0x1d, false),
+        "ControlRight" => (0x1e, true),
+        "AltLeft" => (0x38, false),
+        "AltRight" => (0x39, true),
+        "MetaLeft" => (0x5b, true),
+        "MetaRight" => (0x5c, true),
+        "F1" => (0x3b, false),
+        "F2" => (0x3c, false),
+        "F3" => (0x3d, false),
+        "F4" => (0x3e, false),
+        "F5" => (0x3f, false),
+        "F6" => (0x40, false),
+        "F7" => (0x41, false),
+        "F8" => (0x42, false),
+        "F9" => (0x43, false),
+        "F10" => (0x44, false),
+        "F11" => (0x57, false),
+        "F12" => (0x58, false),
+        "PrintScreen" => (0x37, true),
+        "ScrollLock" => (0x46, false),
+        "Pause" => (0x45, false),
+        "NumLock" => (0x45, false),
+        "Home" => (0x47, true),
+        "ArrowUp" => (0x48, true),
+        "PageUp" => (0x49, true),
+        "ArrowLeft" => (0x4b, true),
+        "ArrowRight" => (0x4d, true),
+        "End" => (0x4f, true),
+        "ArrowDown" => (0x50, true),
+        "PageDown" => (0x51, true),
+        "Insert" => (0x52, true),
+        "Delete" => (0x53, true),
+        "NumpadDivide" => (0x35, true),
+        "NumpadMultiply" => (0x37, false),
+        "NumpadSubtract" => (0x4a, false),
+        "NumpadAdd" => (0x4e, false),
+        "NumpadEnter" => (0x1c, true),
+        "NumpadDecimal" => (0x53, false),
+        "Numpad1" => (0x4f, false),
+        "Numpad2" => (0x50, false),
+        "Numpad3" => (0x51, false),
+        "Numpad4" => (0x4b, false),
+        "Numpad5" => (0x4c, false),
+        "Numpad6" => (0x4d, false),
+        "Numpad7" => (0x47, false),
+        "Numpad8" => (0x48, false),
+        "Numpad9" => (0x49, false),
+        "Numpad0" => (0x52, false),
         _ => return None,
     };
-    Some(code)
-}
-
-/// 功能键的扩展扫描码（扩展键需要 EXTENDED 标志位）
-fn is_extended(key: &str) -> bool {
-    matches!(
-        key,
-        "Delete"
-            | "Insert"
-            | "Home"
-            | "End"
-            | "PageUp"
-            | "PageDown"
-            | "ArrowLeft"
-            | "ArrowUp"
-            | "ArrowRight"
-            | "ArrowDown"
-    )
+    Some((sc, ext))
 }
 
 /// 鼠标按钮掩码（RFB 口径：左 1 / 中 2 / 右 4）→ RDP 指针标志
@@ -299,17 +369,20 @@ impl DesktopSession for RdpSession {
                 };
                 RdpInputEvent::FastPath(SmallVec::from_iter([FastPathInputEvent::MouseEvent(pdu)]))
             }
-            DesktopInput::Key { key, down } => {
+            DesktopInput::Key { code, key, down } => {
                 let mut flags = KeyboardFlags::empty();
                 if !down {
                     flags |= KeyboardFlags::RELEASE;
                 }
-                if is_extended(&key) {
-                    flags |= KeyboardFlags::EXTENDED;
-                }
-                // 功能键用扫描码；其余（可打印字符）用 Unicode 事件
-                let fast = match scancode(&key) {
-                    Some(code) => FastPathInputEvent::KeyboardEvent(flags, code),
+                // 优先发扫描码（Windows 服务端只认这个）；物理键不认识时
+                // 退回 Unicode 事件（输入法提交的字符走这条）
+                let fast = match scancode(&code) {
+                    Some((sc, extended)) => {
+                        if extended {
+                            flags |= KeyboardFlags::EXTENDED;
+                        }
+                        FastPathInputEvent::KeyboardEvent(flags, sc)
+                    }
                     None => {
                         let Some(ks) = keysym::from_key(&key) else {
                             return Ok(());
@@ -379,15 +452,26 @@ mod tests {
     }
 
     #[test]
-    fn 功能键取扫描码_可打印字符不取() {
-        assert_eq!(scancode("Enter"), Some(0x1c));
-        assert_eq!(scancode("F5"), Some(0x3f));
+    fn 物理键取扫描码() {
+        assert_eq!(scancode("Enter"), Some((0x1c, false)));
+        assert_eq!(scancode("KeyA"), Some((0x1e, false)));
+        // 扫描码按 QWERTY 位置排布：Q=0x10、Z=0x2c、B=0x30、M=0x32
+        assert_eq!(scancode("KeyQ"), Some((0x10, false)));
+        assert_eq!(scancode("KeyZ"), Some((0x2c, false)));
+        assert_eq!(scancode("KeyB"), Some((0x30, false)));
+        assert_eq!(scancode("KeyM"), Some((0x32, false)));
+        assert_eq!(scancode("Digit1"), Some((0x02, false)));
+        assert_eq!(scancode("Digit0"), Some((0x0b, false)));
+        assert_eq!(scancode("Space"), Some((0x39, false)));
+        assert_eq!(scancode("F5"), Some((0x3f, false)));
+        // 未知物理键 → None（退回 Unicode 事件）
         assert_eq!(scancode("a"), None);
     }
 
     #[test]
     fn 扩展键带扩展标志() {
-        assert!(is_extended("ArrowLeft"));
-        assert!(!is_extended("Enter"));
+        assert_eq!(scancode("ArrowLeft"), Some((0x4b, true)));
+        assert_eq!(scancode("ControlRight"), Some((0x1e, true)));
+        assert_eq!(scancode("ShiftLeft"), Some((0x2a, false)));
     }
 }

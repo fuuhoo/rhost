@@ -224,9 +224,14 @@ pub enum DesktopInput {
     Pointer { x: u16, y: u16, buttons: u8 },
     /// 滚轮（整格）
     Wheel { x: u16, y: u16, dx: i32, dy: i32 },
-    /// 按键：浏览器 `KeyboardEvent.key`（映射到 X11 keysym 在后端做，
-    /// 映射表只有一份、带单测）
-    Key { key: String, down: bool },
+    /// 按键：浏览器同时给物理键（`code`，如 `KeyA`）与产生的字符（`key`，如 `A`）。
+    /// VNC 用 `key` 映射 X11 keysym；RDP 用 `code` 映射 PC/AT 扫描码
+    /// （Windows 服务端基本不认 Unicode 键盘事件，只认扫描码）。
+    Key {
+        code: String,
+        key: String,
+        down: bool,
+    },
     /// 输入法提交的文本
     Text { text: String },
 }

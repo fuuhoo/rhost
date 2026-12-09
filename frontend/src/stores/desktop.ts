@@ -31,7 +31,8 @@ export interface DesktopInfo {
 export type DesktopInputEvent =
   | { type: 'pointer'; x: number; y: number; buttons: number }
   | { type: 'wheel'; x: number; y: number; dx: number; dy: number }
-  | { type: 'key'; key: string; down: boolean }
+  /** 按键：code = 物理键（KeyA / ShiftLeft），key = 产生的字符（A / Shift） */
+  | { type: 'key'; code: string; key: string; down: boolean }
   | { type: 'text'; text: string }
 
 /** 每会话的画面缓冲：远端分辨率的 ImageData（BGRA）与脏矩形应用 */
