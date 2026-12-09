@@ -113,6 +113,9 @@ function storedToHost(s: StoredHost): Host {
     rdpScale: typeof extra.rdpScale === 'string' ? extra.rdpScale : undefined,
     rdpFollowSize:
       typeof extra.rdpFollowSize === 'boolean' ? extra.rdpFollowSize : undefined,
+    rdpClipboard:
+      typeof extra.rdpClipboard === 'boolean' ? extra.rdpClipboard : undefined,
+    rdpRtt: typeof extra.rdpRtt === 'boolean' ? extra.rdpRtt : undefined,
     // password 不入 JSON，连接时从钥匙串按需读取
   }
 }
@@ -128,6 +131,8 @@ function hostToStored(h: Host, connType: string): StoredHost {
   if (h.rdpLossy !== undefined) extra.rdpLossy = h.rdpLossy
   if (h.rdpScale !== undefined) extra.rdpScale = h.rdpScale
   if (h.rdpFollowSize !== undefined) extra.rdpFollowSize = h.rdpFollowSize
+  if (h.rdpClipboard !== undefined) extra.rdpClipboard = h.rdpClipboard
+  if (h.rdpRtt !== undefined) extra.rdpRtt = h.rdpRtt
   return {
     id: h.id,
     connType: h.connType ?? connType,

@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **RDP now covers more of what a desktop client offers**: clipboard sharing with the remote (per host, and it degrades gracefully — servers without the clipboard channel are detected and the session reconnects with clipboard off instead of dying), the network latency the server reports, the remote mouse pointer shape, Chinese input via an IME-aware input next to the canvas, and a proper "session ended" notice instead of a black screen
 - **Remote desktop fixes**: the picture is now transferred in RGBA order — the frame buffer was BGRA while the canvas expects RGBA, so every colour came out with red and blue swapped (a blue desktop looked like a different colour). Desktop sessions no longer trigger the file panel's SSH requests, which produced a "session does not exist" warning on every RDP connect
 - The host list now shows a **connection type tag** (SSH / VNC / RDP) next to each host name
 - **RDP quality and scaling settings** (mirroring a desktop client's "quality and bandwidth" options): colour depth (32/16/8 bit), quality (sharp = no lossy compression, balanced = less bandwidth), remote scaling (100% or match this display, the latter gives the sharpest text on a Retina screen) and remote resolution (fixed or follow the window, the latter resizes the remote desktop through the display control channel)

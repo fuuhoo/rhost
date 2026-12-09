@@ -32,6 +32,8 @@ pub struct RdpOptions {
     pub lossy_compression: bool,
     /// 设备缩放（百分比）：100 = 100%，200 = Retina
     pub device_scale_factor: u32,
+    /// 剪贴板同步：与远端共享剪贴板（CLIPRDR 通道）
+    pub clipboard: bool,
 }
 
 impl Default for RdpOptions {
@@ -40,6 +42,7 @@ impl Default for RdpOptions {
             color_depth: 32,
             lossy_compression: false,
             device_scale_factor: 100,
+            clipboard: false,
         }
     }
 }
@@ -48,8 +51,9 @@ impl Default for RdpOptions {
 pub struct RdpSession {
     info: DesktopInfo,
     frame: Arc<Mutex<DesktopFrame>>,
-    /// 输入发送端（键鼠事件灌回协议栈）
-    input: ironrdp_client::rdp::RdpInputSender,
+    /// 输入发送端（键鼠事件灌回协议栈）：剪贴板通道不被服务端支持时会降级重连，
+    /// 重连后发送端会换，故放在槽里由事件循环更新
+    input: Arc<std::sync::Mutex<Option<ironrdp_client::rdp::RdpInputSender>>>,
 }
 
 impl RdpSession {
@@ -64,34 +68,10 @@ impl RdpSession {
         opts: RdpOptions,
         frames: tokio::sync::mpsc::Sender<Vec<u8>>,
         clipboard_tx: tokio::sync::mpsc::Sender<String>,
+        rtt_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        pointer_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        exit_tx: tokio::sync::mpsc::Sender<String>,
     ) -> Result<Self, String> {
-        let builder = ConfigBuilder::new()
-            .with_destination(Destination::from_parts(host, port))
-            .with_username(username)
-            .with_password(password)
-            .with_desktop_width(1280)
-            .with_desktop_height(800)
-            // 客户端身份（协议栈要求必填）：版本号与名字只用于握手通告
-            .with_client_build(0x000c_0004)
-            .with_client_dir("C=US")
-            .with_client_name("Rhost")
-            .with_platform(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED)
-            // TLS + NLA（CredSSP）：服务端不支持时由协议栈回落到旧安全层
-            .with_tls(true)
-            .with_credssp(true)
-            .with_color_depth(opts.color_depth)
-            // 画质：关闭有损压缩 = 画面无损但带宽大；开启 = 带宽省、画质略损
-            .with_lossy_compression(opts.lossy_compression)
-            // 远端会话的显示缩放（百分比）：100 = 跟远端默认 DPI，
-            // 匹配显示器时传本机显示器的缩放（Retina 为 200）
-            .with_device_scale_factor(opts.device_scale_factor);
-        let config = builder.build().map_err(|e| format!("RDP 配置无效: {e}"))?;
-
-        let (out_tx, mut out_rx) = output_channel(64);
-        // with_desktop_updates：只要变化区域，不要整帧快照
-        let client = RdpClient::new(config, out_tx).with_desktop_updates();
-        let input = client.input_sender();
-
         let frame = Arc::new(Mutex::new(DesktopFrame::new()));
         let info = DesktopInfo {
             protocol: "RDP".to_string(),
@@ -102,14 +82,26 @@ impl RdpSession {
             height: 0,
         };
 
-        // 协议栈在后台跑：输出事件转成画面帧。
-        // 客户端的 future 不是 Send（内部跨 await 持有非 Send 状态），
-        // 因此放进独立线程 + 自己的运行时，而不是 tokio::spawn。
+        // 输入发送端：事件循环建立客户端后放进来（降级重连会换）
+        let input_slot: Arc<std::sync::Mutex<Option<ironrdp_client::rdp::RdpInputSender>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        // 连接结果回传：握手成功或失败都要让调用方知道（否则前端只看到一片空白）
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(1);
+
         let frame_task = frame.clone();
         let frames_task = frames.clone();
         let _ = clipboard_tx;
-        // 连接结果回传：握手成功或失败都要让调用方知道（否则前端只看到一片空白）
-        let (result_tx, mut result_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(1);
+        let rtt_task = rtt_tx.clone();
+        let pointer_task = pointer_tx.clone();
+        let input_task = input_slot.clone();
+        let exit_task = exit_tx.clone();
+        let host = host.to_string();
+        let port = port;
+        let username = username.to_string();
+        let password = password.to_string();
+
+        // 协议栈在后台跑：客户端的 future 不是 Send（内部跨 await 持有非 Send 状态），
+        // 因此放进独立线程 + 自己的运行时，而不是 tokio::spawn。
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -118,71 +110,26 @@ impl RdpSession {
                     return;
                 }
             };
-            rt.block_on(client.run());
-        });
-        tokio::spawn(async move {
-            while let Some(event) = out_rx.recv().await {
-                match event {
-                    RdpOutputEvent::DesktopUpdate(update) => {
-                        let (buffer, width, height, region) = update.into_parts();
-                        let w = width.get();
-                        let h = height.get();
-                        let rect = Rect::new(region.left, region.top, region.width(), region.height());
-                        let pixels = to_rgba(&buffer);
-                        let mut f = frame_task.lock().await;
-                        if f.size() != (w, h) {
-                            f.resize(w, h);
-                        }
-                        f.put_rect(rect, &pixels);
-                        if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                            let _ = frames_task.send(payload).await;
-                        }
-                    }
-                    RdpOutputEvent::Image {
-                        buffer,
-                        width,
-                        height,
-                    } => {
-                        // 整帧快照（未开启变化区域投递时的兜底）
-                        let (w, h) = (width.get(), height.get());
-                        let pixels = to_rgba(&buffer);
-                        let mut f = frame_task.lock().await;
-                        if f.size() != (w, h) {
-                            f.resize(w, h);
-                        }
-                        f.put_rect(Rect::new(0, 0, w, h), &pixels);
-                        if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                            let _ = frames_task.send(payload).await;
-                        }
-                    }
-                    RdpOutputEvent::DesktopSize(size) => {
-                        let mut f = frame_task.lock().await;
-                        f.resize(size.width, size.height);
-                        if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                            let _ = frames_task.send(payload).await;
-                        }
-                    }
-                    RdpOutputEvent::Connected => {
-                        let _ = result_tx.send(Ok(())).await;
-                    }
-                    RdpOutputEvent::ConnectionFailure(err) => {
-                        log::warn!("RDP 连接失败: {err}");
-                        let _ = result_tx.send(Err(format!("RDP 连接失败: {err}"))).await;
-                        break;
-                    }
-                    RdpOutputEvent::Terminated(reason) => {
-                        log::info!("RDP 会话结束: {reason:?}");
-                        let _ = result_tx
-                            .send(Err(format!("RDP 会话结束: {reason:?}")))
-                            .await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            rt.block_on(async move {
+                run_session(
+                    &host,
+                    port,
+                    &username,
+                    &password,
+                    opts,
+                    frame_task,
+                    frames_task,
+                    rtt_task,
+                    pointer_task,
+                    input_task,
+                    result_tx,
+                    exit_task,
+                )
+                .await;
+            });
         });
 
-        // 等握手结果：成功即返回，失败把原因带回前端
+        // 首次连接结果：握手成功即返回；失败把原因带给前端
         match tokio::time::timeout(std::time::Duration::from_secs(30), result_rx.recv()).await {
             Ok(Some(Ok(()))) => {}
             Ok(Some(Err(e))) => return Err(e),
@@ -193,9 +140,31 @@ impl RdpSession {
         Ok(Self {
             info,
             frame,
-            input,
+            input: input_slot,
         })
     }
+}
+
+/// 指针形状帧头：`[kind:u8][w:u16][h:u16][hotspot_x:u16][hotspot_y:u16]`
+fn pointer_payload_header(
+    kind: u8,
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(kind);
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&hotspot_x.to_be_bytes());
+    out.extend_from_slice(&hotspot_y.to_be_bytes());
+    out
+}
+
+/// 「用系统默认指针」帧
+fn pointer_payload_default() -> Vec<u8> {
+    pointer_payload_header(0, 0, 0, 0, 0)
 }
 
 /// 0x00RRGGBB 像素 → RGBA 字节（前端按 RGBA 贴 ImageData，alpha 置不透明）
@@ -441,19 +410,36 @@ impl DesktopSession for RdpSession {
                     ));
                     if events.len() == 2 {
                         let batch: SmallVec<[FastPathInputEvent; 2]> = events.drain(..).collect();
-                        let _ = self.input.try_send(RdpInputEvent::FastPath(batch));
+                        if let Ok(slot) = self.input.lock()
+                        && let Some(tx) = slot.as_ref()
+                    {
+                        let _ = tx.try_send(RdpInputEvent::FastPath(batch));
+                    }
                     }
                 }
                 if !events.is_empty() {
                     let batch: SmallVec<[FastPathInputEvent; 2]> = events.drain(..).collect();
-                    let _ = self.input.try_send(RdpInputEvent::FastPath(batch));
+                    if let Ok(slot) = self.input.lock()
+                        && let Some(tx) = slot.as_ref()
+                    {
+                        let _ = tx.try_send(RdpInputEvent::FastPath(batch));
+                    }
                 }
                 return Ok(());
             }
         };
-        self.input
-            .try_send(event)
-            .map_err(|_| "RDP 会话已结束或输入队列已满".to_string())
+        let sent = {
+            let slot = self.input.lock().map_err(|_| "RDP 会话已结束".to_string())?;
+            match slot.as_ref() {
+                Some(tx) => tx.try_send(event).is_ok(),
+                None => false,
+            }
+        };
+        if sent {
+            Ok(())
+        } else {
+            Err("RDP 会话已结束或输入队列已满".to_string())
+        }
     }
 
     fn set_clipboard(&self, text: &str) -> Result<(), String> {
@@ -463,19 +449,27 @@ impl DesktopSession for RdpSession {
     }
 
     fn close(&self) {
-        self.input.request_close();
+        if let Ok(slot) = self.input.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            tx.request_close();
+        }
     }
 
     /// 请求远端桌面改成指定尺寸（display control 通道）。
     ///
     /// 服务端不支持该通道时静默失败：画面按原尺寸缩放显示。
     fn resize(&self, width: u16, height: u16, scale_factor: u32) {
-        let _ = self.input.try_send(RdpInputEvent::Resize {
-            width,
-            height,
-            scale_factor,
-            physical_size: None,
-        });
+        if let Ok(slot) = self.input.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            let _ = tx.try_send(RdpInputEvent::Resize {
+                width,
+                height,
+                scale_factor,
+                physical_size: None,
+            });
+        }
     }
 }
 
@@ -512,4 +506,207 @@ mod tests {
         assert_eq!(scancode("ControlRight"), Some((0x1e, true)));
         assert_eq!(scancode("ShiftLeft"), Some((0x2a, false)));
     }
+}
+
+/// 会话主循环：建客户端 → 跑协议栈 + 事件循环。
+///
+/// 剪贴板通道（CLIPRDR）不是所有服务端都实现：服务端拒绝该静态通道时，
+/// 协议栈以「channel not found」结束会话。此时**降级**（关掉剪贴板）重连一次，
+/// 而不是把整个会话判死——用户仍能用，只是剪贴板不同步。
+#[allow(clippy::too_many_arguments)]
+async fn run_session(
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    mut opts: RdpOptions,
+    frame: Arc<Mutex<DesktopFrame>>,
+    frames: tokio::sync::mpsc::Sender<Vec<u8>>,
+    rtt: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pointer: tokio::sync::mpsc::Sender<Vec<u8>>,
+    input_slot: Arc<std::sync::Mutex<Option<ironrdp_client::rdp::RdpInputSender>>>,
+    result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
+    exit_tx: tokio::sync::mpsc::Sender<String>,
+) {
+    let mut degraded = false;
+    loop {
+        let config = match build_config(host, port, username, password, opts) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = result_tx.send(Err(e.clone())).await;
+                let _ = exit_tx.send(e).await;
+                return;
+            }
+        };
+        let (out_tx, out_rx) = output_channel(64);
+        // with_desktop_updates：只要变化区域，不要整帧快照
+        let client = RdpClient::new(config, out_tx).with_desktop_updates();
+        let input = client.input_sender();
+        if let Ok(mut slot) = input_slot.lock() {
+            *slot = Some(input.clone());
+        }
+
+        // 客户端带剪贴板后端时不是 Send：留在当前线程的 block_on 里跑，
+        // 事件循环另起任务（只持通道，不持客户端）
+        let event_task = tokio::spawn(event_loop(
+            out_rx,
+            frame.clone(),
+            frames.clone(),
+            rtt.clone(),
+            pointer.clone(),
+            result_tx.clone(),
+        ));
+        client.run().await;
+        let reason = event_task.await.unwrap_or(None);
+
+        match reason {
+            // 剪贴板通道不被支持：降级重连
+            Some(ref r) if opts.clipboard && !degraded && r.contains("channel not found") => {
+                degraded = true;
+                opts.clipboard = false;
+                log::warn!("服务端不支持剪贴板通道：关闭剪贴板后重连");
+                continue;
+            }
+            Some(r) => {
+                log::info!("RDP 会话结束: {r}");
+                let _ = exit_tx.send(r).await;
+                return;
+            }
+            None => return,
+        }
+    }
+}
+
+/// 构造 RDP 连接配置
+fn build_config(
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    opts: RdpOptions,
+) -> Result<ironrdp_client::config::Config, String> {
+    let builder = ConfigBuilder::new()
+        .with_destination(Destination::from_parts(host, port))
+        .with_username(username)
+        .with_password(password)
+        .with_desktop_width(1280)
+        .with_desktop_height(800)
+        // 客户端身份（协议栈要求必填）：版本号与名字只用于握手通告
+        .with_client_build(0x000c_0004)
+        .with_client_dir("C=US")
+        .with_client_name("Rhost")
+        .with_platform(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED)
+        // TLS + NLA（CredSSP）：服务端不支持时由协议栈回落到旧安全层
+        .with_tls(true)
+        .with_credssp(true)
+        .with_color_depth(opts.color_depth)
+        // 画质：关闭有损压缩 = 画面无损但带宽大；开启 = 带宽省、画质略损
+        .with_lossy_compression(opts.lossy_compression)
+        // 远端会话的显示缩放（百分比）：100 = 跟远端默认 DPI，
+        // 匹配显示器时传本机显示器的缩放（Retina 为 200）
+        .with_device_scale_factor(opts.device_scale_factor)
+        // 剪贴板共享（CLIPRDR）：走系统剪贴板后端，远端复制即本机可粘
+        .with_clipboard(if opts.clipboard {
+            ironrdp_client::config::ClipboardType::Enable
+        } else {
+            ironrdp_client::config::ClipboardType::Disable
+        });
+    builder.build().map_err(|e| format!("RDP 配置无效: {e}"))
+}
+
+/// 输出事件循环：把协议事件翻译成画面帧 / RTT / 指针形状。
+///
+/// 返回 Some(原因) 表示会话异常结束，None 表示正常收尾。
+async fn event_loop(
+    mut out_rx: ironrdp_client::output_channel::OutputEventReceiver,
+    frame: Arc<Mutex<DesktopFrame>>,
+    frames: tokio::sync::mpsc::Sender<Vec<u8>>,
+    rtt: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pointer: tokio::sync::mpsc::Sender<Vec<u8>>,
+    result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
+) -> Option<String> {
+    while let Some(event) = out_rx.recv().await {
+        match event {
+            RdpOutputEvent::DesktopUpdate(update) => {
+                let (buffer, width, height, region) = update.into_parts();
+                let w = width.get();
+                let h = height.get();
+                let rect = Rect::new(region.left, region.top, region.width(), region.height());
+                let pixels = to_rgba(&buffer);
+                let mut f = frame.lock().await;
+                if f.size() != (w, h) {
+                    f.resize(w, h);
+                }
+                f.put_rect(rect, &pixels);
+                if let Some(payload) = crate::desktop::encode_update(&mut f) {
+                    let _ = frames.send(payload).await;
+                }
+            }
+            RdpOutputEvent::Image {
+                buffer,
+                width,
+                height,
+            } => {
+                // 整帧快照（未开启变化区域投递时的兜底）
+                let (w, h) = (width.get(), height.get());
+                let pixels = to_rgba(&buffer);
+                let mut f = frame.lock().await;
+                if f.size() != (w, h) {
+                    f.resize(w, h);
+                }
+                f.put_rect(Rect::new(0, 0, w, h), &pixels);
+                if let Some(payload) = crate::desktop::encode_update(&mut f) {
+                    let _ = frames.send(payload).await;
+                }
+            }
+            RdpOutputEvent::DesktopSize(size) => {
+                let mut f = frame.lock().await;
+                f.resize(size.width, size.height);
+                if let Some(payload) = crate::desktop::encode_update(&mut f) {
+                    let _ = frames.send(payload).await;
+                }
+            }
+            RdpOutputEvent::Connected => {
+                let _ = result_tx.send(Ok(())).await;
+            }
+            RdpOutputEvent::NetworkCharacteristics {
+                average_rtt_ms,
+                base_rtt_ms,
+                ..
+            } => {
+                // 服务端自报的网络特征（RDPBCGR）：给前端显示链路延迟
+                let _ = base_rtt_ms;
+                let json = serde_json::json!({ "ms": average_rtt_ms }).to_string();
+                let _ = rtt.send(json.into_bytes()).await;
+            }
+            RdpOutputEvent::PointerDefault => {
+                let _ = pointer.send(pointer_payload_default()).await;
+            }
+            RdpOutputEvent::PointerHidden => {
+                let _ = pointer.send(pointer_payload_header(1, 0, 0, 0, 0)).await;
+            }
+            RdpOutputEvent::PointerBitmap(pointer_shape) => {
+                let mut payload = pointer_payload_header(
+                    2,
+                    pointer_shape.width,
+                    pointer_shape.height,
+                    pointer_shape.hotspot_x,
+                    pointer_shape.hotspot_y,
+                );
+                payload.extend_from_slice(&pointer_shape.bitmap_data);
+                let _ = pointer.send(payload).await;
+            }
+            RdpOutputEvent::ConnectionFailure(err) => {
+                let _ = result_tx.send(Err(format!("RDP 连接失败: {err}"))).await;
+                return Some(format!("RDP 连接失败: {err}"));
+            }
+            RdpOutputEvent::Terminated(reason) => {
+                let text = format!("{reason:?}");
+                let _ = result_tx.send(Err(text.clone())).await;
+                return Some(text);
+            }
+            _ => {}
+        }
+    }
+    None
 }

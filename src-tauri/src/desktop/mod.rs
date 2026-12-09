@@ -297,6 +297,8 @@ pub enum DesktopTransport {
 pub const FRAME_DESKTOP: FrameType = FrameType::Desktop;
 pub const FRAME_DESKTOP_INFO: FrameType = FrameType::DesktopInfo;
 pub const FRAME_DESKTOP_CLIPBOARD: FrameType = FrameType::DesktopClipboard;
+pub const FRAME_DESKTOP_RTT: FrameType = FrameType::DesktopRtt;
+pub const FRAME_DESKTOP_POINTER: FrameType = FrameType::DesktopPointer;
 
 /// 会话句柄（前后端共享的会话标识）
 pub type DesktopHandle = Arc<dyn DesktopSession>;

@@ -751,6 +751,8 @@ async function openNewConn() {
     d.rdpLossy = h.rdpLossy ? 'balanced' : 'sharp'
     d.rdpScale = h.rdpScale ?? '100'
     d.rdpFollowSize = h.rdpFollowSize ? 'on' : 'off'
+    d.rdpClipboard = h.rdpClipboard ? 'on' : 'off'
+    d.rdpRtt = h.rdpRtt ? 'on' : 'off'
   } else {
     currentType.value = 'ssh'
     currentCardId.value = FORMS.ssh.cards[0].id
@@ -1462,6 +1464,8 @@ async function save() {
       rdpLossy: isDesktopType ? v.rdpLossy === 'balanced' : undefined,
       rdpScale: isDesktopType ? v.rdpScale || '100' : undefined,
       rdpFollowSize: isDesktopType ? v.rdpFollowSize === 'on' : undefined,
+      rdpClipboard: isDesktopType ? v.rdpClipboard === 'on' : undefined,
+      rdpRtt: isDesktopType ? v.rdpRtt === 'on' : undefined,
       // 密码仅暂存内存（hostToStored 不会写入 JSON），供本次会话连接直接使用；
       // 同时异步写入系统钥匙串，供下次启动读取
       password: isDesktopType ? v.password : (v.auth === 'password' ? v.password : undefined),
@@ -1505,6 +1509,8 @@ async function save() {
       rdpLossy: isDesktopType ? v.rdpLossy === 'balanced' : undefined,
       rdpScale: isDesktopType ? v.rdpScale || '100' : undefined,
       rdpFollowSize: isDesktopType ? v.rdpFollowSize === 'on' : undefined,
+      rdpClipboard: isDesktopType ? v.rdpClipboard === 'on' : undefined,
+      rdpRtt: isDesktopType ? v.rdpRtt === 'on' : undefined,
       // 密码仅暂存内存（不入 JSON），首次连接直接使用免弹框；钥匙串持久化由 persistPassword 完成
       password: isDesktopType ? v.password : (v.auth === 'password' ? v.password : undefined),
     }

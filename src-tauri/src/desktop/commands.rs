@@ -14,9 +14,10 @@ use crate::desktop::manager::DesktopManager;
 use crate::desktop::transport::{open_stream, SshPeer, TransportPlan};
 use crate::desktop::{
     DesktopHandle, DesktopInput, DesktopProtocol, FRAME_DESKTOP,
+    FRAME_DESKTOP_POINTER, FRAME_DESKTOP_RTT,
     FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_INFO,
 };
-use crate::ssh::frame::encode_frame;
+use crate::ssh::frame::{encode_frame, FrameType};
 use crate::ssh::{AuthMethod, HostKeyPolicy, JumpSpec};
 
 /// 连接载荷
@@ -63,6 +64,9 @@ pub struct DesktopConnectPayload {
     /// RDP 远端缩放（百分比）：100 = 100%，匹配显示器时传本机显示缩放
     #[serde(default)]
     pub device_scale_factor: Option<u32>,
+    /// RDP 剪贴板同步（与远端共享剪贴板）
+    #[serde(default)]
+    pub clipboard: Option<bool>,
 }
 
 fn default_transport_mode() -> String {
@@ -112,6 +116,11 @@ pub async fn connect_desktop(
     // 帧与剪贴板通道
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(8);
     let (clip_tx, mut clip_rx) = mpsc::channel::<String>(8);
+    // 链路延迟与指针形状（RDP 专有）
+    let (rtt_tx, mut rtt_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (pointer_tx, mut pointer_rx) = mpsc::channel::<Vec<u8>>(8);
+    // 会话结束通知（前端据此显示断线浮层）
+    let (exit_tx, mut exit_rx) = mpsc::channel::<String>(8);
 
     let session: DesktopHandle = match protocol {
         DesktopProtocol::Vnc => Arc::new(
@@ -120,6 +129,7 @@ pub async fn connect_desktop(
                 payload.password.clone(),
                 frame_tx,
                 clip_tx,
+                exit_tx,
             )
             .await?,
         ),
@@ -142,6 +152,9 @@ pub async fn connect_desktop(
             if let Some(v) = payload.device_scale_factor {
                 opts.device_scale_factor = v.clamp(100, 500);
             }
+            if let Some(v) = payload.clipboard {
+                opts.clipboard = v;
+            }
             Arc::new(
                 crate::desktop::rdp::RdpSession::connect(
                     &payload.host,
@@ -151,6 +164,9 @@ pub async fn connect_desktop(
                     opts,
                     frame_tx,
                     clip_tx,
+                    rtt_tx,
+                    pointer_tx,
+                    exit_tx,
                 )
                 .await?,
             )
@@ -174,6 +190,44 @@ pub async fn connect_desktop(
         while let Some(text) = clip_rx.recv().await {
             if clip_channel
                 .send(encode_frame(FRAME_DESKTOP_CLIPBOARD, text.as_bytes()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // 会话结束 → Exit 帧（前端显示断线浮层，而不是留一片黑画面）
+    let exit_channel = channel.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(reason) = exit_rx.recv().await {
+            let payload = serde_json::json!({ "reason": reason, "lost": true }).to_string();
+            if exit_channel
+                .send(encode_frame(FrameType::Exit, payload.as_bytes()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // RTT 与指针形状转发（RDP 专有）
+    let rtt_channel = channel.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(payload) = rtt_rx.recv().await {
+            if rtt_channel
+                .send(encode_frame(FRAME_DESKTOP_RTT, &payload))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let pointer_channel = channel.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(payload) = pointer_rx.recv().await {
+            if pointer_channel
+                .send(encode_frame(FRAME_DESKTOP_POINTER, &payload))
                 .is_err()
             {
                 break;

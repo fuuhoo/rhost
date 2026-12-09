@@ -17,6 +17,8 @@ import { reactive, ref } from 'vue'
 export const FRAME_DESKTOP = 0x0b
 export const FRAME_DESKTOP_INFO = 0x0c
 export const FRAME_DESKTOP_CLIPBOARD = 0x0d
+export const FRAME_DESKTOP_RTT = 0x0e
+export const FRAME_DESKTOP_POINTER = 0x0f
 
 /** 会话信息（后端 DesktopInfo） */
 export interface DesktopInfo {
@@ -192,3 +194,48 @@ export async function closeDesktop(id: string) {
 
 /** 缩放模式：适应窗口 / 1:1 */
 export const desktopScaleMode = ref<'fit' | 'actual'>('fit')
+
+/** 链路延迟（毫秒）：RDP 服务端自报的网络特征 */
+export const desktopRtt = reactive(new Map<string, number>())
+
+/** 远端指针形状：kind 0=系统默认 1=隐藏 2=位图（RGBA 像素 + 热点） */
+export interface DesktopPointer {
+  kind: 0 | 1 | 2
+  width: number
+  height: number
+  hotspotX: number
+  hotspotY: number
+  /** kind=2 时的 RGBA 像素 */
+  pixels?: Uint8ClampedArray
+}
+
+export const desktopPointers = reactive(new Map<string, DesktopPointer>())
+
+/** 处理链路延迟帧（payload 为 JSON {"ms": 23}） */
+export function applyDesktopRtt(id: string, payload: Uint8Array) {
+  try {
+    const v = JSON.parse(textDecoder.decode(payload)) as { ms?: number }
+    if (typeof v.ms === 'number') desktopRtt.set(id, v.ms)
+  } catch {
+    // 单帧解析失败不影响画面
+  }
+}
+
+/** 处理指针形状帧 */
+export function applyDesktopPointer(id: string, payload: Uint8Array) {
+  if (payload.length < 9) return
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+  const kind = view.getUint8(0)
+  const width = view.getUint16(1)
+  const height = view.getUint16(3)
+  const hotspotX = view.getUint16(5)
+  const hotspotY = view.getUint16(7)
+  let pixels: Uint8ClampedArray | undefined
+  if (kind === 2) {
+    const n = width * height * 4
+    if (payload.length >= 9 + n) {
+      pixels = new Uint8ClampedArray(payload.subarray(9, 9 + n))
+    }
+  }
+  desktopPointers.set(id, { kind: kind as 0 | 1 | 2, width, height, hotspotX, hotspotY, pixels })
+}

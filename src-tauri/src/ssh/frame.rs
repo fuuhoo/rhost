@@ -50,6 +50,11 @@ pub enum FrameType {
     DesktopInfo = 0x0C,
     /// 远程桌面剪贴板（payload 为 UTF-8 文本，远端 → 本地）。
     DesktopClipboard = 0x0D,
+    /// 远程桌面链路延迟（payload 为 JSON `{"ms": 23}`，RDP 服务端自报）
+    DesktopRtt = 0x0E,
+    /// 远端鼠标指针形状（payload 为 `[kind:u8][w:u16][h:u16][hotspot_x:u16]
+    /// [hotspot_y:u16]` + RGBA 像素；kind：0=系统默认，1=隐藏，2=位图）
+    DesktopPointer = 0x0F,
 }
 
 impl FrameType {

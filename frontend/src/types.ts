@@ -105,6 +105,10 @@ export interface Host {
   rdpScale?: string
   /** RDP 远端分辨率是否跟随面板大小 */
   rdpFollowSize?: boolean
+  /** RDP 剪贴板是否与远端共享 */
+  rdpClipboard?: boolean
+  /** RDP 是否显示服务端自报的链路延迟 */
+  rdpRtt?: boolean
   /**
    * 堡垒机拉起的外部连接（不进主机列表、不落盘）：
    * terminal = `ssh://` 链接（只开 PTY 一条通道）；sftp = `sftp://` 链接（只开 SFTP 子系统）。

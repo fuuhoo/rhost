@@ -4,8 +4,10 @@ import type { Host } from '../types'
 import { hosts, setHostOs } from './hosts'
 import { resolveJumpChain, type JumpChainHop } from './jumps'
 import {
-  applyDesktopClipboard, applyDesktopFrame, applyDesktopInfo, backendIds, clearDesktop,
-  FRAME_DESKTOP, FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_INFO,
+  applyDesktopClipboard, applyDesktopFrame, applyDesktopInfo, applyDesktopPointer,
+  applyDesktopRtt, backendIds, clearDesktop,
+  FRAME_DESKTOP, FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_INFO, FRAME_DESKTOP_POINTER,
+  FRAME_DESKTOP_RTT,
 } from './desktop'
 import { savedSettings, termPalette } from './settings'
 import { hexToSgr, type TermPalette } from '../lib/termThemes'
@@ -591,6 +593,14 @@ function handleFrame(id: string, frame: Uint8Array) {
     applyDesktopClipboard(id, payload)
     return
   }
+  if (type === FRAME_DESKTOP_RTT) {
+    applyDesktopRtt(id, payload)
+    return
+  }
+  if (type === FRAME_DESKTOP_POINTER) {
+    applyDesktopPointer(id, payload)
+    return
+  }
   if (type === FRAME_MOTD) {
     // MOTD 首帧：本地渲染后写入终端（此时 PTY 数据尚未到达，严格先于 PS1）
     const bytes = renderMotd(payload)
@@ -683,7 +693,14 @@ function handleFrame(id: string, frame: Uint8Array) {
     // 端口被占用，只能重启应用）。重复断开幂等（后端 remove 不存在视为成功）。
     const deadId = s?.backendId
     if (deadId && isTauri) {
-      void invoke('disconnect_session', { sessionId: deadId }).catch(() => {})
+      // 远程桌面会话走自己的断开命令（SSH 会话表里没有它）
+      if (s && isDesktopSession(s)) {
+        void invoke('desktop_disconnect', { backendId: deadId }).catch(() => {})
+        backendIds.delete(id)
+        clearDesktop(id)
+      } else {
+        void invoke('disconnect_session', { sessionId: deadId }).catch(() => {})
+      }
     }
     forgetSudo(deadId)
     if (s) s.backendId = undefined
@@ -1126,6 +1143,8 @@ async function connectDesktopBackend(s: Session) {
           colorDepth: s.host.rdpColorDepth ?? 32,
           lossyCompression: !!s.host.rdpLossy,
           deviceScaleFactor: scalePercent,
+          // 剪贴板共享（CLIPRDR）
+          clipboard: !!s.host.rdpClipboard,
         },
         channel,
       },

@@ -65,7 +65,7 @@ vnc-rs = "0.6"
 # 输出事件走 mpsc，正好对上 Tauri 后端的形状
 # crates.io 上的 0.1.0 锁死了 ironrdp-tls 0.2（x509-cert 0.2 → ecdsa 0.16），
 # 与 russh 的 ecdsa 0.17 冲突；改用上游 master 的同一版本号（tls 0.3 → ecdsa 0.17）
-ironrdp-client = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12", features = ["rustls"] }
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12", features = ["rustls", "clipboard"] }
 # 输入事件类型与客户端同源（同一 git rev，否则 crates.io 与 git 两份 pdu 类型不通用）
 ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
 smallvec = "1.15"

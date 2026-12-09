@@ -9,9 +9,9 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  attachDesktop, backendIds, clearDesktop, closeDesktop, desktopScaleMode, infos,
-  remoteClipboards, sendDesktopInput, setRemoteClipboard, surfaces, unattachDesktop,
-  type DesktopSurface,
+  attachDesktop, backendIds, clearDesktop, closeDesktop, desktopPointers, desktopRtt,
+  desktopScaleMode, infos, remoteClipboards, sendDesktopInput, setRemoteClipboard,
+  surfaces, unattachDesktop, type DesktopSurface,
 } from '../../stores/desktop'
 import { activeSession, activeSessionId, attachDesktopSession, sessions } from '../../stores/session'
 import { toast } from '../../composables/useToast'
@@ -46,6 +46,15 @@ const activeSize = computed(() => {
 
 /** 远端剪贴板文本 */
 const remoteClip = computed(() => (activeId.value ? remoteClipboards.get(activeId.value) ?? '' : ''))
+/** 链路延迟（RDP 服务端自报）；主机没开「显示 RTT」时不显示 */
+const rttText = computed(() => {
+  const id = activeId.value
+  if (!id) return ''
+  const host = activeSession.value?.host
+  if (!host?.rdpRtt) return ''
+  const ms = desktopRtt.get(id)
+  return ms == null ? '' : `${ms} ms`
+})
 /** 剪贴板同步开关（默认关：VNC 传统认证下同步等于把本地文本交给远端） */
 const clipSync = ref(false)
 
@@ -136,6 +145,8 @@ function onKeyDown(ev: KeyboardEvent) {
   if (!id) return
   // 浏览器默认行为会吃掉这些键（Tab 切焦点、F5 刷新、⌘R 刷新等）
   ev.preventDefault()
+  // 输入法组合中：字符由 compositionend 统一发，这里不重发按键
+  if (composing || ev.isComposing || ev.key === 'Process') return
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: true })
 }
 
@@ -143,6 +154,7 @@ function onKeyUp(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
   ev.preventDefault()
+  if (composing || ev.isComposing || ev.key === 'Process') return
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
 }
 
@@ -158,7 +170,8 @@ function onMouseDown(ev: MouseEvent) {
   const id = activeId.value
   if (!id) return
   ev.preventDefault()
-  canvasEls.get(id)?.focus()
+  // 焦点给 IME 输入框：按键与输入法组合都从这里走
+  imeEl.value?.focus()
   const { x, y } = toRemote(id, ev)
   let mask = buttonMasks.get(id) ?? 0
   if (ev.button === 0) mask |= 1
@@ -254,6 +267,48 @@ async function toggleFullscreen() {
   }
 }
 
+/** 画布光标：远端指针形状（服务端自绘的形状优先，隐藏时用 none） */
+const canvasCursor = computed(() => {
+  const id = activeId.value
+  if (!id) return 'crosshair'
+  const p = desktopPointers.get(id)
+  if (!p) return 'crosshair'
+  if (p.kind === 1) return 'none'
+  if (p.kind === 2 && p.pixels && p.width > 0 && p.height > 0) {
+    // RGBA 位图 → data URL（画到临时画布导出 PNG）
+    const c = document.createElement('canvas')
+    c.width = p.width
+    c.height = p.height
+    const ctx = c.getContext('2d')
+    if (ctx) {
+      const img = new ImageData(p.width, p.height)
+      img.data.set(p.pixels)
+      ctx.putImageData(img, 0, 0)
+      return `url(${c.toDataURL()}) ${p.hotspotX} ${p.hotspotY}, crosshair`
+    }
+  }
+  return 'crosshair'
+})
+
+/* ============================================================
+ *  中文输入法：画布旁挂一个透明输入框接收 IME 组合
+ *  （画布不是输入框，浏览器无法在其中做 IME 组合）
+ * ============================================================ */
+const imeEl = ref<HTMLInputElement | null>(null)
+/** IME 组合中的文本（组合期间不发给远端，结束时一次发） */
+let composing = false
+
+function onCompositionStart() {
+  composing = true
+}
+
+function onCompositionEnd(e: CompositionEvent) {
+  composing = false
+  const id = activeId.value
+  const text = e.data ?? ''
+  if (id && text) void sendDesktopInput(id, { type: 'text', text })
+}
+
 /* ============================================================
  *  远端分辨率跟随（display control，仅 RDP）
  * ============================================================ */
@@ -340,6 +395,7 @@ async function closeSession(id: string) {
     <div v-if="activeId" class="dt-tools">
       <span class="dt-proto">{{ activeInfo?.protocol ?? '桌面' }}</span>
       <span class="dt-size">{{ activeSize.width }}×{{ activeSize.height }}</span>
+      <span v-if="rttText" class="dt-rtt" title="服务端自报的网络往返延迟">{{ rttText }}</span>
       <span v-if="activeInfo && !activeInfo.encrypted" class="dt-warn" title="该连接未加密，建议改用 SSH 隧道">
         未加密
       </span>
@@ -364,15 +420,29 @@ async function closeSession(id: string) {
         v-show="s.id === activeSessionId"
         :ref="el => setCanvasEl(s.id, el as Element | null)"
         class="dt-canvas"
+        :style="{ cursor: canvasCursor }"
         tabindex="0"
-        @keydown="onKeyDown"
-        @keyup="onKeyUp"
         @mousemove="onMouseMove"
         @mousedown="onMouseDown"
         @mouseup="onMouseUp"
         @wheel="onWheel"
         @contextmenu="onContextMenu"
       ></canvas>
+      <!-- 中文输入法：透明输入框接收 IME 组合（画布本身不是输入框） -->
+      <input
+        v-if="activeId"
+        ref="imeEl"
+        class="dt-ime"
+        :value="''"
+        autocomplete="off"
+        autocapitalize="off"
+        autocorrect="off"
+        spellcheck="false"
+        @keydown="onKeyDown"
+        @keyup="onKeyUp"
+        @compositionstart="onCompositionStart"
+        @compositionend="onCompositionEnd"
+      >
       <div v-if="!desktopSessions.length" class="dt-empty">
         <p class="dt-empty-title">没有远程桌面会话</p>
         <p class="dt-empty-hint">在主机列表里新建一台 VNC / RDP 主机即可。</p>
@@ -467,6 +537,21 @@ async function closeSession(id: string) {
   cursor: crosshair;
 }
 
+/* IME 输入框：透明但可聚焦（承接输入法组合与按键） */
+.dt-ime{
+  position:absolute;
+  top:0;left:0;
+  width:1px;height:1px;
+  padding:0;border:0;outline:none;
+  opacity:0;
+  background:transparent;color:transparent;
+  z-index:2;
+}
+.dt-rtt{
+  color:var(--muted-2);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+}
 .dt-empty {
   position: absolute;
   inset: 0;

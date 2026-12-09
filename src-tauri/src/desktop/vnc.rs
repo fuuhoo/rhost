@@ -46,6 +46,7 @@ impl VncSession {
         password: Option<String>,
         frames: mpsc::Sender<Vec<u8>>,
         clipboard_tx: mpsc::Sender<String>,
+        exit_tx: mpsc::Sender<String>,
     ) -> Result<Self, String> {
         let pw = password.unwrap_or_default();
         let client = vnc::VncConnector::new(stream)
@@ -84,7 +85,7 @@ impl VncSession {
             input_tx,
             clipboard_tx,
         };
-        session.spawn_event_loop(client, frame, input_rx, frames);
+        session.spawn_event_loop(client, frame, input_rx, frames, exit_tx);
         Ok(session)
     }
 
@@ -95,6 +96,7 @@ impl VncSession {
         frame: Arc<Mutex<DesktopFrame>>,
         mut input_rx: mpsc::Receiver<vnc::X11Event>,
         frames: mpsc::Sender<Vec<u8>>,
+        exit_tx: mpsc::Sender<String>,
     ) {
         let clipboard_tx = self.clipboard_tx.clone();
         tokio::spawn(async move {
@@ -114,7 +116,7 @@ impl VncSession {
                     polled = client.poll_event() => {
                         match polled {
                             Ok(Some(ev)) => {
-                                if !handle_event(&client, &frame, &frames, &clipboard_tx, ev).await {
+                                if !handle_event(&client, &frame, &frames, &clipboard_tx, &exit_tx, ev).await {
                                     break;
                                 }
                                 // 收到一帧就续要下一帧（连续更新）
@@ -145,6 +147,7 @@ async fn handle_event(
     frame: &Arc<Mutex<DesktopFrame>>,
     frames: &mpsc::Sender<Vec<u8>>,
     clipboard_tx: &mpsc::Sender<String>,
+    exit_tx: &mpsc::Sender<String>,
     ev: vnc::VncEvent,
 ) -> bool {
     match ev {
@@ -184,6 +187,7 @@ async fn handle_event(
         | vnc::VncEvent::SetPixelFormat(_) => {}
         vnc::VncEvent::Error(msg) => {
             log::warn!("VNC 会话错误: {msg}");
+            let _ = exit_tx.send(format!("VNC 会话错误: {msg}")).await;
             return false;
         }
         // 引擎新增事件类型时忽略即可（本版本不依赖）
