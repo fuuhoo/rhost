@@ -1,0 +1,323 @@
+//! 远程桌面的 IPC 命令。
+//!
+//! 帧经 Tauri `Channel<Vec<u8>>` 推给前端（与终端同一套二进制帧协议，
+//! 新增帧类型见 `ssh/frame.rs`）；输入事件、剪贴板、断开走普通 invoke。
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State};
+use tokio::sync::mpsc;
+
+use crate::desktop::manager::DesktopManager;
+use crate::desktop::transport::{open_stream, SshPeer, TransportPlan};
+use crate::desktop::{
+    DesktopHandle, DesktopInput, DesktopProtocol, FRAME_DESKTOP,
+    FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_INFO,
+};
+use crate::ssh::frame::encode_frame;
+use crate::ssh::{AuthMethod, HostKeyPolicy, JumpSpec};
+
+/// 连接载荷
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopConnectPayload {
+    /// 协议：`vnc` / `rdp`
+    pub protocol: String,
+    /// 目标地址
+    pub host: String,
+    /// 目标端口（缺省按协议取 5900 / 3389）
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// 账号（VNC 可留空）
+    #[serde(default)]
+    pub username: Option<String>,
+    /// 口令（VNC 密码 / RDP 账号口令）
+    #[serde(default)]
+    pub password: Option<String>,
+    /// 传输方式：`direct` / `viaSsh` / `viaJump`
+    #[serde(default = "default_transport_mode")]
+    pub transport_mode: String,
+    /// viaSsh：隧道用的 SSH 主机 id
+    #[serde(default)]
+    pub ssh_host_id: Option<String>,
+    /// viaSsh：隧道机的主机密钥已被用户确认
+    #[serde(default)]
+    pub trust_host_key: bool,
+    /// viaSsh：用户确认的指纹
+    #[serde(default)]
+    pub trust_fingerprint: Option<String>,
+    /// viaSsh：确认后是否写入 known_hosts
+    #[serde(default = "default_true")]
+    pub trust_host_key_persist: bool,
+    /// viaJump：跳板链（连接顺序，最外层在前），每跳自带凭据
+    #[serde(default)]
+    pub jump_chain: Vec<crate::ipc::JumpSpecPayload>,
+}
+
+fn default_transport_mode() -> String {
+    "direct".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 连接结果
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopConnectResult {
+    /// 后端会话 id（前端用它回传输入与断开）
+    pub backend_id: String,
+    /// 协议名
+    pub protocol: String,
+    /// 是否加密传输
+    pub encrypted: bool,
+    /// 远端机名
+    pub name: String,
+}
+
+/// 建立桌面会话
+#[tauri::command]
+pub async fn connect_desktop(
+    payload: DesktopConnectPayload,
+    channel: Channel<Vec<u8>>,
+    app: AppHandle,
+    manager: State<'_, DesktopManager>,
+) -> Result<DesktopConnectResult, String> {
+    let protocol = match payload.protocol.to_ascii_lowercase().as_str() {
+        "vnc" => DesktopProtocol::Vnc,
+        "rdp" => DesktopProtocol::Rdp,
+        other => return Err(format!("不支持的桌面协议：{other}")),
+    };
+    let port = payload.port.unwrap_or_else(|| protocol.default_port());
+    let sid = uuid::Uuid::new_v4().to_string();
+
+    // 传输计划
+    let plan = build_transport(&app, &payload, port)?;
+
+    // 打开字节流
+    let opened = open_stream(&plan, &sid).await?;
+
+    // 帧与剪贴板通道
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (clip_tx, mut clip_rx) = mpsc::channel::<String>(8);
+
+    let session: DesktopHandle = match protocol {
+        DesktopProtocol::Vnc => Arc::new(
+            crate::desktop::vnc::VncSession::connect(
+                opened.stream,
+                payload.password.clone(),
+                frame_tx,
+                clip_tx,
+            )
+            .await?,
+        ),
+        DesktopProtocol::Rdp => {
+            return Err("RDP 后端尚未实现（计划中）".to_string());
+        }
+    };
+
+    let info = session.info();
+    manager.insert(sid.clone(), session.clone()).await;
+
+    // 帧转发：画面帧 + 剪贴板帧 → 前端通道
+    let frame_channel = channel.clone();
+    let clip_channel = channel.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(payload) = frame_rx.recv().await {
+            if frame_channel.send(encode_frame(FRAME_DESKTOP, &payload)).is_err() {
+                break;
+            }
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        while let Some(text) = clip_rx.recv().await {
+            if clip_channel
+                .send(encode_frame(FRAME_DESKTOP_CLIPBOARD, text.as_bytes()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // 会话信息帧（连接建立时先发一次，前端据此初始化画布尺寸）
+    let info_json = serde_json::json!({
+        "protocol": info.protocol,
+        "name": info.name,
+        "encrypted": info.encrypted,
+        "width": info.width,
+        "height": info.height,
+    });
+    let _ = channel.send(encode_frame(FRAME_DESKTOP_INFO, &info_json.to_string().as_bytes()));
+
+    Ok(DesktopConnectResult {
+        backend_id: sid,
+        protocol: info.protocol,
+        encrypted: info.encrypted,
+        name: info.name,
+    })
+}
+
+/// 前端 → 后端：输入事件
+#[tauri::command]
+pub async fn desktop_input(
+    backend_id: String,
+    input: DesktopInput,
+    manager: State<'_, DesktopManager>,
+) -> Result<(), String> {
+    let session = manager
+        .get(&backend_id)
+        .await
+        .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    session.send_input(input)
+}
+
+/// 前端 → 后端：设置远端剪贴板
+#[tauri::command]
+pub async fn desktop_set_clipboard(
+    backend_id: String,
+    text: String,
+    manager: State<'_, DesktopManager>,
+) -> Result<(), String> {
+    let session = manager
+        .get(&backend_id)
+        .await
+        .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    session.set_clipboard(&text)
+}
+
+/// 关闭桌面会话
+#[tauri::command]
+pub async fn desktop_disconnect(
+    backend_id: String,
+    manager: State<'_, DesktopManager>,
+) -> Result<(), String> {
+    manager.remove(&backend_id).await;
+    Ok(())
+}
+
+/// 构造传输计划：直连 / 经 SSH 隧道 / 经跳板路由
+fn build_transport(
+    app: &AppHandle,
+    payload: &DesktopConnectPayload,
+    port: u16,
+) -> Result<TransportPlan, String> {
+    match payload.transport_mode.as_str() {
+        "viaSsh" => {
+            let ssh_host_id = payload
+                .ssh_host_id
+                .as_ref()
+                .ok_or_else(|| "经 SSH 连接需要指定隧道用的 SSH 主机".to_string())?;
+            let hosts = crate::store::load_hosts(app)?;
+            let peer_host = hosts
+                .iter()
+                .find(|h| h.id == *ssh_host_id)
+                .ok_or_else(|| format!("隧道用的 SSH 主机不存在：{ssh_host_id}"))?;
+            // 隧道机的凭据：公钥优先，否则取钥匙串里的密码
+            let auth = match peer_host.key_path.as_ref().filter(|p| !p.is_empty()) {
+                Some(path) => AuthMethod::Key {
+                    path: path.clone(),
+                    passphrase: String::new(),
+                },
+                None => AuthMethod::Password(
+                    crate::store::get_password(app, ssh_host_id).ok().flatten().unwrap_or_default(),
+                ),
+            };
+            let host_key = crate::ipc::host_key_policy_for(
+                app,
+                &peer_host.ip,
+                peer_host.port,
+                payload.trust_host_key,
+                payload.trust_fingerprint.as_deref(),
+                payload.trust_host_key_persist,
+            )?;
+            let peer = SshPeer {
+                host: peer_host.ip.clone(),
+                port: peer_host.port,
+                username: peer_host.user.clone(),
+                auth,
+                host_key,
+            };
+            // 隧道机自己的跳板路由（若有）：它自己也要经跳板才连得上
+            let mut hops: Vec<JumpSpec> = Vec::new();
+            let routes = crate::jump::load_jump_routes(app)?;
+            let mut map = std::collections::HashMap::new();
+            for h in hosts {
+                map.insert(h.id.clone(), h);
+            }
+            if let Ok(chain) = crate::jump::resolve_chain(&routes, &map, ssh_host_id) {
+                for hop in chain {
+                    let key_path = map.get(&hop.host_id).and_then(|h| h.key_path.clone());
+                    let hk = crate::ipc::host_key_policy_for(
+                        app,
+                        &hop.address,
+                        hop.port,
+                        false,
+                        None,
+                        true,
+                    )?;
+                    hops.push(JumpSpec {
+                        host: hop.address,
+                        port: hop.port,
+                        username: hop.user,
+                        auth: match key_path {
+                            Some(p) if !p.is_empty() => AuthMethod::Key {
+                                path: p,
+                                passphrase: String::new(),
+                            },
+                            _ => AuthMethod::Password(
+                                crate::store::get_password(app, &hop.host_id).ok().flatten().unwrap_or_default(),
+                            ),
+                        },
+                        host_key: hk,
+                        via_shell: hop.via_shell,
+                        relay_prelude: hop.relay_prelude,
+                        relay_command: hop.relay_command,
+                    });
+                }
+            }
+            // 链尾就是隧道机本身
+            hops.push(JumpSpec {
+                host: peer.host.clone(),
+                port: peer.port,
+                username: peer.username.clone(),
+                auth: peer.auth.clone(),
+                host_key: peer.host_key.clone(),
+                via_shell: false,
+                relay_prelude: String::new(),
+                relay_command: String::new(),
+            });
+            Ok(TransportPlan {
+                host: payload.host.clone(),
+                port,
+                ssh_peer: Some(peer),
+                hops,
+            })
+        }
+        "viaJump" => {
+            // 跳板链由前端给出（凭据随每一跳），与 SSH 连接同一条路
+            let hops = crate::ipc::build_jump_chain(app, &payload.jump_chain)?;
+            Ok(TransportPlan {
+                host: payload.host.clone(),
+                port,
+                ssh_peer: None,
+                hops,
+            })
+        }
+        _ => Ok(TransportPlan {
+            host: payload.host.clone(),
+            port,
+            ssh_peer: None,
+            hops: Vec::new(),
+        }),
+    }
+}
+
+/// 便于测试：构造一个不带凭据的策略
+#[allow(dead_code)]
+fn skip_host_key() -> HostKeyPolicy {
+    HostKeyPolicy::SkipForTests
+}

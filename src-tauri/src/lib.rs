@@ -6,6 +6,7 @@ mod config_migrate;
 mod external;
 mod fonts;
 mod ipc;
+pub mod desktop;
 mod jump;
 mod keygen;
 mod known_hosts;
@@ -366,10 +367,15 @@ pub fn run() {
         })
         // 会话池注入全局状态，供命令按 session_id 查找
         .manage(SessionManager::new())
+        .manage(desktop::manager::DesktopManager::default())
         // AI 对话进行中请求的取消令牌表（按 scope 索引）
         .manage(ai::AiState::default())
         .invoke_handler(tauri::generate_handler![
             ipc::connect_ssh,
+            desktop::commands::connect_desktop,
+            desktop::commands::desktop_input,
+            desktop::commands::desktop_set_clipboard,
+            desktop::commands::desktop_disconnect,
             ipc::load_jump_routes,
             ipc::resolve_jump_chain,
             ipc::save_jump_route,

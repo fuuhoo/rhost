@@ -42,6 +42,14 @@ pub enum FrameType {
     /// 状态跃迁（Starting→Active/Error/Stopped）即时推送；活动连接数/流量
     /// 数值变化经 1s 节流合并推送（脏标记驱动）。
     Tunnel = 0x0A,
+    /// 远程桌面画面更新（payload 为自定义二进制：`[w:u16][h:u16][rects:u16]`
+    /// + 每矩形 `(x,y,w,h):u16` + 各矩形 BGRA 像素）。
+    /// 前端按脏矩形贴图，不整帧重传。
+    Desktop = 0x0B,
+    /// 远程桌面会话信息（payload 为 JSON：协议/远端名/是否加密/尺寸）。
+    DesktopInfo = 0x0C,
+    /// 远程桌面剪贴板（payload 为 UTF-8 文本，远端 → 本地）。
+    DesktopClipboard = 0x0D,
 }
 
 impl FrameType {

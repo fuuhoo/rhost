@@ -1,0 +1,360 @@
+//! 远程桌面会话模型（协议无关层）。
+//!
+//! VNC 与 RDP 的差异全部收敛在各自的���端里，这一层只描述「一幅会变的画面」
+//! 与「往远端送什么」：
+//! - 画面：BGRA 像素 + 脏矩形列表（对标 motty 的 `internal/desktop`）；
+//! - 输入：指针、滚轮、按键、文本四类事件；
+//! - 会话：`DesktopSession` trait——后端实现它，前端与传输层不感知协议。
+//!
+//! 画面字节流走既有二进制帧协议（`ssh/frame.rs`），新增帧类型：
+//! `0x0B Desktop`（脏矩形 + 像素）、`0x0C DesktopInfo`、`0x0D DesktopClipboard`。
+
+pub mod commands;
+pub mod keysym;
+pub mod manager;
+pub mod transport;
+pub mod vnc;
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ssh::frame::FrameType;
+
+/// 画面矩形
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl Rect {
+    pub fn new(x: u16, y: u16, w: u16, h: u16) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// 矩形是否为空（不覆盖任何像素）
+    pub fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    /// 两个矩形的最小包围盒
+    pub fn union(&self, other: &Rect) -> Rect {
+        let left = self.x.min(other.x);
+        let top = self.y.min(other.y);
+        let right = (self.x + self.w).max(other.x + other.w);
+        let bottom = (self.y + self.h).max(other.y + other.h);
+        Rect::new(left, top, right - left, bottom - top)
+    }
+}
+
+/// 脏矩形上限：超过则合并为包围盒。
+/// 碎更新（几百个小矩形）会把列表撑爆，合并成一个大矩形只多传一点像素，
+/// 但帧的大小从此有界。
+const MAX_DIRTY: usize = 16;
+
+/// 一幅画面：BGRA 像素 + 待发送的脏矩形
+#[derive(Debug)]
+pub struct DesktopFrame {
+    width: u16,
+    height: u16,
+    /// 像素缓冲，行紧排，每像素 4 字节 BGRA
+    pix: Vec<u8>,
+    dirty: Vec<Rect>,
+}
+
+impl Default for DesktopFrame {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            pix: Vec::new(),
+            dirty: Vec::new(),
+        }
+    }
+}
+
+impl DesktopFrame {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.width, self.height)
+    }
+
+    /// 调整画面尺寸：重置为全黑并整帧置脏
+    pub fn resize(&mut self, width: u16, height: u16) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.pix = vec![0; width as usize * height as usize * 4];
+        self.dirty.clear();
+        self.dirty.push(Rect::new(0, 0, width, height));
+    }
+
+    /// 写入一块像素（BGRA，行紧排），并把该矩形置脏
+    pub fn put_rect(&mut self, rect: Rect, data: &[u8]) {
+        if rect.is_empty() || rect.x + rect.w > self.width || rect.y + rect.h > self.height {
+            return;
+        }
+        let need = rect.w as usize * rect.h as usize * 4;
+        if data.len() < need {
+            return;
+        }
+        for row in 0..rect.h as usize {
+            let dst_off = ((rect.y as usize + row) * self.width as usize + rect.x as usize) * 4;
+            let src_off = row * rect.w as usize * 4;
+            self.pix[dst_off..dst_off + rect.w as usize * 4]
+                .copy_from_slice(&data[src_off..src_off + rect.w as usize * 4]);
+        }
+        self.mark_dirty(rect);
+    }
+
+    /// 画面内搬移一块像素（CopyRect 编码），目标矩形置脏
+    pub fn copy_rect(&mut self, dst: Rect, src: Rect) {
+        if dst.is_empty() || src.is_empty() {
+            return;
+        }
+        if dst.x + dst.w > self.width
+            || dst.y + dst.h > self.height
+            || src.x + src.w > self.width
+            || src.y + src.h > self.height
+        {
+            return;
+        }
+        let w = dst.w as usize;
+        let mut tmp = vec![0u8; w * dst.h as usize * 4];
+        for row in 0..dst.h as usize {
+            let off = ((src.y as usize + row) * self.width as usize + src.x as usize) * 4;
+            let dst_off = row * w * 4;
+            tmp[dst_off..dst_off + w * 4].copy_from_slice(&self.pix[off..off + w * 4]);
+        }
+        for row in 0..dst.h as usize {
+            let off = ((dst.y as usize + row) * self.width as usize + dst.x as usize) * 4;
+            let dst_off = row * w * 4;
+            self.pix[off..off + w * 4].copy_from_slice(&tmp[dst_off..dst_off + w * 4]);
+        }
+        self.mark_dirty(dst);
+    }
+
+    /// 记录一块变化区域（超出上限则合并为包围盒）
+    fn mark_dirty(&mut self, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        if self.dirty.len() >= MAX_DIRTY {
+            let mut union = rect;
+            for other in &self.dirty {
+                union = union.union(other);
+            }
+            self.dirty.clear();
+            self.dirty.push(union);
+            return;
+        }
+        self.dirty.push(rect);
+    }
+
+    /// 取出待发送的变化：无变化返回 None
+    pub fn take_dirty(&mut self) -> Option<Vec<Rect>> {
+        if self.dirty.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.dirty))
+    }
+
+    /// 取出一块矩形的像素（供编码帧用）
+    pub fn region(&self, rect: &Rect) -> Vec<u8> {
+        let mut out = vec![0u8; rect.w as usize * rect.h as usize * 4];
+        for row in 0..rect.h as usize {
+            let off = ((rect.y as usize + row) * self.width as usize + rect.x as usize) * 4;
+            let dst_off = row * rect.w as usize * 4;
+            out[dst_off..dst_off + rect.w as usize * 4]
+                .copy_from_slice(&self.pix[off..off + rect.w as usize * 4]);
+        }
+        out
+    }
+}
+
+/// 编码一帧画面更新（`0x0B Desktop` 的 payload）
+///
+/// 布局：`[w:u16][h:u16][rects:u16]` + 每矩形 `(x,y,w,h):u16` + 各矩形像素（BGRA）
+pub fn encode_update(frame: &mut DesktopFrame) -> Option<Vec<u8>> {
+    let rects = frame.take_dirty()?;
+    let mut out = Vec::with_capacity(8 + rects.len() * 8 + 4096);
+    out.extend_from_slice(&frame.width.to_be_bytes());
+    out.extend_from_slice(&frame.height.to_be_bytes());
+    out.extend_from_slice(&(rects.len() as u16).to_be_bytes());
+    for r in &rects {
+        out.extend_from_slice(&r.x.to_be_bytes());
+        out.extend_from_slice(&r.y.to_be_bytes());
+        out.extend_from_slice(&r.w.to_be_bytes());
+        out.extend_from_slice(&r.h.to_be_bytes());
+    }
+    for r in &rects {
+        out.extend_from_slice(&frame.region(r));
+    }
+    Some(out)
+}
+
+/// 会话信息（连接建立时发给前端一次）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopInfo {
+    /// 协议名（VNC / RDP）
+    pub protocol: String,
+    /// 远端机名（服务端自报，仅作展示）
+    pub name: String,
+    /// 是否加密传输（VNC 传统认证为否）
+    pub encrypted: bool,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// 前端 → 后端的输入事件
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum DesktopInput {
+    /// 指针移动/按键：`buttons` 位掩码（左 1 / 中 2 / 右 4）
+    Pointer { x: u16, y: u16, buttons: u8 },
+    /// 滚轮（整格）
+    Wheel { x: u16, y: u16, dx: i32, dy: i32 },
+    /// 按键：浏览器 `KeyboardEvent.key`（映射到 X11 keysym 在后端做，
+    /// 映射表只有一份、带单测）
+    Key { key: String, down: bool },
+    /// 输入法提交的文本
+    Text { text: String },
+}
+
+/// 桌面会话接口：协议后端实现它，传输层与前端不感知具体协议
+pub trait DesktopSession: Send + Sync {
+    /// 会话信息
+    fn info(&self) -> DesktopInfo;
+    /// 画面尺寸
+    fn size(&self) -> (u16, u16);
+    /// 送输入事件
+    fn send_input(&self, ev: DesktopInput) -> Result<(), String>;
+    /// 设置远端剪贴板（本地 → 远端）
+    fn set_clipboard(&self, text: &str) -> Result<(), String>;
+    /// 关闭会话
+    fn close(&self);
+}
+
+/// 协议枚举
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopProtocol {
+    Vnc,
+    Rdp,
+}
+
+impl DesktopProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DesktopProtocol::Vnc => "VNC",
+            DesktopProtocol::Rdp => "RDP",
+        }
+    }
+
+    /// 协议默认端口
+    pub fn default_port(&self) -> u16 {
+        match self {
+            DesktopProtocol::Vnc => 5900,
+            DesktopProtocol::Rdp => 3389,
+        }
+    }
+}
+
+/// 桌面连接的传输方式（对标 motty 的直连 / Connect through SSH / 跳板路由）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum DesktopTransport {
+    /// 直连 TCP
+    Direct,
+    /// 经一台 SSH 主机隧道（同一台机器：SSH 到该机后连 127.0.0.1:端口）
+    ViaSsh { ssh_host_id: String },
+    /// 经目标主机自己的跳板路由（从最后一跳跳板开通道到桌面地址）
+    ViaJump,
+}
+
+/// 帧类型扩展
+pub const FRAME_DESKTOP: FrameType = FrameType::Desktop;
+pub const FRAME_DESKTOP_INFO: FrameType = FrameType::DesktopInfo;
+pub const FRAME_DESKTOP_CLIPBOARD: FrameType = FrameType::DesktopClipboard;
+
+/// 会话句柄（前后端共享的会话标识）
+pub type DesktopHandle = Arc<dyn DesktopSession>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 矩形并集取包围盒() {
+        let a = Rect::new(10, 10, 5, 5);
+        let b = Rect::new(20, 30, 5, 5);
+        assert_eq!(a.union(&b), Rect::new(10, 10, 15, 25));
+    }
+
+    #[test]
+    fn 写入像素只脏对应矩形() {
+        let mut f = DesktopFrame::new();
+        f.resize(100, 100);
+        assert!(f.take_dirty().is_some()); // resize 后整帧脏
+        let mut f = DesktopFrame::new();
+        f.resize(100, 100);
+        let _ = f.take_dirty();
+        let data = vec![7u8; 10 * 10 * 4];
+        f.put_rect(Rect::new(5, 5, 10, 10), &data);
+        let dirty = f.take_dirty().expect("应有脏矩形");
+        assert_eq!(dirty, vec![Rect::new(5, 5, 10, 10)]);
+    }
+
+    #[test]
+    fn 脏矩形超限合并为包围盒() {
+        let mut f = DesktopFrame::new();
+        f.resize(200, 200);
+        let _ = f.take_dirty();
+        for i in 0..20u16 {
+            f.put_rect(Rect::new(i * 2, 0, 1, 1), &[0u8; 4]);
+        }
+        let dirty = f.take_dirty().expect("应有脏矩形");
+        // 超限时并入包围盒，列表长度因此有界（≤ 上限 + 1）
+        assert!(dirty.len() <= MAX_DIRTY + 1, "脏矩形列表应保持有界：{dirty:?}");
+        let union = dirty
+            .iter()
+            .skip(1)
+            .fold(dirty[0], |acc, r| acc.union(r));
+        assert_eq!(union, Rect::new(0, 0, 39, 1), "合并后的包围盒应覆盖全部变化");
+    }
+
+    #[test]
+    fn 画面内搬移像素() {
+        let mut f = DesktopFrame::new();
+        f.resize(10, 10);
+        let _ = f.take_dirty();
+        let mut src = vec![0u8; 4];
+        src[0] = 9;
+        f.put_rect(Rect::new(0, 0, 1, 1), &src);
+        let _ = f.take_dirty();
+        f.copy_rect(Rect::new(5, 5, 1, 1), Rect::new(0, 0, 1, 1));
+        assert_eq!(f.region(&Rect::new(5, 5, 1, 1))[0], 9);
+    }
+
+    #[test]
+    fn 编码帧带矩形与像素() {
+        let mut f = DesktopFrame::new();
+        f.resize(8, 4);
+        let _ = f.take_dirty();
+        f.put_rect(Rect::new(0, 0, 2, 2), &[1u8; 16]);
+        let payload = encode_update(&mut f).expect("应有更新帧");
+        assert_eq!(&payload[0..2], &8u16.to_be_bytes());
+        assert_eq!(&payload[2..4], &4u16.to_be_bytes());
+        assert_eq!(&payload[4..6], &1u16.to_be_bytes());
+        assert_eq!(payload.len(), 6 + 8 + 16);
+    }
+}

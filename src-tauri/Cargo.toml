@@ -58,5 +58,8 @@ reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
 ] }
 futures-util = "0.3"
+# 远程桌面 VNC 后端：异步 RFB 客户端（tokio），引擎式 API——
+# 后端解码出画面矩形，前端回传键鼠事件
+vnc-rs = "0.6"
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-single-instance = "2.5.5"

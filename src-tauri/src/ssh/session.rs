@@ -957,7 +957,7 @@ fn expand_tilde(path: &str) -> String {
 /// handshake.complete → auth.start → auth.success；任一阶段失败产出对应
 /// ERROR 事件后返回，不再产出后续阶段事件。
 /// 建立到 `host:port` 的 TCP 连接（跳板链的第一跳也走这里）。
-async fn tcp_connect(host: &str, port: u16, sid: &str) -> Result<TcpStream, SshError> {
+pub(crate) async fn tcp_connect(host: &str, port: u16, sid: &str) -> Result<TcpStream, SshError> {
     let tcp_start = Instant::now();
     match tokio::net::TcpStream::connect((host, port)).await {
         Ok(s) => {
@@ -1233,37 +1233,26 @@ where
 ///
 /// 返回 (目标 handle, 中间跳板 handles)。中间跳板必须保活：它们承载着
 /// 到下一跳的通道，句柄被释放则通道随之断开。
-pub(crate) async fn connect_via_jumps(
+/// 连接跳板链（不含目标连接），返回 (最后一跳句柄, 中间跳板句柄列表)。
+///
+/// 链上每一跳：先开一条到它的字节流（第一跳直连 TCP，之后经上一跳的
+/// direct-tcpip 通道），再在这条流上做 SSH 握手与认证——每跳各自校验
+/// 主机密钥、各自使用各自的凭据。
+///
+/// 最后一跳的句柄用于继续开通道（目标连接，或桌面协议经跳板机的字节流）；
+/// 中间跳板必须保活：它们承载着到下一跳的通道，句柄被释放则通道随之断开。
+pub(crate) async fn connect_jump_chain(
     cfg: &SessionConfig,
-    algo: Arc<StdMutex<Option<NegotiatedAlgo>>>,
     sid: &str,
     remote: RemoteRegistry,
     global_conns: Arc<Semaphore>,
 ) -> Result<
     (
-        client::Handle<ClientHandler>,
+        Option<Arc<Mutex<client::Handle<ClientHandler>>>>,
         Vec<Arc<Mutex<client::Handle<ClientHandler>>>>,
     ),
     SshError,
 > {
-    applog::emit(
-        log::Level::Info,
-        "ssh",
-        ev::SSH_CONNECT_START,
-        Some(sid),
-        "正在连接",
-        Some(serde_json::json!({
-            "host": cfg.host,
-            "port": cfg.port,
-            "user": cfg.username,
-            "auth": match &cfg.auth {
-                AuthMethod::Password(_) => "password",
-                AuthMethod::Key { .. } => "publickey",
-            },
-            "jumps": cfg.jump_chain.len(),
-        })),
-    );
-
     let mut previous: Option<Arc<Mutex<client::Handle<ClientHandler>>>> = None;
     let mut intermediates: Vec<Arc<Mutex<client::Handle<ClientHandler>>>> = Vec::new();
 
@@ -1314,8 +1303,49 @@ pub(crate) async fn connect_via_jumps(
         previous = Some(handle);
     }
 
+    Ok((previous, intermediates))
+}
+
+/// 经跳板链建立到目标的连接。
+///
+/// 目标同样从最后一跳的通道接入，因此目标侧的所有通道（PTY/SFTP/转发）
+/// 都从最后一跳发出。
+pub(crate) async fn connect_via_jumps(
+    cfg: &SessionConfig,
+    algo: Arc<StdMutex<Option<NegotiatedAlgo>>>,
+    sid: &str,
+    remote: RemoteRegistry,
+    global_conns: Arc<Semaphore>,
+) -> Result<
+    (
+        client::Handle<ClientHandler>,
+        Vec<Arc<Mutex<client::Handle<ClientHandler>>>>,
+    ),
+    SshError,
+> {
+    applog::emit(
+        log::Level::Info,
+        "ssh",
+        ev::SSH_CONNECT_START,
+        Some(sid),
+        "正在连接",
+        Some(serde_json::json!({
+            "host": cfg.host,
+            "port": cfg.port,
+            "user": cfg.username,
+            "auth": match &cfg.auth {
+                AuthMethod::Password(_) => "password",
+                AuthMethod::Key { .. } => "publickey",
+            },
+            "jumps": cfg.jump_chain.len(),
+        })),
+    );
+
+    let (last_hop, intermediates) =
+        connect_jump_chain(cfg, sid, remote.clone(), global_conns.clone()).await?;
+
     // 目标：从最后一跳的通道接入（无跳板时直连 TCP）
-    let target_stream: BoxedStream = match &previous {
+    let target_stream: BoxedStream = match &last_hop {
         None => Box::new(tcp_connect(&cfg.host, cfg.port, sid).await?),
         Some(handle) => {
             // 最后一跳就是这条腿的跳板：它决定 direct-tcpip 还是 shell 中继
@@ -1346,7 +1376,7 @@ pub(crate) async fn connect_via_jumps(
 /// - true：跳板机只给 shell（堡垒机不开放转发），改用终端字节流中继。
 ///
 /// `hop_index` 是跳板自身在链上的序号（从 1 起），用于给错误补上下文。
-async fn open_leg(
+pub(crate) async fn open_leg(
     handle: &Arc<Mutex<client::Handle<ClientHandler>>>,
     bastion: &super::JumpSpec,
     next_host: &str,
@@ -1384,10 +1414,13 @@ async fn open_leg(
     }
 }
 
-/// 字节流的统一装箱类型：TCP 流与 russh 通道流都满足
-type BoxedStream = Box<dyn AsyncReadWrite + Send + Unpin>;/// 可读可写的字节流（trait object 需要一个「同时实现两者」的 trait：
+/// 字节流的统一装箱类型：TCP 流与 russh 通道流都满足。
+/// 带 `Sync`：桌面协议引擎（vnc-rs）要求流可跨线程共享。
+pub type BoxedStream = Box<dyn AsyncReadWrite + Send + Unpin + Sync>;
+
+/// 可读可写的字节流（trait object 需要一个「同时实现两者」的 trait：
 /// Rust 不允许 trait object 直接写 `dyn AsyncRead + AsyncWrite`）
-trait AsyncReadWrite: AsyncRead + AsyncWrite {}
+pub trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
 
 /// 跳板一跳的会话参数：沿用目标会话的其余设置，只换地址、账号、凭据与主机密钥策略
