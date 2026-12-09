@@ -126,7 +126,7 @@ fn evaluate_host_key(
 }
 
 /// russh 客户端回调。
-pub(crate) struct ClientHandler {
+pub struct ClientHandler {
     /// 协商算法出口：russh 在 KEX 完成时经 `kex_done` 填入，Arc 共享给连接主流程
     algo: Arc<StdMutex<Option<NegotiatedAlgo>>>,
     /// 主机密钥校验结论出口：`check_server_key` 写入，连接主流程读出做错误映射
@@ -1286,25 +1286,16 @@ pub(crate) async fn connect_via_jumps(
         let stream: BoxedStream = match &previous {
             None => Box::new(tcp_connect(&hop.host, hop.port, sid).await?),
             Some(handle) => {
-                // 打开到下一跳的通道：经上一跳的 direct-tcpip，
-                // 通道字节流对下一跳而言与普通 TCP 无异
-                let guard = handle.lock().await;
-                let channel = guard
-                    .channel_open_direct_tcpip(
-                        hop.host.clone(),
-                        hop.port as u32,
-                        "127.0.0.1".to_string(),
-                        0u32,
-                    )
-                    .await
-                    .map_err(|e| {
-                        SshError::Connect(format!(
-                            "经上一跳打开到 {}:{} 的通道失败: {e}",
-                            hop.host, hop.port
-                        ))
-                    })?;
-                drop(guard);
-                Box::new(channel.into_stream())
+                // 这条腿由「上一个跳板」提供：它决定用 direct-tcpip 通道还是 shell 中继
+                let bastion = &cfg.jump_chain[index - 1];
+                open_leg(
+                    handle,
+                    bastion,
+                    &hop.host,
+                    hop.port,
+                    hop_index - 1,
+                )
+                .await?
             }
         };
         let hop_cfg = hop_config(cfg, hop);
@@ -1327,20 +1318,13 @@ pub(crate) async fn connect_via_jumps(
     let target_stream: BoxedStream = match &previous {
         None => Box::new(tcp_connect(&cfg.host, cfg.port, sid).await?),
         Some(handle) => {
-            let guard = handle.lock().await;
-            let channel = guard
-                .channel_open_direct_tcpip(
-                    cfg.host.clone(),
-                    cfg.port as u32,
-                    "127.0.0.1".to_string(),
-                    0u32,
-                )
-                .await
-                .map_err(|e| {
-                    SshError::Connect(format!("经跳板打开到 {}:{} 的通道失败: {e}", cfg.host, cfg.port))
-                })?;
-            drop(guard);
-            Box::new(channel.into_stream())
+            // 最后一跳就是这条腿的跳板：它决定 direct-tcpip 还是 shell 中继
+            let bastion = cfg
+                .jump_chain
+                .last()
+                .expect("有跳板链时末跳必然存在");
+            let hop_index = cfg.jump_chain.len();
+            open_leg(handle, bastion, &cfg.host, cfg.port, hop_index).await?
         }
     };
     let target = connect_and_auth_on_stream(
@@ -1355,10 +1339,53 @@ pub(crate) async fn connect_via_jumps(
     Ok((target, intermediates))
 }
 
-/// 字节流的统一装箱类型：TCP 流与 russh 通道流都满足
-type BoxedStream = Box<dyn AsyncReadWrite + Send + Unpin>;
+/// 打开「跳板 → 下一节点」这条腿的字节流。
+///
+/// 腿的走法由跳板自己决定（`bastion.via_shell`）：
+/// - false：走 SSH 的 direct-tcpip 通道，通道字节流对下一跳而言与普通 TCP 无异；
+/// - true：跳板机只给 shell（堡垒机不开放转发），改用终端字节流中继。
+///
+/// `hop_index` 是跳板自身在链上的序号（从 1 起），用于给错误补上下文。
+async fn open_leg(
+    handle: &Arc<Mutex<client::Handle<ClientHandler>>>,
+    bastion: &super::JumpSpec,
+    next_host: &str,
+    next_port: u16,
+    hop_index: usize,
+) -> Result<BoxedStream, SshError> {
+    let guard = handle.lock().await;
+    if bastion.via_shell {
+        // 跳板机只给 shell：改用终端字节流中继
+        let spec = super::relay::RelaySpec {
+            prelude: bastion.relay_prelude.clone(),
+            command: bastion.relay_command.clone(),
+        };
+        let relayed = super::relay::dial_via_relay(&guard, &spec, next_host, next_port)
+            .await
+            .map_err(|e| with_jump_context(e, hop_index, bastion.host.as_str()))?;
+        drop(guard);
+        Ok(Box::new(relayed))
+    } else {
+        let channel = guard
+            .channel_open_direct_tcpip(
+                next_host.to_string(),
+                next_port as u32,
+                "127.0.0.1".to_string(),
+                0u32,
+            )
+            .await
+            .map_err(|e| {
+                SshError::Connect(format!(
+                    "经上一跳打开到 {next_host}:{next_port} 的通道失败: {e}"
+                ))
+            })?;
+        drop(guard);
+        Ok(Box::new(channel.into_stream()))
+    }
+}
 
-/// 可读可写的字节流（trait object 需要一个「同时实现两者」的 trait：
+/// 字节流的统一装箱类型：TCP 流与 russh 通道流都满足
+type BoxedStream = Box<dyn AsyncReadWrite + Send + Unpin>;/// 可读可写的字节流（trait object 需要一个「同时实现两者」的 trait：
 /// Rust 不允许 trait object 直接写 `dyn AsyncRead + AsyncWrite`）
 trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}

@@ -7,7 +7,7 @@
 //! - 跳板机被删除时，引用它的路由要一并清理，否则连接时才会暴露断链。
 //!
 //! 链解析（[`resolve_chain`]）是纯逻辑，不碰 IO：给定路由表与主机表，
-//! 算出目标机的跳板链（由近及远）。环检测与断链检测都在这里做，
+//! 算出目标机的跳板链（按连接顺序：最外层在前）。环检测与断链检测都在这里做，
 //! 前端不必重复这套判断。
 
 use std::collections::HashMap;
@@ -123,7 +123,7 @@ pub fn remove_routes_for_hosts(app: &AppHandle, host_ids: &[String]) -> Result<u
     Ok(removed)
 }
 
-/// 链解析的结果：目标机的跳板链（由近及远）
+/// 链解析的结果：目标机的跳板链（按连接顺序，最外层在前）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteHop {
     /// 跳板主机 id
@@ -163,7 +163,7 @@ impl std::fmt::Display for ChainError {
     }
 }
 
-/// 解析目标主机的跳板链（由近及远）。
+/// 解析目标主机的跳板链（按连接顺序：最外层跳板在前，挨着目标的在后）。
 ///
 /// - `stopped` 的路由视为不存在：新连接直连目标。
 /// - 链走成环、跳板主机缺失都算断链，调用方据此提示「跳板路由已失效」。
@@ -188,6 +188,8 @@ pub fn resolve_chain(
     // 路由表条数是链长的上界：每跳消耗一条路由，额外一跳即视为异常
     for _ in 0..=routes.len() {
         let Some(route) = by_target.get(current.as_str()) else {
+            // 上面是从目标往外走（挨着目标的先入链），连接顺序相反：最外层先连
+            chain.reverse();
             return Ok(chain);
         };
         let Some(jump) = hosts.get(&route.jump_id) else {
@@ -270,13 +272,13 @@ mod tests {
     }
 
     #[test]
-    fn 多级链按由近及远排列() {
-        // t 经 j2，j2 经 j1：链应是 [j2, j1]
+    fn 多级链按连接顺序排列() {
+        // t 经 j2，j2 经 j1：连接顺序应是 [j1, j2]（先连最外层）
         let hs = hosts(&["t", "j1", "j2"]);
         let routes = vec![route("r1", "t", "j2"), route("r2", "j2", "j1")];
         let chain = resolve_chain(&routes, &hs, "t").unwrap();
         let ids: Vec<&str> = chain.iter().map(|h| h.host_id.as_str()).collect();
-        assert_eq!(ids, vec!["j2", "j1"]);
+        assert_eq!(ids, vec!["j1", "j2"]);
     }
 
     #[test]

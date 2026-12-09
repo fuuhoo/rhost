@@ -10,6 +10,7 @@ use std::time::Duration;
 
 pub mod frame;
 pub mod manager;
+pub mod relay;
 pub mod session;
 pub mod sftp;
 pub mod tunnel;
@@ -26,7 +27,7 @@ pub enum AuthMethod {
     Key { path: String, passphrase: String },
 }
 
-/// 跳板链上的一跳：由近及远，第 0 跳是离目标最近的那台跳板机。
+/// 跳板链上的一跳：按连接顺序，第 0 跳是第一个连接的跳板机（最外层）。
 ///
 /// 每一跳自带凭据与主机密钥策略：跳板机与目标机往往用不同账号、
 /// 不同私钥，主机密钥也必须各自独立校验（只校验目标机等于没校验跳板）。
@@ -92,8 +93,9 @@ pub struct SessionConfig {
     /// 仅 SFTP 会话（`sftp://` 链接）：不申请 PTY，也不启动读写/合并任务，
     /// 整条连接只有 SFTP 子系统这一个通道。隐含 [`Self::single_channel`]。
     pub sftp_only: bool,
-    /// 跳板链（由近及远）：空 = 直连目标。
+    /// 跳板链（按连接顺序，最外层在前）：空 = 直连目标。
     /// 链上每一跳各自认证、各自校验主机密钥；目标连接从最后一跳的通道发起。
+    /// 每一跳的 `via_shell` 决定它通向下一节点的方式（direct-tcpip 通道 / shell 中继）。
     pub jump_chain: Vec<JumpSpec>,
 }
 
