@@ -54,6 +54,8 @@ fn test_cfg() -> SessionConfig {
         // 端到端用例走常规多通道路径（与保存主机的连接行为一致）
         single_channel: false,
         sftp_only: false,
+        // 跳板链：既有用例直连，不走跳板
+        jump_chain: Vec::new(),
     }
 }
 

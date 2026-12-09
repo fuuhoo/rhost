@@ -124,6 +124,11 @@ export function applyDesktopFrame(id: string, payload: Uint8Array) {
       const src = off + row * r.w * 4
       const dst = ((r.y + row) * width + r.x) * 4
       data.set(payload.subarray(src, src + r.w * 4), dst)
+      // alpha 强制不透明：部分服务端在 32 位色里给的是 0，
+      // 直接贴会整幅透明（画面看着是空的）
+      for (let i = 3; i < r.w * 4; i += 4) {
+        data[dst + i] = 255
+      }
     }
     off += need
   }
