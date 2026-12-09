@@ -97,6 +97,14 @@ export interface Host {
   connectTimeout?: number
   /** 测试连接总超时（秒，含 TCP 建连 + 握手 + 认证）：undefined = 缺省 30s，0 = 不限制（持久化在 StoredHost.extra.testTimeout） */
   testTimeout?: number
+  /** RDP 颜色深度（位）：32 / 16 / 8；undefined = 32 */
+  rdpColorDepth?: number
+  /** RDP 画质：true = 均衡（开启有损压缩），false/undefined = 高清 */
+  rdpLossy?: boolean
+  /** RDP 远端缩放：'match' = 匹配本机显示器，'100' = 100%（默认） */
+  rdpScale?: string
+  /** RDP 远端分辨率是否跟随面板大小 */
+  rdpFollowSize?: boolean
   /**
    * 堡垒机拉起的外部连接（不进主机列表、不落盘）：
    * terminal = `ssh://` 链接（只开 PTY 一条通道）；sftp = `sftp://` 链接（只开 SFTP 子系统）。

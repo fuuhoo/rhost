@@ -6,13 +6,14 @@
  *         → 本面板按缩放模式贴到画布
  * 输入流：画布上的键鼠事件 → stores/desktop.ts → 后端 → 远端
  */
+import { invoke } from '@tauri-apps/api/core'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  attachDesktop, clearDesktop, closeDesktop, desktopScaleMode, infos, remoteClipboards,
-  sendDesktopInput, setRemoteClipboard, surfaces, unattachDesktop,
+  attachDesktop, backendIds, clearDesktop, closeDesktop, desktopScaleMode, infos,
+  remoteClipboards, sendDesktopInput, setRemoteClipboard, surfaces, unattachDesktop,
   type DesktopSurface,
 } from '../../stores/desktop'
-import { activeSessionId, attachDesktopSession, sessions } from '../../stores/session'
+import { activeSession, activeSessionId, attachDesktopSession, sessions } from '../../stores/session'
 import { toast } from '../../composables/useToast'
 
 /** 会话 id → 画布元素 */
@@ -254,6 +255,34 @@ async function toggleFullscreen() {
 }
 
 /* ============================================================
+ *  远端分辨率跟随（display control，仅 RDP）
+ * ============================================================ */
+/** 面板尺寸变化 → 请求远端改成同样大小（远端像素） */
+function requestFollowSize() {
+  const id = activeId.value
+  if (!id) return
+  const host = activeSession.value?.host
+  if (!host?.rdpFollowSize || host.connType !== 'rdp') return
+  const backendId = backendIds.get(id)
+  if (!backendId) return
+  const canvas = canvasEls.get(id)
+  if (!canvas) return
+  // 画布显示尺寸 → 远端像素（1:1 时一像素对一像素）
+  const rect = canvas.getBoundingClientRect()
+  const dpr = window.devicePixelRatio || 1
+  const w = Math.max(64, Math.round(rect.width * dpr))
+  const h = Math.max(64, Math.round(rect.height * dpr))
+  void invoke('desktop_resize', {
+    backendId,
+    width: Math.min(8192, w),
+    height: Math.min(8192, h),
+    scaleFactor: host.rdpScale === 'match' ? Math.round(dpr * 100) : 100,
+  }).catch(() => {
+    // 服务端不支持显示控制通道时静默忽略
+  })
+}
+
+/* ============================================================
  *  生命周期
  * ============================================================ */
 onMounted(() => {
@@ -268,6 +297,7 @@ onMounted(() => {
       const surf = surfaces.get(s.id)
       if (surf) paint(s.id, surf)
     }
+    requestFollowSize()
   })
   if (wrapEl.value) resizeObs.observe(wrapEl.value)
 })
@@ -293,6 +323,7 @@ watch(activeId, id => {
     const s = surfaces.get(id)
     if (s) paint(id, s)
     canvasEls.get(id)?.focus()
+    requestFollowSize()
   })
 })
 

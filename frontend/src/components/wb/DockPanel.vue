@@ -4,7 +4,7 @@ import { invoke, Channel } from '@tauri-apps/api/core'
 import { tempDir } from '@tauri-apps/api/path'
 import { open } from '@tauri-apps/plugin-dialog'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
-import { activeHost, activeSession, activeSftpCwd, closeDock, connected, dockCollapsed, dockHeight, DOCK_DEFAULT_HEIGHT, dockTab, dockVisible, searchTick, sessions, sftpLocalRatio, sftpTreeWidth, sftpViewMode } from '../../stores/session'
+import { activeHost, activeSession, activeSftpCwd, closeDock, connected, dockCollapsed, dockHeight, DOCK_DEFAULT_HEIGHT, dockTab, dockVisible, isDesktopSession, searchTick, sessions, sftpLocalRatio, sftpTreeWidth, sftpViewMode } from '../../stores/session'
 import { savedSettings } from '../../stores/settings'
 import { toast } from '../../composables/useToast'
 import { confirmDialog, confirmState } from '../../composables/useConfirm'
@@ -189,6 +189,8 @@ let remoteReqSeq = 0 // 竞态守卫：快速切目录/切会话时丢弃过期�
 async function loadRemote(path?: string) {
   const backendId = activeSession.value?.backendId
   if (!isTauri || !backendId) return // 浏览器 dev 模式 / 未连接：保持空列表
+  // 远程桌面（VNC / RDP）会话没有 SFTP 通道：调过去只会得到「会话不存在」
+  if (activeSession.value && isDesktopSession(activeSession.value)) return
   const req = ++remoteReqSeq
   remoteLoading.value = true
   try {
@@ -2909,10 +2911,15 @@ watch(() => activeSession.value?.backendId, (id) => {
   remoteSelected.value = new Set()
   remoteLoading.value = false
   remoteReqSeq++ // 使在飞的旧会话请求全部过期
-  applySftpIdleTimeout(id)
   resetTree()
-  // ssh:// 外部连接不自动列目录：那会另开一条 SFTP 通道（后端也会拒绝）
-  if (id && !extTerminal.value) void loadRemote()
+  // 远程桌面（VNC / RDP）会话没有 SFTP 通道：跳过列目录与空闲超时下发，
+  // 否则后端会回「会话不存在或已关闭」
+  const desktopSession = !!id && !!activeSession.value && isDesktopSession(activeSession.value)
+  if (!desktopSession) {
+    applySftpIdleTimeout(id)
+    // ssh:// 外部连接不自动列目录：那会另开一条 SFTP 通道（后端也会拒绝）
+    if (id && !extTerminal.value) void loadRemote()
+  }
 })
 
 /* 远端目录一变：路径条回写、树上把这条路径摊开（历史在 loadRemote 成功处记） */
@@ -2925,6 +2932,8 @@ watch(remotePath, (p) => {
  *  行为设置单一事实源在前端，Rust 侧不读 app_config.json（见 ssh/sftp.rs SftpState） */
 function applySftpIdleTimeout(id: string | undefined) {
   if (!id || !isTauri) return
+  // 远程桌面会话没有 SFTP 通道，别去下发空闲超时
+  if (activeSession.value && isDesktopSession(activeSession.value)) return
   const sec = Math.max(0, Math.trunc(savedSettings.sftpIdleTimeoutSec) || 0)
   void invoke('sftp_set_idle_timeout', { sessionId: id, sec })
     .catch(e => reportLog('debug', SFTP_MANAGE_REMOVE, '设置 SFTP 空闲超时失败', { err: String(e) }))
@@ -2949,6 +2958,8 @@ const activeTab = dockTab
  * 一条连接只允许一条通道 —— terminal 会话的唯一通道是 PTY，SFTP 与端口转发
  * 都要另开通道，因而隐藏入口；sftp 会话反过来没有终端，SFTP 就是它的主视图 */
 const extTerminal = computed(() => activeSession.value?.host.external === 'terminal')
+/** 远程桌面（VNC / RDP）会话没有 SFTP 通道：文件管理页签不出现 */
+const activeDesktop = computed(() => !!activeSession.value && isDesktopSession(activeSession.value))
 const externalActive = computed(() => !!activeSession.value?.host.external)
 watch([extTerminal, externalActive], ([terminal, external]) => {
   if (!external) return
@@ -3432,7 +3443,7 @@ onUnmounted(() => {
         端口转发
       </button>
 
-      <button v-if="!extTerminal" class="dock-tab" :class="{ active: activeTab === 'sftp' }" title="文件管理"
+      <button v-if="!extTerminal && !activeDesktop" class="dock-tab" :class="{ active: activeTab === 'sftp' }" title="文件管理"
               @click="switchTab('sftp')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
              stroke-linecap="round" stroke-linejoin="round">

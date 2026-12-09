@@ -2,7 +2,7 @@
 //!
 //! VNC 与 RDP 的差异全部收敛在各自的���端里，这一层只描述「一幅会变的画面」
 //! 与「往远端送什么」：
-//! - 画面：BGRA 像素 + 脏矩形列表（对标 motty 的 `internal/desktop`）；
+//! - 画面：RGBA 像素 + 脏矩形列表（对标 motty 的 `internal/desktop`）；
 //! - 输入：指针、滚轮、按键、文本四类事件；
 //! - 会话：`DesktopSession` trait——后端实现它，前端与传输层不感知协议。
 //!
@@ -56,12 +56,12 @@ impl Rect {
 /// 但帧的大小从此有界。
 const MAX_DIRTY: usize = 16;
 
-/// 一幅画面：BGRA 像素 + 待发送的脏矩形
+/// 一幅画面：RGBA 像素 + 待发送的脏矩形
 #[derive(Debug)]
 pub struct DesktopFrame {
     width: u16,
     height: u16,
-    /// 像素缓冲，行紧排，每像素 4 字节 BGRA
+    /// 像素缓冲，行紧排，每像素 4 字节 RGBA
     pix: Vec<u8>,
     dirty: Vec<Rect>,
 }
@@ -98,7 +98,7 @@ impl DesktopFrame {
         self.dirty.push(Rect::new(0, 0, width, height));
     }
 
-    /// 写入一块像素（BGRA，行紧排），并把该矩形置脏
+    /// 写入一块像素（RGBA，行紧排），并把该矩形置脏
     pub fn put_rect(&mut self, rect: Rect, data: &[u8]) {
         if rect.is_empty() || rect.x + rect.w > self.width || rect.y + rect.h > self.height {
             return;
@@ -183,7 +183,10 @@ impl DesktopFrame {
 
 /// 编码一帧画面更新（`0x0B Desktop` 的 payload）
 ///
-/// 布局：`[w:u16][h:u16][rects:u16]` + 每矩形 `(x,y,w,h):u16` + 各矩形像素（BGRA）
+/// 布局：`[w:u16][h:u16][rects:u16]` + 每矩形 `(x,y,w,h):u16` + 各矩形像素（**RGBA**）
+///
+/// 像素统一 RGBA：前端的 `ImageData` 就是 RGBA，直接贴即可；VNC 的线路格式是
+/// BGRA、RDP 是 0x00RRGGBB，都由各自后端转成 RGBA 再下发。
 pub fn encode_update(frame: &mut DesktopFrame) -> Option<Vec<u8>> {
     let rects = frame.take_dirty()?;
     let mut out = Vec::with_capacity(8 + rects.len() * 8 + 4096);
@@ -246,6 +249,9 @@ pub trait DesktopSession: Send + Sync {
     fn send_input(&self, ev: DesktopInput) -> Result<(), String>;
     /// 设置远端剪贴板（本地 → 远端）
     fn set_clipboard(&self, text: &str) -> Result<(), String>;
+    /// 请求远端桌面改成指定尺寸（display control）：只有 RDP 支持，
+    /// 其余协议忽略（画面按原尺寸缩放显示）
+    fn resize(&self, _width: u16, _height: u16, _scale_factor: u32) {}
     /// 关闭会话
     fn close(&self);
 }

@@ -10,6 +10,12 @@ function onConnect(h: Host) {
   openSession(h.id)
 }
 
+/** 连接类型标签：SSH / VNC / RDP（未知类型按 SSH 显示） */
+function protoOf(h: Host): string {
+  const t = (h.connType || 'ssh').toLowerCase()
+  return t === 'vnc' ? 'VNC' : t === 'rdp' ? 'RDP' : 'SSH'
+}
+
 function accent(h: Host) {
   return { '--accent': COLOR_MAP[h.color] }
 }
@@ -66,7 +72,11 @@ onUnmounted(clearConfirm)
         >
           <div class="proj-icon" :class="'icon-' + h.color">{{ h.label }}</div>
           <div class="proj-info">
-            <div class="proj-name">{{ h.id }}</div>
+            <div class="proj-name">
+              {{ h.id }}
+              <!-- 连接类型标签：SSH / VNC / RDP，一眼看出这台是什么协议 -->
+              <span class="proj-proto" :class="'proto-' + protoOf(h)">{{ protoOf(h) }}</span>
+            </div>
             <div class="proj-path">
               <span>{{ h.user }}@{{ h.ip }}:{{ h.port }}</span>
               <span class="sep">·</span>

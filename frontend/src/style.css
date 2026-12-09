@@ -576,6 +576,23 @@ html:not([data-platform="macos"]) *{
     letter-spacing:.2px;
 }
 .view-list .project-item:hover .proj-name{color:var(--text-strong)}
+/* 连接类型标签：SSH / VNC / RDP */
+.proj-proto{
+    display:inline-block;
+    margin-left:6px;
+    padding:0 5px;
+    border-radius:4px;
+    font-size:9.5px;
+    font-weight:600;
+    line-height:14px;
+    letter-spacing:.4px;
+    vertical-align:1px;
+    border:1px solid var(--border);
+    color:var(--muted-2);
+    background:var(--panel-2);
+}
+.proj-proto.proto-vnc{border-color:rgba(61,220,132,.35);color:#4fd88c}
+.proj-proto.proto-rdp{border-color:rgba(96,165,250,.4);color:#78b4fb}
 .view-list .proj-path{
     font-size:10.5px;color:var(--muted-2);
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;

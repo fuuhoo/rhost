@@ -5,7 +5,7 @@
 //! 键鼠事件则从另一头灌回去。
 //!
 //! 画面：`DesktopUpdate` 事件带的是「变化区域 + 该区域的像素」（0x00RRGGBB），
-//! 与 Rhost 的脏矩形模型一一对应；像素转成 BGRA（前端画布按 BGRA 贴图）。
+//! 与 Rhost 的脏矩形模型一一对应；像素转成 RGBA（前端画布按 RGBA 贴图）。
 //!
 //! 输入：指针与滚轮走 fast-path 鼠标事件；可打印字符走 fast-path 的 Unicode
 //! 键盘事件（不需要扫描码表），功能键走扫描码。
@@ -22,6 +22,27 @@ use smallvec::SmallVec;
 use tokio::sync::Mutex;
 
 use crate::desktop::{keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, Rect};
+
+/// RDP 连接选项（对标 motty 的「画质与带宽」类设置）
+#[derive(Debug, Clone, Copy)]
+pub struct RdpOptions {
+    /// 颜色深度：32 / 16 / 8 位
+    pub color_depth: u32,
+    /// 是否开启有损压缩（画质与带宽的取舍）
+    pub lossy_compression: bool,
+    /// 设备缩放（百分比）：100 = 100%，200 = Retina
+    pub device_scale_factor: u32,
+}
+
+impl Default for RdpOptions {
+    fn default() -> Self {
+        Self {
+            color_depth: 32,
+            lossy_compression: false,
+            device_scale_factor: 100,
+        }
+    }
+}
 
 /// RDP 会话
 pub struct RdpSession {
@@ -40,10 +61,11 @@ impl RdpSession {
         port: u16,
         username: &str,
         password: &str,
+        opts: RdpOptions,
         frames: tokio::sync::mpsc::Sender<Vec<u8>>,
         clipboard_tx: tokio::sync::mpsc::Sender<String>,
     ) -> Result<Self, String> {
-        let config = ConfigBuilder::new()
+        let builder = ConfigBuilder::new()
             .with_destination(Destination::from_parts(host, port))
             .with_username(username)
             .with_password(password)
@@ -57,9 +79,13 @@ impl RdpSession {
             // TLS + NLA（CredSSP）：服务端不支持时由协议栈回落到旧安全层
             .with_tls(true)
             .with_credssp(true)
-            .with_color_depth(32)
-            .build()
-            .map_err(|e| format!("RDP 配置无效: {e}"))?;
+            .with_color_depth(opts.color_depth)
+            // 画质：关闭有损压缩 = 画面无损但带宽大；开启 = 带宽省、画质略损
+            .with_lossy_compression(opts.lossy_compression)
+            // 远端会话的显示缩放（百分比）：100 = 跟远端默认 DPI，
+            // 匹配显示器时传本机显示器的缩放（Retina 为 200）
+            .with_device_scale_factor(opts.device_scale_factor);
+        let config = builder.build().map_err(|e| format!("RDP 配置无效: {e}"))?;
 
         let (out_tx, mut out_rx) = output_channel(64);
         // with_desktop_updates：只要变化区域，不要整帧快照
@@ -102,7 +128,7 @@ impl RdpSession {
                         let w = width.get();
                         let h = height.get();
                         let rect = Rect::new(region.left, region.top, region.width(), region.height());
-                        let pixels = to_bgra(&buffer);
+                        let pixels = to_rgba(&buffer);
                         let mut f = frame_task.lock().await;
                         if f.size() != (w, h) {
                             f.resize(w, h);
@@ -119,7 +145,7 @@ impl RdpSession {
                     } => {
                         // 整帧快照（未开启变化区域投递时的兜底）
                         let (w, h) = (width.get(), height.get());
-                        let pixels = to_bgra(&buffer);
+                        let pixels = to_rgba(&buffer);
                         let mut f = frame_task.lock().await;
                         if f.size() != (w, h) {
                             f.resize(w, h);
@@ -172,16 +198,16 @@ impl RdpSession {
     }
 }
 
-/// 0x00RRGGBB 像素 → BGRA 字节（Rhost 画布按 BGRA 贴图，alpha 置不透明）
-fn to_bgra(buffer: &[u32]) -> Vec<u8> {
+/// 0x00RRGGBB 像素 → RGBA 字节（前端按 RGBA 贴 ImageData，alpha 置不透明）
+fn to_rgba(buffer: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(buffer.len() * 4);
     for px in buffer {
         let r = (px >> 16) & 0xff;
         let g = (px >> 8) & 0xff;
         let b = px & 0xff;
-        out.push(b as u8);
-        out.push(g as u8);
         out.push(r as u8);
+        out.push(g as u8);
+        out.push(b as u8);
         out.push(0xff);
     }
     out
@@ -439,6 +465,18 @@ impl DesktopSession for RdpSession {
     fn close(&self) {
         self.input.request_close();
     }
+
+    /// 请求远端桌面改成指定尺寸（display control 通道）。
+    ///
+    /// 服务端不支持该通道时静默失败：画面按原尺寸缩放显示。
+    fn resize(&self, width: u16, height: u16, scale_factor: u32) {
+        let _ = self.input.try_send(RdpInputEvent::Resize {
+            width,
+            height,
+            scale_factor,
+            physical_size: None,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -446,9 +484,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 像素转换出_不透明_bgra() {
-        let out = to_bgra(&[0x00ff_0000]);
-        assert_eq!(out, vec![0x00, 0x00, 0xff, 0xff]);
+    fn 像素转换出_不透明_rgba() {
+        let out = to_rgba(&[0x00ff_0000]);
+        assert_eq!(out, vec![0xff, 0x00, 0x00, 0xff]);
     }
 
     #[test]

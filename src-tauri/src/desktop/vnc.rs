@@ -7,7 +7,8 @@
 //! Tight / ZRLE / Raw / CopyRect 编码。不支持 RA2/RA256、VeNCrypt/TLS、
 //! Hextile/RRE（RFC 已标为过时）。
 //!
-//! 像素格式固定请求 32 位 BGRA：服务端不做格式转换，前端画布直接贴。
+//! 像素格式固定请求 32 位 BGRA：服务端不做格式转换；后端把线路的 BGRA 转成
+//! RGBA 再下发（前端按 RGBA 贴画布）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,8 +149,11 @@ async fn handle_event(
 ) -> bool {
     match ev {
         vnc::VncEvent::RawImage(rect, data) => {
+            // 线路格式是 BGRA（RFB 像素格式），转成 RGBA 再入帧：
+            // 前端按 RGBA 贴 ImageData，不换会红蓝颠倒
+            let rgba = bgra_to_rgba(&data);
             let mut f = frame.lock().await;
-            f.put_rect(to_rect(rect), &data);
+            f.put_rect(to_rect(rect), &rgba);
             if let Some(payload) = crate::desktop::encode_update(&mut f) {
                 let _ = frames.send(payload).await;
             }
@@ -187,6 +191,19 @@ async fn handle_event(
     }
     let _ = client;
     true
+}
+
+/// BGRA 字节流 → RGBA（逐像素交换蓝与红）
+fn bgra_to_rgba(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    for (i, px) in data.chunks_exact(4).enumerate() {
+        let o = i * 4;
+        out[o] = px[2]; // R
+        out[o + 1] = px[1]; // G
+        out[o + 2] = px[0]; // B
+        out[o + 3] = px[3]; // A
+    }
+    out
 }
 
 fn to_rect(r: vnc::Rect) -> Rect {
@@ -341,6 +358,12 @@ pub const fn button_mask(left: bool, middle: bool, right: bool) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bgra_转_rgba_交换红蓝() {
+        let out = bgra_to_rgba(&[0x00, 0x00, 0xff, 0xff]);
+        assert_eq!(out, vec![0xff, 0x00, 0x00, 0xff]);
+    }
 
     #[test]
     fn 按钮掩码按位组合() {

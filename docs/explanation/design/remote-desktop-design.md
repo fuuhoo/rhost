@@ -197,7 +197,14 @@ pub trait DesktopSession: Send + Sync {
   桌面地址（链上每一跳仍各自认证与校验主机密钥，跳板机只给 shell 时走终端中继）；
 - 口令：与 SSH 密码同一条路（钥匙串 → 弹框 → 回写），不落主机文件。
 
-### 12.4 键位
+### 12.4 颜色通道
+
+帧缓冲统一 **RGBA**：前端的 `ImageData` 就是 RGBA，贴图时不必再换。
+VNC 的线路格式是 BGRA、RDP 是 0x00RRGGBB，都由各自后端转成 RGBA 再下发
+（VNC 在 `bgra_to_rgba` 里交换蓝红；RDP 在 `to_rgba` 里按位取 R/G/B）。
+不统一就会整幅红蓝颠倒——用户一眼看出「蓝色变成别的颜色」。
+
+### 12.5 键位
 
 前端回传浏览器 `KeyboardEvent.key`（不是键码），后端统一映射到 X11 keysym
 （`desktop/keysym.rs`，带单测）：命名键取标准键码，单字符取码点
@@ -214,7 +221,22 @@ pub trait DesktopSession: Send + Sync {
   （远端执行了输入的命令）；RDP 会话同样在画布上渲染（xrdp 的登录窗口按原尺寸
   出现在画布中）。
 
-## 13. 分期与未覆盖
+## 13. RDP 画质与缩放设置（对标 motty 的「画质与带宽」）
+
+设置放在**连接表单**里（新建/编辑 RDP 主机时可见），按主机存进
+`StoredHost.extra`，连接时随 `connect_desktop` 下发：
+
+| 设置 | 取值 | 落到 | 说明 |
+|---|---|---|---|
+| 颜色深度 | 32 / 16 / 8 位 | `with_color_depth` | 越低越省带宽；RDP 侧由服务端与协议栈协商 |
+| 画质 | 高清 / 均衡 | `with_lossy_compression` | 均衡=开启有损压缩：带宽省、画质略损 |
+| 远端缩放 | 100% / 匹配显示器 | `with_device_scale_factor` | 匹配显示器时传本机显示缩放（Retina 为 200），文字最清晰 |
+| 远端分辨率 | 固定 / 跟随窗口 | `RdpInputEvent::Resize` | 跟随窗口：面板尺寸变化时经 display control 通道请求远端改分辨率 |
+
+motty 还有音频播放、RTT 显示、剪贴板双向、TLS 兼容模式、标准 RDP 安全
+等开关——本版本**未实现**，界面不提供对应选项（不提供做不到的开关）。
+
+## 14. 分期与未覆盖
 
 | 期 | 内容 | 状态 |
 |---|---|---|

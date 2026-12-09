@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Remote desktop fixes**: the picture is now transferred in RGBA order — the frame buffer was BGRA while the canvas expects RGBA, so every colour came out with red and blue swapped (a blue desktop looked like a different colour). Desktop sessions no longer trigger the file panel's SSH requests, which produced a "session does not exist" warning on every RDP connect
+- The host list now shows a **connection type tag** (SSH / VNC / RDP) next to each host name
+- **RDP quality and scaling settings** (mirroring a desktop client's "quality and bandwidth" options): colour depth (32/16/8 bit), quality (sharp = no lossy compression, balanced = less bandwidth), remote scaling (100% or match this display, the latter gives the sharpest text on a Retina screen) and remote resolution (fixed or follow the window, the latter resizes the remote desktop through the display control channel)
+
 
 - **Jump routing**: a host can now be reached through a bastion host. The home sidebar gains a "跳板路由" page with a route table (target → bastion) that can be started, stopped, edited and deleted; routes survive a restart and are grouped by bastion. Every hop authenticates on its own and verifies its own host key, so a compromised or spoofed bastion cannot silently sit in the middle of a session. A bastion that only offers an interactive shell (no TCP forwarding) is supported through a **terminal relay**: the session is switched to raw mode and an `nc` relay takes over the terminal, so the next hop's SSH handshake runs over that byte stream
 - Jump routes are included in the configuration export and import: the exported file carries a `jump_routes` section, and on import the routes follow renamed hosts while routes that point at hosts that no longer exist are dropped

@@ -54,6 +54,15 @@ pub struct DesktopConnectPayload {
     /// viaJump：跳板链（连接顺序，最外层在前），每跳自带凭据
     #[serde(default)]
     pub jump_chain: Vec<crate::ipc::JumpSpecPayload>,
+    /// RDP 颜色深度：32 / 16 / 8 位（缺省 32）
+    #[serde(default)]
+    pub color_depth: Option<u32>,
+    /// RDP 画质：开启有损压缩（带宽省、画质略损）
+    #[serde(default)]
+    pub lossy_compression: Option<bool>,
+    /// RDP 远端缩放（百分比）：100 = 100%，匹配显示器时传本机显示缩放
+    #[serde(default)]
+    pub device_scale_factor: Option<u32>,
 }
 
 fn default_transport_mode() -> String {
@@ -121,12 +130,25 @@ pub async fn connect_desktop(
             }
             let username = payload.username.clone().unwrap_or_default();
             let password = payload.password.clone().unwrap_or_default();
+            let mut opts = crate::desktop::rdp::RdpOptions::default();
+            if let Some(d) = payload.color_depth {
+                if matches!(d, 8 | 16 | 32) {
+                    opts.color_depth = d;
+                }
+            }
+            if let Some(v) = payload.lossy_compression {
+                opts.lossy_compression = v;
+            }
+            if let Some(v) = payload.device_scale_factor {
+                opts.device_scale_factor = v.clamp(100, 500);
+            }
             Arc::new(
                 crate::desktop::rdp::RdpSession::connect(
                     &payload.host,
                     port,
                     &username,
                     &password,
+                    opts,
                     frame_tx,
                     clip_tx,
                 )
@@ -203,6 +225,24 @@ pub async fn desktop_set_clipboard(
         .await
         .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
     session.set_clipboard(&text)
+}
+
+/// 请求远端桌面改成指定尺寸（display control）：面板尺寸变化时前端调用
+#[tauri::command]
+pub async fn desktop_resize(
+    backend_id: String,
+    width: u16,
+    height: u16,
+    scale_factor: u32,
+    manager: State<'_, DesktopManager>,
+) -> Result<(), String> {
+    let session = manager
+        .get(&backend_id)
+        .await
+        .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    // 只有 RDP 能改远端桌面尺寸；VNC 由服务端自己决定（trait 默认实现忽略）
+    session.resize(width, height, scale_factor);
+    Ok(())
 }
 
 /// 关闭桌面会话

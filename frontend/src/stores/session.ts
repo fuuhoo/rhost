@@ -1108,6 +1108,9 @@ async function connectDesktopBackend(s: Session) {
     }
 
     const password = await resolvePassword(s.host)
+    // RDP 画质与缩放：远端缩放「匹配显示器」时传本机显示缩放（Retina 为 200）
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+    const scalePercent = s.host.rdpScale === 'match' ? Math.round(dpr * 100) : 100
     const res = await invoke<{ backendId: string; protocol: string; encrypted: boolean; name: string }>(
       'connect_desktop',
       {
@@ -1119,6 +1122,10 @@ async function connectDesktopBackend(s: Session) {
           password,
           transportMode: jumpChain.length ? 'viaJump' : 'direct',
           jumpChain,
+          // 画质与带宽选项（对标桌面客户端）
+          colorDepth: s.host.rdpColorDepth ?? 32,
+          lossyCompression: !!s.host.rdpLossy,
+          deviceScaleFactor: scalePercent,
         },
         channel,
       },

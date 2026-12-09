@@ -107,6 +107,12 @@ function storedToHost(s: StoredHost): Host {
       typeof extra.testTimeout === 'number' && extra.testTimeout >= 0
         ? extra.testTimeout
         : undefined,
+    rdpColorDepth:
+      typeof extra.rdpColorDepth === 'number' ? extra.rdpColorDepth : undefined,
+    rdpLossy: typeof extra.rdpLossy === 'boolean' ? extra.rdpLossy : undefined,
+    rdpScale: typeof extra.rdpScale === 'string' ? extra.rdpScale : undefined,
+    rdpFollowSize:
+      typeof extra.rdpFollowSize === 'boolean' ? extra.rdpFollowSize : undefined,
     // password 不入 JSON，连接时从钥匙串按需读取
   }
 }
@@ -118,6 +124,10 @@ function hostToStored(h: Host, connType: string): StoredHost {
   if (h.keepalive !== undefined) extra.keepalive = h.keepalive
   if (h.connectTimeout !== undefined) extra.connectTimeout = h.connectTimeout
   if (h.testTimeout !== undefined) extra.testTimeout = h.testTimeout
+  if (h.rdpColorDepth !== undefined) extra.rdpColorDepth = h.rdpColorDepth
+  if (h.rdpLossy !== undefined) extra.rdpLossy = h.rdpLossy
+  if (h.rdpScale !== undefined) extra.rdpScale = h.rdpScale
+  if (h.rdpFollowSize !== undefined) extra.rdpFollowSize = h.rdpFollowSize
   return {
     id: h.id,
     connType: h.connType ?? connType,

@@ -182,6 +182,42 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
         ],
       },
       {
+        id: 'quality', title: '画质与缩放', icon: 'globe',
+        desc: '对标桌面客户端的画质与带宽选项：颜色深度越低越省带宽，缩放跟随本机显示器则文字最清晰。',
+        summary: v => [
+          v.rdpColorDepth ? `${v.rdpColorDepth} 位色` : '32 位色',
+          v.rdpLossy === 'balanced' ? '均衡画质' : '高清',
+          v.rdpScale === 'match' ? '匹配显示器' : '100%',
+          v.rdpFollowSize === 'on' ? '分辨率跟随' : '固定分辨率',
+        ].join(' · '),
+        fields: [
+          { label: '颜色深度', name: 'rdpColorDepth', span: 1, type: 'segmented', value: '32',
+            options: [
+              { v: '32', t: '32 位' },
+              { v: '16', t: '16 位' },
+              { v: '8', t: '8 位' },
+            ] },
+          { label: '画质', name: 'rdpLossy', span: 1, type: 'segmented', value: 'sharp',
+            options: [
+              { v: 'sharp', t: '高清' },
+              { v: 'balanced', t: '均衡' },
+            ],
+            hint: '均衡会开启有损压缩：带宽省，画质略损' },
+          { label: '远端缩放', name: 'rdpScale', span: 1, type: 'segmented', value: '100',
+            options: [
+              { v: '100', t: '100%' },
+              { v: 'match', t: '匹配显示器' },
+            ],
+            hint: '匹配显示器：按本机缩放渲染，Retina 上文字最清晰' },
+          { label: '远端分辨率', name: 'rdpFollowSize', span: 1, type: 'segmented', value: 'off',
+            options: [
+              { v: 'off', t: '固定' },
+              { v: 'on', t: '跟随窗口' },
+            ],
+            hint: '跟随窗口：面板大小变化时同步改远端分辨率' },
+        ],
+      },
+      {
         id: 'network', title: '网络与跳板', icon: 'globe',
         desc: '桌面服务器常在内网：配一条跳板路由即可经跳板机连接（流量走 SSH 通道，不再裸奔）。',
         summary: v => v.jumpHost ? '经跳板机' : '直连',
@@ -710,6 +746,11 @@ async function openNewConn() {
     if (route) d.jumpHost = route.jumpId
     d.connectTimeout = String(h.connectTimeout ?? 30)
     d.testTimeout = String(h.testTimeout ?? 30)
+    // RDP 画质与缩放回填（缺省：32 位色、高清、100%、固定分辨率）
+    d.rdpColorDepth = String(h.rdpColorDepth ?? 32)
+    d.rdpLossy = h.rdpLossy ? 'balanced' : 'sharp'
+    d.rdpScale = h.rdpScale ?? '100'
+    d.rdpFollowSize = h.rdpFollowSize ? 'on' : 'off'
   } else {
     currentType.value = 'ssh'
     currentCardId.value = FORMS.ssh.cards[0].id
@@ -1416,6 +1457,11 @@ async function save() {
       keepalive: keepaliveVal,
       connectTimeout: connectTimeoutVal,
       testTimeout: testTimeoutVal,
+      // RDP 画质与缩放（仅桌面协议有意义）
+      rdpColorDepth: isDesktopType ? parseInt(v.rdpColorDepth, 10) || 32 : undefined,
+      rdpLossy: isDesktopType ? v.rdpLossy === 'balanced' : undefined,
+      rdpScale: isDesktopType ? v.rdpScale || '100' : undefined,
+      rdpFollowSize: isDesktopType ? v.rdpFollowSize === 'on' : undefined,
       // 密码仅暂存内存（hostToStored 不会写入 JSON），供本次会话连接直接使用；
       // 同时异步写入系统钥匙串，供下次启动读取
       password: isDesktopType ? v.password : (v.auth === 'password' ? v.password : undefined),
@@ -1455,6 +1501,10 @@ async function save() {
       keepalive: keepaliveVal,
       connectTimeout: connectTimeoutVal,
       testTimeout: testTimeoutVal,
+      rdpColorDepth: isDesktopType ? parseInt(v.rdpColorDepth, 10) || 32 : undefined,
+      rdpLossy: isDesktopType ? v.rdpLossy === 'balanced' : undefined,
+      rdpScale: isDesktopType ? v.rdpScale || '100' : undefined,
+      rdpFollowSize: isDesktopType ? v.rdpFollowSize === 'on' : undefined,
       // 密码仅暂存内存（不入 JSON），首次连接直接使用免弹框；钥匙串持久化由 persistPassword 完成
       password: isDesktopType ? v.password : (v.auth === 'password' ? v.password : undefined),
     }
