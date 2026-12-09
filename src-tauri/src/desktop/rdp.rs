@@ -54,6 +54,9 @@ pub struct RdpSession {
     /// 输入发送端（键鼠事件灌回协议栈）：剪贴板通道不被服务端支持时会降级重连，
     /// 重连后发送端会换，故放在槽里由事件循环更新
     input: Arc<std::sync::Mutex<Option<ironrdp_client::rdp::RdpInputSender>>>,
+    /// 上一次鼠标按键状态（RFB 口径的掩码）：用来把「当前按住哪些键」翻译成
+    /// RDP fast-path 需要的「按下/抬起」沿。少了这个沿，服务端识别不出单击与双击
+    buttons: Arc<std::sync::Mutex<u8>>,
 }
 
 impl RdpSession {
@@ -85,6 +88,7 @@ impl RdpSession {
         // 输入发送端：事件循环建立客户端后放进来（降级重连会换）
         let input_slot: Arc<std::sync::Mutex<Option<ironrdp_client::rdp::RdpInputSender>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let buttons_slot: Arc<std::sync::Mutex<u8>> = Arc::new(std::sync::Mutex::new(0));
         // 连接结果回传：握手成功或失败都要让调用方知道（否则前端只看到一片空白）
         let (result_tx, mut result_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(1);
 
@@ -141,6 +145,7 @@ impl RdpSession {
             info,
             frame,
             input: input_slot,
+            buttons: buttons_slot,
         })
     }
 }
@@ -326,9 +331,19 @@ fn scancode(code: &str) -> Option<(u8, bool)> {
     Some((sc, ext))
 }
 
-/// 鼠标按钮掩码（RFB 口径：左 1 / 中 2 / 右 4）→ RDP 指针标志
-fn pointer_flags(buttons: u8) -> PointerFlags {
-    let mut flags = PointerFlags::MOVE;
+/// 一个待发送的鼠标事件（fast-path 鼠标 PDU 的内容）
+#[derive(Debug, Clone, Copy)]
+pub struct MouseEventSpec {
+    pub flags: PointerFlags,
+    pub x: u16,
+    pub y: u16,
+    /// 滚轮格数（非滚轮事件为 0）
+    pub wheel: i16,
+}
+
+/// 鼠标按钮掩码（RFB 口径：左 1 / 中 2 / 右 4）→ RDP 指针标志（仅「按住」部分）
+fn held_flags(buttons: u8) -> PointerFlags {
+    let mut flags = PointerFlags::empty();
     if buttons & 1 != 0 {
         flags |= PointerFlags::LEFT_BUTTON;
     }
@@ -339,6 +354,95 @@ fn pointer_flags(buttons: u8) -> PointerFlags {
         flags |= PointerFlags::RIGHT_BUTTON;
     }
     flags
+}
+
+/// 单个按钮位 → RDP 指针标志
+fn button_flag(bit: u8) -> PointerFlags {
+    match bit {
+        1 => PointerFlags::LEFT_BUTTON,
+        2 => PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
+        4 => PointerFlags::RIGHT_BUTTON,
+        _ => PointerFlags::empty(),
+    }
+}
+
+/// 把「当前按住哪些键」翻译成 RDP fast-path 的鼠标事件。
+///
+/// RDP 鼠标事件带的是**状态沿**：按下要带 `DOWN` 标志，抬起只带按钮标志，
+/// 移动带 `MOVE` + 当前按住的按钮。少一个按下沿，服务端就识别不出单击，
+/// 更谈不上双击（双击是服务端按两次按下沿的时间与位置自己判定的）。
+///
+/// 返回需要发出的事件（一般一个；按下与抬起各算一次）。
+fn pointer_events(prev: u8, cur: u8, x: u16, y: u16) -> Vec<MouseEventSpec> {
+    let pressed = cur & !prev;
+    let released = prev & !cur;
+    let mut out = Vec::new();
+    if pressed != 0 {
+        // 按下：按钮标志 + DOWN
+        for bit in [1u8, 2, 4] {
+            if pressed & bit != 0 {
+                out.push(MouseEventSpec {
+                    flags: button_flag(bit) | PointerFlags::DOWN,
+                    x,
+                    y,
+                    wheel: 0,
+                });
+            }
+        }
+    } else if released != 0 {
+        // 抬起：只带按钮标志（没有 DOWN = 松开）
+        for bit in [1u8, 2, 4] {
+            if released & bit != 0 {
+                out.push(MouseEventSpec {
+                    flags: button_flag(bit),
+                    x,
+                    y,
+                    wheel: 0,
+                });
+            }
+        }
+    } else {
+        // 移动：MOVE + 当前按住的按钮
+        out.push(MouseEventSpec {
+            flags: PointerFlags::MOVE | held_flags(cur),
+            x,
+            y,
+            wheel: 0,
+        });
+    }
+    out
+}
+
+/// 滚轮事件（RDP 用「滚轮按钮的按下/抬起」表达）
+fn wheel_events(x: u16, y: u16, dx: i32, dy: i32) -> Vec<MouseEventSpec> {
+    let mut out = Vec::new();
+    let (flags, units) = if dy != 0 {
+        let mut f = PointerFlags::VERTICAL_WHEEL;
+        if dy < 0 {
+            f |= PointerFlags::WHEEL_NEGATIVE;
+        }
+        (f, dy.clamp(-256, 255) as i16)
+    } else {
+        let mut f = PointerFlags::HORIZONTAL_WHEEL;
+        if dx < 0 {
+            f |= PointerFlags::WHEEL_NEGATIVE;
+        }
+        (f, dx.clamp(-256, 255) as i16)
+    };
+    // 按下（带 DOWN）→ 抬起
+    out.push(MouseEventSpec {
+        flags: flags | PointerFlags::DOWN,
+        x,
+        y,
+        wheel: units,
+    });
+    out.push(MouseEventSpec {
+        flags,
+        x,
+        y,
+        wheel: units,
+    });
+    out
 }
 
 impl DesktopSession for RdpSession {
@@ -356,36 +460,39 @@ impl DesktopSession for RdpSession {
     fn send_input(&self, ev: DesktopInput) -> Result<(), String> {
         let event = match ev {
             DesktopInput::Pointer { x, y, buttons } => {
-                let pdu = MousePdu {
-                    flags: pointer_flags(buttons),
-                    number_of_wheel_rotation_units: 0,
-                    x_position: x,
-                    y_position: y,
-                };
-                RdpInputEvent::FastPath(SmallVec::from_iter([FastPathInputEvent::MouseEvent(pdu)]))
+                // 「当前按住哪些键」→ RDP 的按下/抬起沿（缺沿则识别不出单击与双击）
+                let prev = self.buttons.lock().map(|b| *b).unwrap_or(0);
+                let specs = pointer_events(prev, buttons, x, y);
+                if let Ok(mut slot) = self.buttons.lock() {
+                    *slot = buttons;
+                }
+                let events: SmallVec<[FastPathInputEvent; 2]> = specs
+                    .iter()
+                    .map(|s| {
+                        FastPathInputEvent::MouseEvent(MousePdu {
+                            flags: s.flags,
+                            number_of_wheel_rotation_units: s.wheel,
+                            x_position: s.x,
+                            y_position: s.y,
+                        })
+                    })
+                    .collect();
+                RdpInputEvent::FastPath(events)
             }
             DesktopInput::Wheel { x, y, dx, dy } => {
-                // 滚轮：垂直用 VERTICAL_WHEEL + 单位数；水平用 HORIZONTAL_WHEEL
-                let (flags, units) = if dy != 0 {
-                    let mut f = PointerFlags::VERTICAL_WHEEL;
-                    if dy < 0 {
-                        f |= PointerFlags::WHEEL_NEGATIVE;
-                    }
-                    (f, dy.clamp(-256, 255) as i16)
-                } else {
-                    let mut f = PointerFlags::HORIZONTAL_WHEEL;
-                    if dx < 0 {
-                        f |= PointerFlags::WHEEL_NEGATIVE;
-                    }
-                    (f, dx.clamp(-256, 255) as i16)
-                };
-                let pdu = MousePdu {
-                    flags,
-                    number_of_wheel_rotation_units: units,
-                    x_position: x,
-                    y_position: y,
-                };
-                RdpInputEvent::FastPath(SmallVec::from_iter([FastPathInputEvent::MouseEvent(pdu)]))
+                // 滚轮：RDP 用「滚轮按钮的按下/抬起」表达
+                let events: SmallVec<[FastPathInputEvent; 2]> = wheel_events(x, y, dx, dy)
+                    .iter()
+                    .map(|s| {
+                        FastPathInputEvent::MouseEvent(MousePdu {
+                            flags: s.flags,
+                            number_of_wheel_rotation_units: s.wheel,
+                            x_position: s.x,
+                            y_position: s.y,
+                        })
+                    })
+                    .collect();
+                RdpInputEvent::FastPath(events)
             }
             DesktopInput::Key { code, key, down } => {
                 let mut flags = KeyboardFlags::empty();
