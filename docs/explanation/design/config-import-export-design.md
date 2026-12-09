@@ -54,6 +54,7 @@
 ```
 ┌─ 后端文件层（唯一持久化）────────────────────────────┐
 │  app_data_dir/connections.json                      │  主机连接列表（密码已剔除）
+│  app_data_dir/jump_routes.json                      │  跳板路由表（目标 → 跳板；只含主机 id 引用）
 │  app_config_dir/app_config.json                     │  统一配置文件，按节组织：
 │    ├─ logs                                          │    日志配置（冷启动需要，现有 HubConfig）
 │    ├─ settings                                      │    应用设置（外观/终端/快捷键/SFTP 等，log* 字段除外）
@@ -230,8 +231,8 @@
 
 | scope | 含义 | 过滤后 `data` 包含的节 |
 |---|---|---|
-| `full` | 全量导出（默认） | 默认含 `connections` / `settings` / `keys` / `groups`；**`ui_state` 与 `quick_connect_history` 默认排除**，仅在导出面板勾选「包含界面布局」「包含快速连接历史」时写入（减少跨设备导入导致的布局破坏，见 §8.1） |
-| `hosts` | 仅主机 | 仅 `connections` + `groups`（groups 作为主机归属元数据附带，否则导入方会丢分组色） |
+| `full` | 全量导出（默认） | 默认含 `connections` / `settings` / `keys` / `groups` / `jump_routes`；**`ui_state` 与 `quick_connect_history` 默认排除**，仅在导出面板勾选「包含界面布局」「包含快速连接历史」时写入（减少跨设备导入导致的布局破坏，见 §8.1） |
+| `hosts` | 仅主机 | 仅 `connections` + `groups` + `jump_routes`（groups 作为主机归属元数据附带，否则导入方会丢分组色；跳板路由随主机一起迁移，否则导入方会丢「目标经跳板机连接」的设定） |
 | `ui` | 仅界面布局 | 仅 `ui_state`（homeView / layout / sessions / logWrap / configExportScope）；不含外观设置（主题/强调色/字号属于 `settings`，随 `full` 导出） |
 
 **Schema 扩展约定：** 后续新增 scope（如 `settings`、`keys`）时，枚举值加在 `meta.scope`，后端过滤逻辑扩展子集即可，**不改 `version`**；旧版本应用遇到未知 scope 按「导入包含的节」处理（容错）。
@@ -299,6 +300,7 @@
 - **快速连接历史**：追加导入文件中的记录，不去重；合并后按时间倒序**只保留最近 50 条**（防多次导入无限膨胀）。
 
 **id 重映射（防引用悬空）**：连接 id 冲突被改新 id 后，必须同步修正两处引用：
+- `jump_routes[].targetId` / `jump_routes[].jumpId`（按连接 id 引用主机）——旧 id → 新 id 映射；映射后仍不存在于主机表的引用视为**悬空**，整条路由丢弃并计入 `jump_routes_dropped`（断链的路由会在连接时直接报错，不如导入时就剔除）；
 - `keys[].hosts`（按连接 id 引用主机）——旧 id → 新 id 映射，映射不到的 id 从列表剔除；
 - `ui_state.sessions`（会话恢复列表，同为连接 id）——同样重映射，映射不到的丢弃。
 **导入文件中 `keys[].hosts` 引用了文件内不存在的连接 id 时**，同样剔除（防导入半成品引用）。
@@ -340,7 +342,7 @@ async fn export_config(
 
 - 后端自行读取 `connections.json`、`app_config.json`（含 settings/keys/groups/ui_state/history 各节）。
 - **组装大小上限检查**：组装明文 Schema 后检查 JSON 字符串长度；若超过 `MAX_IMPORT_FILE_BYTES`（5MB）→ 拒绝并返回错误「配置数据过大，无法导出」，记 `app.config.export_failed`（`stage=assemble`）。这是为加密场景兜底（明文超限则加密输出必超限）。
-- 按 `scope` 过滤 `data` 节（`hosts`：只保留 `connections` + `groups`；`ui`：只保留 `ui_state`；`full`：保留 `connections`/`settings`/`keys`/`groups`，再按 `include_ui` / `include_history` 附加对应节；被排除的节**整个 key 不写入**）→ `meta.scope` 写入对应值。
+- 按 `scope` 过滤 `data` 节（`hosts`：只保留 `connections` + `groups` + `jump_routes`；`ui`：只保留 `ui_state`；`full`：保留 `connections`/`settings`/`keys`/`groups`/`jump_routes`，再按 `include_ui` / `include_history` 附加对应节；被排除的节**整个 key 不写入**）→ `meta.scope` 写入对应值。
 - **路径脱敏**：组装时剔除密钥对象的 `privatePath` 与连接对象的 `keyPath`（路径泄漏本机目录结构，跨设备无意义，§3.2/§5）。
 - **加密写文件（P1）**：`password` 为 `Some` 时，后端 PBKDF2-SHA256 派生密钥 → AES-256-GCM 加密 → 写 envelope 文件（§5.1）。**密码使用完毕立即 `zeroize`**。
 - **明文写文件**：`password` 为 `None` 时，写标准 Schema JSON。**明文场景生成 SHA-256 校验**：对 `data` 节（解析后重新序列化——`serde_json::Value` 默认 BTreeMap 键序，两端序列化结果确定一致）计算 SHA-256，写入 `meta.data_sha256`；导入端同样「解析 → 重序列化 data 节 → 重算比对」，用于发现传输/存储篡改。
@@ -391,6 +393,9 @@ struct ImportSummary {
     keys_renamed: usize,
     groups_added: usize,
     settings_changed: usize,
+    jump_routes_added: usize,    // 新增的跳板路由条数
+    jump_routes_replaced: usize, // 与本地同 id 被覆盖的条数（以导入为准）
+    jump_routes_dropped: usize,  // 因引用主机不存在而丢弃的条数
 }
 // 注：导入完成后一律要求重启（§8.3），不再通过返回字段表达——恒真字段是噪音。
 ```
@@ -505,7 +510,7 @@ async fn import_hosts(
 
 从主机列表页直接导入主机，无需进设置面板。语义 = `import_config` 的 `hosts` 子集：
 
-- **复用 `import_config` 的完整校验链**（§7.2 步骤 1~4：大小/解密/哈希/版本/节校验），但**只消费 `data.connections` 与 `data.groups` 两节**，其余节一律忽略（即使文件中存在也不写入）——与「仅主机」导出文件天然配对，也兼容全量导出文件（只取其中主机部分）。
+- **复用 `import_config` 的完整校验链**（§7.2 步骤 1~4：大小/解密/哈希/版本/节校验），但**只消费 `data.connections`、`data.groups` 与 `data.jump_routes` 三节**，其余节一律忽略（即使文件中存在也不写入）——与「仅主机」导出文件天然配对，也兼容全量导出文件（只取其中主机部分）。
 - 连接合并与 id 冲突重命名、id 重映射规则同 §6.1（`ui_state.sessions` 重映射同样适用）。
 - 持写锁（§7.5），临界区同 `import_config`。
 - 前端入口：主机列表页工具栏【导入主机】按钮 → 系统打开对话框 → 流程同 §8.3（stat 预检/加密密码/摘要 toast）；**不弹重启确认**——只合并主机与分组两节，热刷新后即完全生效。
@@ -656,7 +661,7 @@ pub fn migrate_to_current(mut data: serde_json::Value, file_version: u32) -> Res
 | 级别 | 节 | 解析失败行为 |
 |---|---|---|
 | **关键节** | `connections`、`settings`、`keys`、`groups` | **整体终止导入**，toast「配置文件内容损坏：{section} 节格式错误」，记 `app.config.import.failed`（`stage=parse`、`section`），**零写入** |
-| **非关键节** | `ui_state`、`quick_connect_history` | **容错跳过该节**（本地数据不动），记 WARN `app.config.import_section_skipped`（kv：`section`、`error`）；导入继续，完成后 toast 追加告警「界面布局/快速连接历史数据损坏，已跳过」 |
+| **非关键节** | `ui_state`、`quick_connect_history`、`jump_routes` | **容错跳过该节**（本地数据不动），记 WARN `app.config.import_section_skipped`（kv：`section`、`error`）；导入继续，完成后 toast 追加告警「界面布局/快速连接历史数据损坏，已跳过」 |
 
 - **节缺失**（`data` 中不含该 key）：按「不动本地」处理（§6.1）——这是 scope 部分导出的正常语义，不算错误。
 - **关键节禁止「部分成功部分失败」**：任一关键节校验不过，其他已通过的节也一律不写入——校验发生在写盘**之前**（§7.2 步骤 2），终止时零写入，磁盘不会留下新旧混杂的中间态，也无需回滚。
@@ -711,7 +716,7 @@ pub fn migrate_to_current(mut data: serde_json::Value, file_version: u32) -> Res
 | 校验 | 加密文件密码错误（envelope 合法、GCM tag 校验失败） | 拒绝，toast「密码错误或文件损坏」，记 `import.failed`（`stage=decrypt`、`reason=bad_password`，日志文案直述「密码错误」）。**未写入任何内容**。 |
 | 解析 | 加密 envelope 结构损坏（JSON/`meta`/算法标识/`salt`/`iv`/`ciphertext` 字段缺失或非法） | 拒绝，toast 为具体格式提示，记 `import.failed`（`stage=decrypt`、`reason=corrupted`，日志文案「文件损坏或格式无效：{细节}」）。**未写入任何内容**。 |
 | 解析 | 关键节结构异常（`connections`/`settings`/`keys`/`groups`） | **整体终止导入**，toast「配置文件内容损坏：{section} 节格式错误」，记 `app.config.import.failed`（`stage=parse`）。**未写入任何内容**。 |
-| 解析 | 非关键节结构异常（`ui_state`/`quick_connect_history`） | **容错跳过该节**，记 WARN `app.config.import_section_skipped`；导入继续，完成后 toast 追加告警；本地原有数据不动（§9.4）。 |
+| 解析 | 非关键节结构异常（`ui_state`/`quick_connect_history`/`jump_routes`） | **容错跳过该节**，记 WARN `app.config.import_section_skipped`；导入继续，完成后 toast 追加告警；本地原有数据不动（§9.4）。 |
 | 写入 | `connections.json` / `app_config.json` 写入失败（含 tmp→rename 失败） | 原子写保证原文件不被破坏；toast 明确「磁盘 IO 失败，配置未变更」；记 `app.config.import.failed`（`stage=write`）。 |
 | 写穿 | `set_app_config_section` 节名非法 / value schema 校验失败 | 拒绝写入，toast「设置保存失败」，记 `app.config.write_rejected`；磁盘不受影响。 |
 | 回滚 | 导入/重置后后悔 | **无自动备份与撤销**（§6.2）；需用户事先用【导出到文件】（全量配置、密码加密）主动导出。 |

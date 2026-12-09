@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [Unreleased]
+
+### Added
+
+- **Jump routing**: a host can now be reached through a bastion host. The home sidebar gains a "跳板路由" page with a route table (target → bastion) that can be started, stopped, edited and deleted; routes survive a restart and are grouped by bastion. Every hop authenticates on its own and verifies its own host key, so a compromised or spoofed bastion cannot silently sit in the middle of a session. A bastion that only offers an interactive shell (no TCP forwarding) is supported through a **terminal relay**: the session is switched to raw mode and an `nc` relay takes over the terminal, so the next hop's SSH handshake runs over that byte stream
+- Jump routes are included in the configuration export and import: the exported file carries a `jump_routes` section, and on import the routes follow renamed hosts while routes that point at hosts that no longer exist are dropped
+
 ## [2.15.2] - 2026-12-09
 
 ### Added
