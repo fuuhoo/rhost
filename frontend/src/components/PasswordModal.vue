@@ -59,12 +59,16 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
 
       <div class="pw-body">
         <div class="pw-wrap">
+          <!-- 口令用普通文本框 + CSS 掩码，不用 type="password"：
+               macOS 的 secure text field 拒绝合成按键（自动化与部分
+               输入法场景打不进字），视觉仍是圆点 -->
           <input
             ref="inputEl"
             v-model="value"
-            :type="shown ? 'text' : 'password'"
+            type="text"
+            :class="{ masked: !shown }"
             :placeholder="placeholder"
-            autocomplete="new-password"
+            autocomplete="off"
             autocapitalize="off"
             autocorrect="off"
             spellcheck="false"
@@ -135,6 +139,10 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
   font-size: 14px;
   outline: none;
   transition: border-color .15s, box-shadow .15s;
+}
+/* 未点「显示」时用圆点掩码（等价于 type=password 的观感） */
+.pw-wrap input.masked {
+  -webkit-text-security: disc;
 }
 .pw-wrap input:focus {
   border-color: var(--green);

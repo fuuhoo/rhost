@@ -428,9 +428,12 @@ const TYPE_CLS: Record<KeyType, string> = {
         <div class="field">
           <label>密码短语（可选）</label>
           <div class="pw-wrap">
+            <!-- 口令用普通文本框 + CSS 掩码：macOS 的 secure text field
+                 （type=password）拒绝合成按键，自动化与部分输入法场景打不进字 -->
             <input
               v-model="genPass"
-              :type="genPassShow ? 'text' : 'password'"
+              type="text"
+              :class="{ 'pw-masked': !genPassShow }"
               placeholder="留空表示不加密私钥"
               spellcheck="false"
             />
@@ -564,7 +567,8 @@ const TYPE_CLS: Record<KeyType, string> = {
           <div class="pw-wrap">
             <input
               v-model="impPass"
-              :type="impPassShow ? 'text' : 'password'"
+              type="text"
+              :class="{ 'pw-masked': !impPassShow }"
               placeholder="私钥未加密则留空"
               spellcheck="false"
             />

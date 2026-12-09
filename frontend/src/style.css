@@ -1023,6 +1023,10 @@ html:not([data-platform="macos"]) *{
 /* 密码可见切换 */
 .pw-wrap{position:relative}
 .pw-wrap input{padding-right:38px}
+/* 口令框未点「显示」时用圆点掩码（等价 type=password 的观感）。
+   用普通文本框而非 type=password：macOS 的 secure text field 拒绝合成按键，
+   自动化与部分输入法/辅助输入场景会打不进字。 */
+.pw-wrap input.pw-masked{-webkit-text-security:disc}
 /* 屏蔽 WebKit/macOS 自带的密码字段装饰按钮（自动填充/显示密码）：
    系统图标与应用自己的眼睛按钮叠在输入框同一位置，会显示成「双眼睛」 */
 .pw-wrap input::-webkit-credentials-auto-fill-button,

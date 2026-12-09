@@ -1572,13 +1572,17 @@ async function save() {
                 </div>
 
                 <div v-else-if="f.type === 'password'" class="pw-wrap">
+                  <!-- 口令用普通文本框 + CSS 掩码（-webkit-text-security），
+                       不用 type="password"：macOS 的 secure text field 会拒绝
+                       合成按键（自动化与部分 IME/辅助输入场景打不进字），
+                       视觉仍是圆点，「显示/隐藏」照常切换 -->
                   <input
                     :id="`f-${f.name}`"
-                    :type="pwShown[f.name] ? 'text' : 'password'"
+                    type="text"
                     :value="values[f.name]"
                     :placeholder="f.placeholder"
-                    :class="{ invalid: hasError(f.name) }"
-                    autocomplete="new-password"
+                    :class="{ invalid: hasError(f.name), 'pw-masked': !pwShown[f.name] }"
+                    autocomplete="off"
                     autocapitalize="off"
                     autocorrect="off"
                     spellcheck="false"
