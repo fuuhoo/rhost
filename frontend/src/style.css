@@ -1014,6 +1014,10 @@ html:not([data-platform="macos"]) *{
     border-color:rgba(247,118,142,.55);
     box-shadow:0 0 0 3px rgba(247,118,142,.08);
 }
+/* 文件选择：路径输入 + 选择按钮 */
+.file-pick{display:flex;gap:8px;min-width:0}
+.file-pick input{flex:1;min-width:0}
+.file-pick .file-btn{flex:0 0 auto;white-space:nowrap}
 /* 密码可见切换 */
 .pw-wrap{position:relative}
 .pw-wrap input{padding-right:38px}

@@ -2,6 +2,8 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { fmtCombo } from '../lib/keyHint'
 import { invoke } from '@tauri-apps/api/core'
+import { homeDir } from '@tauri-apps/api/path'
+import { open } from '@tauri-apps/plugin-dialog'
 import { toast } from '../composables/useToast'
 import { confirmDialog, confirmState } from '../composables/useConfirm'
 import { confirmHostKey, parseHostKeyError } from '../composables/useHostKeyPrompt'
@@ -24,7 +26,7 @@ interface FieldDef {
   name: string
   span: 1 | 2
   required?: boolean
-  type?: 'text' | 'number' | 'password' | 'select' | 'segmented' | 'tags' | 'textarea' | 'tunnels'
+  type?: 'text' | 'number' | 'password' | 'file' | 'select' | 'segmented' | 'tags' | 'textarea' | 'tunnels'
   value?: string
   placeholder?: string
   hint?: string
@@ -136,8 +138,8 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
               { v: 'password', t: '密码' },
               { v: 'agent', t: 'SSH Agent' },
             ] },
-          { label: '私钥文件', name: 'keyfile', span: 2, value: '~/.ssh/id_ed25519',
-            hint: '支持 RSA / ECDSA / Ed25519 格式的私钥',
+          { label: '私钥文件', name: 'keyfile', span: 2, type: 'file', value: '~/.ssh/id_ed25519',
+            hint: '支持 RSA / ECDSA / Ed25519 格式的私钥，可点右侧按钮从本地选择',
             showWhen: v => v.auth === 'key' },
           { label: '密码', name: 'password', span: 2, type: 'password',
             placeholder: '输入登录密码', showWhen: v => v.auth === 'password' },
@@ -258,8 +260,8 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
               { v: 'password', t: '密码' },
               { v: 'agent', t: 'SSH Agent' },
             ] },
-          { label: '私钥文件', name: 'keyfile', span: 2, value: '~/.ssh/id_ed25519',
-            hint: '支持 RSA / ECDSA / Ed25519 格式的私钥',
+          { label: '私钥文件', name: 'keyfile', span: 2, type: 'file', value: '~/.ssh/id_ed25519',
+            hint: '支持 RSA / ECDSA / Ed25519 格式的私钥，可点右侧按钮从本地选择',
             showWhen: v => v.auth === 'key' },
           { label: '密码', name: 'password', span: 2, type: 'password',
             placeholder: '输入登录密码', showWhen: v => v.auth === 'password' },
@@ -673,6 +675,36 @@ function setField(name: string, val: string) {
   values.value[name] = val
   delete fieldErrors[`${currentType.value}.${name}`]
   testResult.value = null
+}
+
+/* 私钥文件：调系统文件对话框选择；家目录内的路径存成 ~/…，换机迁移时仍可展开 */
+let homeCache = ''
+async function fileHome() {
+  if (!homeCache) homeCache = await homeDir()
+  return homeCache
+}
+async function pickFile(name: string) {
+  if (!isTauri) {
+    toast('浏览器预览模式不支持选择本地文件', 'warn', 2800)
+    return
+  }
+  try {
+    const home = await fileHome()
+    // 用当前值作起始目录：绝对路径直接用，~/… 先展开，留空则交给系统默认位置
+    const cur = (values.value[name] ?? '').trim()
+    const defaultPath = cur.startsWith('~/') ? home + cur.slice(1)
+      : cur.startsWith('/') ? cur : undefined
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      title: '选择私钥文件',
+      defaultPath,
+    })
+    if (typeof picked !== 'string' || !picked) return
+    setField(name, picked.startsWith(home + '/') ? '~' + picked.slice(home.length) : picked)
+  } catch (e) {
+    toast(`选择文件失败：${String(e)}`, 'err', 3600)
+  }
 }
 
 // 从分组弹窗新建完分组，回到本弹窗时自动选中它
@@ -1512,6 +1544,29 @@ async function save() {
                   <div v-if="tunnelRules.length" class="tnl-hint">
                     拖拽左侧 <b>⠿</b> 手柄调整顺序，或聚焦后按 <kbd>↑</kbd> <kbd>↓</kbd> 移动
                   </div>
+                </div>
+
+                <div v-else-if="f.type === 'file'" class="file-pick">
+                  <input
+                    :id="`f-${f.name}`"
+                    type="text"
+                    :value="values[f.name]"
+                    :placeholder="f.placeholder"
+                    :class="{ invalid: hasError(f.name) }"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    @input="setField(f.name, ($event.target as HTMLInputElement).value)"
+                  >
+                  <button type="button" class="btn file-btn" title="从本地选择私钥文件"
+                          @click="pickFile(f.name)">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                         stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                    </svg>
+                    选择文件
+                  </button>
                 </div>
 
                 <input
