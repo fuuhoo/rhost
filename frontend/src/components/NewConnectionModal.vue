@@ -6,6 +6,7 @@ import { homeDir } from '@tauri-apps/api/path'
 import { open } from '@tauri-apps/plugin-dialog'
 import { toast } from '../composables/useToast'
 import { confirmDialog, confirmState } from '../composables/useConfirm'
+import { promptPassword } from '../composables/usePasswordPrompt'
 import { confirmHostKey, parseHostKeyError } from '../composables/useHostKeyPrompt'
 import { copyText } from '../stores/keys'
 import { addHost, editingHost, showNewConn, updateHost } from '../stores/hosts'
@@ -584,6 +585,9 @@ async function openNewConn() {
     if (h.password) {
       d.auth = 'password'
       d.password = h.password
+    } else if (h.keyPath) {
+      d.auth = 'key'
+      d.keyfile = h.keyPath
     } else if (isTauri) {
       try {
         const pwd = await invoke<string | null>('get_connection_password', { id: h.id })
@@ -1091,11 +1095,19 @@ async function testConnection() {
   }
 
   const v = values.value
-  // 仅 SSH/SFTP 的密码认证走真实后端测试；其余类型/认证方式暂用 mock
+  const isSshType = currentType.value === 'ssh' || currentType.value === 'sftp'
+  // SSH/SFTP 的密码与公钥认证走真实后端测试；SSH Agent 后端暂不支持认证
   const canRealTest =
     isTauri &&
-    (currentType.value === 'ssh' || currentType.value === 'sftp') &&
-    v.auth === 'password'
+    isSshType &&
+    (v.auth === 'password' || v.auth === 'key')
+
+  // SSH Agent 没有后端实现，测试必然是假的：直说，不给假成功
+  if (isSshType && v.auth === 'agent') {
+    testResult.value = { kind: 'err', text: 'SSH Agent 认证暂不支持连接测试' }
+    toast('SSH Agent 认证暂不支持连接测试', 'warn', 3000)
+    return
+  }
 
   testing.value = true
   testResult.value = { kind: 'loading', text: '正在连接…' }
@@ -1103,6 +1115,9 @@ async function testConnection() {
   if (canRealTest) {
     const port = parseInt(v.port, 10) || 22
     const target = `${v.user}@${v.host}:${port}`
+    // 公钥认证：私钥路径来自表单，口令在私钥加密时弹框收集
+    const keyPath = v.auth === 'key' ? (v.keyfile || '').trim() : ''
+    let passphrase = ''
     // 主机密钥 TOFU 两阶段（与 QuickConnectView 门禁一致）：
     // 首连返回 HOSTKEY_UNKNOWN/MISMATCH → 弹指纹确认 → 带确认指纹重试
     let trust = false
@@ -1116,7 +1131,9 @@ async function testConnection() {
               host: v.host,
               port,
               username: v.user,
-              password: v.password,
+              password: v.auth === 'password' ? v.password : undefined,
+              keyPath: keyPath || undefined,
+              passphrase: passphrase || undefined,
               cols: 0,
               rows: 0,
               testTimeoutSecs: Math.max(0, parseInt(v.testTimeout, 10) || 0),
@@ -1130,6 +1147,20 @@ async function testConnection() {
           return
         } catch (e) {
           const msg = String(e)
+          // 私钥已加密（或上一轮口令错误）：弹口令框重试
+          if (msg.startsWith('KEY_ENCRYPTED')) {
+            const pw = await promptPassword(
+              `私钥 ${keyPath} 已加密，输入口令解锁：`,
+              '输入私钥口令',
+              '输入私钥口令（passphrase）',
+            )
+            if (pw == null) {
+              testResult.value = { kind: 'err', text: '已取消：未输入私钥口令' }
+              return
+            }
+            passphrase = pw
+            continue
+          }
           const hk = parseHostKeyError(msg)
           if (!hk) throw e
           const action = await confirmHostKey({
@@ -1158,7 +1189,7 @@ async function testConnection() {
     return
   }
 
-  // ---- mock 兜底：非 Tauri 环境 / 非密码认证 / 其他连接类型 ----
+  // ---- mock 兜底：非 Tauri 环境 / 本地·串口·Docker 等非 SSH 类型 ----
   await new Promise(r => setTimeout(r, 900 + Math.random() * 700))
   const target = (v.host || v.device || v.container || v.shell || '').trim()
   const fail = /(bad|fail)/i.test(target) || /^0\./.test(target) || /^255\./.test(target) || /^999/.test(target)
