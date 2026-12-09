@@ -156,6 +156,7 @@ fn strip_sessions(ui_state: &Value) -> Value {
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_export(
     hosts: &[StoredHost],
+    jump_routes: &[crate::jump::StoredJumpRoute],
     cfg: &AppConfigFile,
     scope: ExportScope,
     include_ui: bool,
@@ -171,10 +172,14 @@ pub fn assemble_export(
         .map(strip_connection_sensitive)
         .collect::<Result<_, _>>()?;
 
+    // 跳板路由：只含主机 id 引用与中继参数，无凭据，可整节导出
+    let routes_value = serde_json::to_value(jump_routes).map_err(|e| format!("跳板路由序列化失败: {e}"))?;
+
     match scope {
         ExportScope::Hosts => {
             data.insert("connections".into(), Value::Array(connections));
             data.insert("groups".into(), cfg.groups.clone());
+            data.insert("jump_routes".into(), routes_value);
         }
         ExportScope::Ui => {
             data.insert("ui_state".into(), strip_sessions(&cfg.ui_state));
@@ -188,6 +193,7 @@ pub fn assemble_export(
             data.insert("settings".into(), settings);
             data.insert("keys".into(), strip_keys_sensitive(&cfg.keys));
             data.insert("groups".into(), cfg.groups.clone());
+            data.insert("jump_routes".into(), routes_value);
             if include_ui {
                 data.insert("ui_state".into(), strip_sessions(&cfg.ui_state));
             }
@@ -310,6 +316,12 @@ pub struct ImportSummary {
     pub keys_renamed: usize,
     pub groups_added: usize,
     pub settings_changed: usize,
+    /// 跳板路由新增条数
+    pub jump_routes_added: usize,
+    /// 跳板路由覆盖（与本地同 id）条数
+    pub jump_routes_replaced: usize,
+    /// 跳板路由因引用主机不存在而丢弃的条数
+    pub jump_routes_dropped: usize,
 }
 
 /// 导入失败的结构化阶段信息（IPC 据此埋点 stage/section/reason）
@@ -370,6 +382,8 @@ pub struct SkippedSection {
 pub struct PreparedImport {
     /// connections 节存在时：合并后的完整主机列表
     pub hosts: Option<Vec<StoredHost>>,
+    /// jump_routes 节存在时：合并后的完整跳板路由表
+    pub jump_routes: Option<Vec<crate::jump::StoredJumpRoute>>,
     /// 已按规则合并好各节的 app_config（直接整体原子写；logs/未知节原样保留）
     pub app_config: AppConfigFile,
     pub summary: ImportSummary,
@@ -391,6 +405,7 @@ pub struct PreparedImport {
 pub fn prepare_import(
     payload: &str,
     existing_hosts: &[StoredHost],
+    existing_routes: &[crate::jump::StoredJumpRoute],
     existing_cfg: &AppConfigFile,
     hosts_only: bool,
     password: Option<&str>,
@@ -499,6 +514,24 @@ pub fn prepare_import(
         out_cfg.groups = merged_groups.value;
     }
 
+    // 5.3 跳板路由（非关键；随主机一起消费）：id 重映射 + 悬空剔除。
+    // 路由只引用主机 id，不含凭据，导入后与本地路由按 id 合并（同 id 以导入为准）。
+    let mut final_routes: Option<Vec<crate::jump::StoredJumpRoute>> = None;
+    if let Some(routes_v) = data.get("jump_routes") {
+        match merge_jump_routes(existing_routes, routes_v, &id_map, final_ids.as_ref()) {
+            Ok(merged) => {
+                summary.jump_routes_added = merged.added;
+                summary.jump_routes_replaced = merged.replaced;
+                summary.jump_routes_dropped = merged.dropped;
+                final_routes = Some(merged.value);
+            }
+            Err(e) => skipped.push(SkippedSection {
+                section: "jump_routes".into(),
+                error: e,
+            }),
+        }
+    }
+
     // ui_state.sessions 不进入配置导入导出：导入时忽略文件中的 sessions 字段，
     // 保留本地 sessions（会话为临时状态，不随配置迁移）。
 
@@ -506,7 +539,7 @@ pub fn prepare_import(
     // 本地 ui_state.sessions 也无需重映射——主机合并只增不删，本地 id 全部保留，
     // 本地引用恒有效（§6.1 的 id 映射仅作用于导入文件内的引用）。
     if !hosts_only {
-        // 5.3 密钥（关键）
+        // 5.4 密钥（关键）
         if let Some(keys_v) = data.get("keys") {
             let merged_keys = merge_keys(&out_cfg.keys, keys_v, &id_map, final_ids.as_ref())
                 .map_err(|e| ImportError::parse("keys", e))?;
@@ -515,7 +548,7 @@ pub fn prepare_import(
             out_cfg.keys = merged_keys.value;
         }
 
-        // 5.4 设置（关键；键级合并 + 跨平台快捷键过滤）；AI 模块设置不参与导入
+        // 5.5 设置（关键；键级合并 + 跨平台快捷键过滤）；AI 模块设置不参与导入
         if let Some(settings_v) = data.get("settings") {
             let mut incoming = settings_v.clone();
             strip_ai_settings(&mut incoming);
@@ -525,7 +558,7 @@ pub fn prepare_import(
             out_cfg.settings = merged.value;
         }
 
-        // 5.5 界面状态（非关键；全量覆盖，但 sessions 字段忽略——保留本地 sessions）
+        // 5.6 界面状态（非关键；全量覆盖，但 sessions 字段忽略——保留本地 sessions）
         if let Some(ui_v) = data.get("ui_state") {
             let mut candidate = ui_v.clone();
             // 剥离导入文件中的 sessions，不做 ID 重映射
@@ -549,7 +582,7 @@ pub fn prepare_import(
             }
         }
 
-        // 5.6 快速连接历史（非关键；追加 + 倒序截断 50，不去重）
+        // 5.7 快速连接历史（非关键；追加 + 倒序截断 50，不去重）
         if let Some(hist_v) = data.get("quick_connect_history") {
             match merge_history(&out_cfg.quick_connect_history, hist_v) {
                 Ok(value) => out_cfg.quick_connect_history = value,
@@ -563,11 +596,79 @@ pub fn prepare_import(
 
     Ok(PreparedImport {
         hosts: final_hosts,
+        jump_routes: final_routes,
         app_config: out_cfg,
         summary,
         skipped,
         file_version,
         meta_scope,
+    })
+}
+
+/// 跳板路由合并结果
+struct MergedRoutes {
+    /// 合并后的完整路由表
+    value: Vec<crate::jump::StoredJumpRoute>,
+    /// 新增条数
+    added: usize,
+    /// 覆盖（与本地同 id）条数
+    replaced: usize,
+    /// 因引用的主机不存在而丢弃的条数
+    dropped: usize,
+}
+
+/// 跳板路由合并：id 重映射 → 悬空剔除 → 按 id 与本地路由合并（同 id 以导入为准）。
+///
+/// `id_map` 是主机合并产生的「导入 id → 本地 id」映射；`final_ids` 是合并后
+/// 存在的主机 id 集合（文件里没有 connections 节时为 None，此时不做悬空检查）。
+fn merge_jump_routes(
+    existing: &[crate::jump::StoredJumpRoute],
+    incoming: &Value,
+    id_map: &std::collections::HashMap<String, String>,
+    final_ids: Option<&std::collections::HashSet<String>>,
+) -> Result<MergedRoutes, String> {
+    let arr = incoming
+        .as_array()
+        .ok_or_else(|| "jump_routes 节必须是数组".to_string())?;
+    let mut out: Vec<crate::jump::StoredJumpRoute> = existing.to_vec();
+    let mut added = 0usize;
+    let mut replaced = 0usize;
+    let mut dropped = 0usize;
+    for (i, item) in arr.iter().enumerate() {
+        let mut route: crate::jump::StoredJumpRoute = serde_json::from_value(item.clone())
+            .map_err(|e| format!("jump_routes 节第 {i} 项格式错误: {e}"))?;
+        // 主机 id 重映射：导入时冲突改名的主机，路由要指向新 id
+        route.target_id = id_map
+            .get(&route.target_id)
+            .cloned()
+            .unwrap_or(route.target_id);
+        route.jump_id = id_map
+            .get(&route.jump_id)
+            .cloned()
+            .unwrap_or(route.jump_id);
+        // 悬空：引用的主机已不存在（被删或未随文件导入）→ 丢弃这条路由
+        if let Some(ids) = final_ids
+            && (!ids.contains(&route.target_id) || !ids.contains(&route.jump_id))
+        {
+            dropped += 1;
+            continue;
+        }
+        match out.iter_mut().find(|r| r.id == route.id) {
+            Some(slot) => {
+                *slot = route;
+                replaced += 1;
+            }
+            None => {
+                out.push(route);
+                added += 1;
+            }
+        }
+    }
+    Ok(MergedRoutes {
+        value: out,
+        added,
+        replaced,
+        dropped,
     })
 }
 
@@ -801,6 +902,7 @@ mod tests {
     fn scope_hosts_contains_only_connections_and_groups() {
         let doc = assemble_export(
             &[sample_host("h1")],
+            &[],
             &cfg_with_keys(),
             ExportScope::Hosts,
             false,
@@ -812,12 +914,13 @@ mod tests {
         .unwrap();
         let v: Value = serde_json::from_str(&doc.json).unwrap();
         let data = v["data"].as_object().unwrap();
-        assert_eq!(data.len(), 2);
+        assert_eq!(data.len(), 3);
         assert!(data.contains_key("connections"));
         assert!(data.contains_key("groups"));
+        assert!(data.contains_key("jump_routes"));
         assert!(!data.contains_key("settings"));
         assert!(!data.contains_key("keys"));
-        assert_eq!(doc.section_count, 2);
+        assert_eq!(doc.section_count, 3);
         // keyPath 已剔除
         assert!(v["data"]["connections"][0].get("keyPath").is_none());
         assert_eq!(v["meta"]["scope"], "hosts");
@@ -829,6 +932,7 @@ mod tests {
     fn scope_ui_contains_only_ui_state() {
         let doc = assemble_export(
             &[sample_host("h1")],
+            &[],
             &cfg_with_keys(),
             ExportScope::Ui,
             true,
@@ -851,6 +955,7 @@ mod tests {
     fn scope_full_optional_sections_respect_flags_and_strips_private_path() {
         let doc = assemble_export(
             &[sample_host("h1")],
+            &[],
             &cfg_with_keys(),
             ExportScope::Full,
             false,
@@ -866,6 +971,7 @@ mod tests {
         assert!(data.contains_key("settings"));
         assert!(data.contains_key("keys"));
         assert!(data.contains_key("groups"));
+        assert!(data.contains_key("jump_routes"));
         assert!(!data.contains_key("ui_state"));
         assert!(!data.contains_key("quick_connect_history"));
         // privatePath 剔除，其余密钥字段保留
@@ -880,6 +986,7 @@ mod tests {
         // 勾选两个可选节后节数增加
         let doc2 = assemble_export(
             &[sample_host("h1")],
+            &[],
             &cfg_with_keys(),
             ExportScope::Full,
             true,
@@ -890,7 +997,8 @@ mod tests {
         )
         .unwrap();
         let v2: Value = serde_json::from_str(&doc2.json).unwrap();
-        assert_eq!(v2["data"].as_object().unwrap().len(), 6);
+        // connections/settings/keys/groups/jump_routes + ui_state + history
+        assert_eq!(v2["data"].as_object().unwrap().len(), 7);
     }
 
     #[test]
@@ -909,6 +1017,7 @@ mod tests {
         let mut cfg = AppConfigFile::default();
         cfg.settings = serde_json::json!({"uiTheme": "light", "futureField": 7});
         let doc = assemble_export(
+            &[],
             &[],
             &cfg,
             ExportScope::Full,
@@ -935,6 +1044,7 @@ mod tests {
             "aiModel": "gpt-4o-mini",
         });
         let doc = assemble_export(
+            &[],
             &[],
             &cfg,
             ExportScope::Full,
@@ -966,7 +1076,7 @@ mod tests {
                 "settings": {"uiTheme": "light", "aiBaseUrl": "https://other.example/v1"}
             }
         });
-        let p = prepare_import(&file.to_string(), &[], &existing, false, None).unwrap();
+        let p = prepare_import(&file.to_string(), &[], &[], &existing, false, None).unwrap();
         assert_eq!(p.app_config.settings["uiTheme"], "light"); // 非 AI 键正常导入
         // AI 键被忽略：保留本地值，不计入 settings_changed
         assert_eq!(p.app_config.settings["aiBaseUrl"], "https://local.example/v1");
@@ -1009,8 +1119,7 @@ mod tests {
             "id": id, "connType": "ssh", "user": "root", "ip": ip,
             "port": 22, "os": "Linux", "color": "green", "label": "R",
             "tag": "t", "group": "g", "updatedAt": 1
-        })
-    }
+        })    }
 
     #[test]
     fn import_full_roundtrip_merges_every_section_and_remaps_refs() {
@@ -1036,6 +1145,7 @@ mod tests {
         let p = prepare_import(
             &import_doc(data),
             &[sample_host("h1")],
+            &[],
             &existing,
             false,
             None,
@@ -1088,26 +1198,27 @@ mod tests {
     fn import_rejects_tampered_hash_bad_version_and_encrypted() {
         // 哈希不匹配
         let bad = r#"{"version":1,"meta":{"data_sha256":"deadbeef"},"data":{}}"#;
-        let err = prepare_import(bad, &[], &AppConfigFile::default(), false, None).unwrap_err();
+        let err = prepare_import(bad, &[], &[], &AppConfigFile::default(), false, None).unwrap_err();
         assert_eq!(err.stage, "hash");
 
         // 版本过高
         let mut d = serde_json::json!({"version": 99, "data": {}});
         d["data"] = serde_json::json!({});
         let doc = serde_json::to_string(&d).unwrap();
-        let err = prepare_import(&doc, &[], &AppConfigFile::default(), false, None).unwrap_err();
+        let err = prepare_import(&doc, &[], &[], &AppConfigFile::default(), false, None).unwrap_err();
         assert_eq!(err.stage, "version");
 
         // 加密文件
         let enc = r#"{"version":1,"meta":{"encrypted":true},"data":{}}"#;
-        let err = prepare_import(enc, &[], &AppConfigFile::default(), false, None).unwrap_err();
+        let err = prepare_import(enc, &[], &[], &AppConfigFile::default(), false, None).unwrap_err();
         assert_eq!(err.stage, "decrypt");
 
         // 顶层非对象 / 缺 version
-        let err = prepare_import("[]", &[], &AppConfigFile::default(), false, None).unwrap_err();
+        let err = prepare_import("[]", &[], &[], &AppConfigFile::default(), false, None).unwrap_err();
         assert_eq!(err.stage, "parse");
         let err = prepare_import(
             r#"{"data":{}}"#,
+            &[],
             &[],
             &AppConfigFile::default(),
             false,
@@ -1127,6 +1238,7 @@ mod tests {
         let err = prepare_import(
             &import_doc(data),
             &[],
+            &[],
             &AppConfigFile::default(),
             false,
             None,
@@ -1140,6 +1252,7 @@ mod tests {
         let err = prepare_import(
             &import_doc(data),
             &[],
+            &[],
             &AppConfigFile::default(),
             false,
             None,
@@ -1151,6 +1264,7 @@ mod tests {
         let data = serde_json::json!({"groups": [{"name": "g"}]});
         let err = prepare_import(
             &import_doc(data),
+            &[],
             &[],
             &AppConfigFile::default(),
             false,
@@ -1170,6 +1284,7 @@ mod tests {
         });
         let p = prepare_import(
             &import_doc(data),
+            &[],
             &[],
             &AppConfigFile::default(),
             false,
@@ -1201,6 +1316,7 @@ mod tests {
         let p = prepare_import(
             &import_doc(data),
             &[sample_host("h1")],
+            &[],
             &existing,
             true,
             None,
@@ -1235,7 +1351,7 @@ mod tests {
         // 追加一个更早的，验证排序后沉底被截断
         incoming.push(serde_json::json!({"host": "early", "timestamp": 1}));
         let data = serde_json::json!({"quick_connect_history": incoming});
-        let p = prepare_import(&import_doc(data), &[], &existing, false, None).unwrap();
+        let p = prepare_import(&import_doc(data), &[], &[], &existing, false, None).unwrap();
         let hist = p.app_config.quick_connect_history.as_array().unwrap();
         assert_eq!(hist.len(), 50);
         assert_eq!(hist[0]["timestamp"], 1000);
@@ -1252,8 +1368,15 @@ mod tests {
         let envelope = crate::config_crypto::seal_envelope(&plain, "p@ss 词").unwrap();
 
         // 无密码 → decrypt（请输入密码；无细分原因码）
-        let err =
-            prepare_import(&envelope, &[], &AppConfigFile::default(), false, None).unwrap_err();
+        let err = prepare_import(
+            &envelope,
+            &[],
+            &[],
+            &AppConfigFile::default(),
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.stage, "decrypt");
         assert_eq!(err.reason, None);
         assert_eq!(err.log_error, None);
@@ -1262,6 +1385,7 @@ mod tests {
         // 用户文案保持统一，日志文案直白归类
         let err = prepare_import(
             &envelope,
+            &[],
             &[],
             &AppConfigFile::default(),
             false,
@@ -1283,6 +1407,7 @@ mod tests {
         let err = prepare_import(
             &broken.to_string(),
             &[],
+            &[],
             &AppConfigFile::default(),
             false,
             Some("p@ss 词"),
@@ -1300,6 +1425,7 @@ mod tests {
         let p = prepare_import(
             &envelope,
             &[],
+            &[],
             &AppConfigFile::default(),
             false,
             Some("p@ss 词"),
@@ -1307,5 +1433,92 @@ mod tests {
         .unwrap();
         assert_eq!(p.summary.connections_added, 1);
         assert_eq!(p.app_config.settings["uiTheme"], "light");
+    }
+    /// 跳板路由导出：进入 jump_routes 节（只含主机 id 引用与中继参数，无凭据）
+    #[test]
+    fn jump_routes_are_exported() {
+        let routes = vec![crate::jump::StoredJumpRoute {
+            id: "r1".into(),
+            target_id: "t1".into(),
+            jump_id: "j1".into(),
+            stopped: false,
+            via_shell: true,
+            relay_prelude: "su - prod".into(),
+            relay_command: "nc %h %p".into(),
+        }];
+        let doc = assemble_export(
+            &[sample_host("t1")],
+            &routes,
+            &cfg_with_keys(),
+            ExportScope::Full,
+            false,
+            false,
+            "1.0.0",
+            "ts",
+            "h",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&doc.json).unwrap();
+        assert_eq!(v["data"]["jump_routes"].as_array().unwrap().len(), 1);
+        assert_eq!(v["data"]["jump_routes"][0]["targetId"], "t1");
+        assert_eq!(v["data"]["jump_routes"][0]["jumpId"], "j1");
+        assert_eq!(v["data"]["jump_routes"][0]["viaShell"], true);
+    }
+
+    /// 跳板路由导入：随主机一起消费；引用不存在的主机的路由被丢弃
+    #[test]
+    fn jump_routes_are_imported_and_dangling_dropped() {
+        let data = serde_json::json!({
+            "connections": [host_value("t1", "10.0.0.1"), host_value("j1", "10.0.0.2")],
+            "jump_routes": [
+                {"id": "r1", "targetId": "t1", "jumpId": "j1"},
+                {"id": "r2", "targetId": "t1", "jumpId": "ghost"},
+            ],
+        });
+        let p = prepare_import(
+            &import_doc(data),
+            &[],
+            &[],
+            &AppConfigFile::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        let routes = p.jump_routes.expect("jump_routes 节应被消费");
+        assert_eq!(routes.len(), 1, "悬空路由应被丢弃: {routes:?}");
+        assert_eq!(routes[0].id, "r1");
+        assert_eq!(p.summary.jump_routes_added, 1);
+        assert_eq!(p.summary.jump_routes_dropped, 1);
+    }
+
+    /// 跳板路由导入：主机 id 冲突改名时，路由指向改名后的 id
+    #[test]
+    fn jump_routes_follow_host_id_remap() {
+        let data = serde_json::json!({
+            "connections": [host_value("h1", "10.0.0.1")],
+            "jump_routes": [{"id": "r1", "targetId": "h1", "jumpId": "h1"}],
+        });
+        // 本地已有同名 id 的主机 → 导入的主机被改名，路由要指向新 id
+        let p = prepare_import(
+            &import_doc(data),
+            &[sample_host("h1")],
+            &[],
+            &AppConfigFile::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        let routes = p.jump_routes.expect("jump_routes 节应被消费");
+        assert_eq!(routes.len(), 1);
+        let renamed = p
+            .hosts
+            .unwrap()
+            .iter()
+            .find(|h| h.id != "h1")
+            .expect("导入的主机应被改名")
+            .id
+            .clone();
+        assert_eq!(routes[0].target_id, renamed, "路由应指向改名后的主机 id");
+        assert_eq!(routes[0].jump_id, renamed);
     }
 }

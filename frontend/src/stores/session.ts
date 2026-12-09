@@ -936,7 +936,7 @@ async function connectBackend(
         // 外部连接单通道 / 仅 SFTP（不申请 PTY），后端在开通道那一层落实取舍
         singleChannel: !!external,
         sftpOnly: external === 'sftp',
-        // 跳板链（由近及远）：空 = 直连目标
+        // 跳板链（按连接顺序：最外层在前）：空 = 直连目标
         jumpChain,
       },
       channel,

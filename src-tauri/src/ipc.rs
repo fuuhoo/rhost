@@ -133,13 +133,13 @@ pub struct ConnectPayload {
     /// `sftp://` 链接：只开 SFTP 子系统通道，不申请 PTY（隐含 single_channel）
     #[serde(default)]
     pub sftp_only: bool,
-    /// 跳板链（由近及远）：第 0 跳是离目标最近的那台跳板机。
+    /// 跳板链（按连接顺序，最外层在前）：第 0 跳是第一个连接的跳板机。
     /// 空 = 直连目标。每跳各自带凭据与主机密钥确认信息
     #[serde(default)]
     pub jump_chain: Vec<JumpSpecPayload>,
 }
 
-/// 跳板链上的一跳（前端按由近及远给出）
+/// 跳板链上的一跳（前端按连接顺序给出：最外层在前）
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JumpSpecPayload {
@@ -1000,7 +1000,7 @@ pub struct JumpChainHop {
     pub relay_command: String,
 }
 
-/// 解析目标主机的跳板链（由近及远）。
+/// 解析目标主机的跳板链（按连接顺序，最外层在前）。
 ///
 /// 空数组 = 直连目标。断链（成环、跳板主机已删）返回错误文本，
 /// 前端据此提示「跳板路由已失效」。
@@ -1549,12 +1549,15 @@ pub async fn export_config(
 
     // 读盘（原子 rename 保证不会读到半截文件；导出不需持写锁）
     let hosts = store::load_hosts(&app).inspect_err(|e| emit_export_failed("read", e, started))?;
+    let routes = crate::jump::load_jump_routes(&app)
+        .inspect_err(|e| emit_export_failed("read", e, started))?;
     let cfg_path = app_config_file(&app)?;
     let cfg = cfg_persisted::load_full(&cfg_path);
 
     let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     let assembled = crate::config_io::assemble_export(
         &hosts,
+        &routes,
         &cfg,
         export_scope,
         include_ui,
@@ -1725,12 +1728,15 @@ async fn run_import(
     // 临界区内读现状（与合并、写盘构成事务，杜绝并发写丢失）
     let existing_hosts = store::load_hosts(app)
         .inspect_err(|e| emit_import_failed("read", None, None, e, &source, bytes))?;
+    let existing_routes = crate::jump::load_jump_routes(app)
+        .inspect_err(|e| emit_import_failed("read", None, None, e, &source, bytes))?;
     let cfg_path = app_config_file(app)?;
     let existing_cfg = cfg_persisted::load_full(&cfg_path);
 
     let prepared = crate::config_io::prepare_import(
         &payload,
         &existing_hosts,
+        &existing_routes,
         &existing_cfg,
         hosts_only,
         password.as_ref().map(|z| z.as_str()),
@@ -1797,6 +1803,13 @@ async fn run_import(
         store::write_hosts(&conn_path, new_hosts)
             .inspect_err(|e| emit_import_failed("write", None, None, e, &source, bytes))?;
     }
+    // 跳板路由随主机一起落盘（引用的是合并后的主机 id）
+    if let Some(new_routes) = &prepared.jump_routes {
+        let route_path = crate::jump::jump_routes_path(app)
+            .inspect_err(|e| emit_import_failed("write", None, None, e, &source, bytes))?;
+        crate::jump::write_jump_routes(&route_path, new_routes)
+            .inspect_err(|e| emit_import_failed("write", None, None, e, &source, bytes))?;
+    }
 
     let s = &prepared.summary;
     crate::applog::emit(
@@ -1816,6 +1829,9 @@ async fn run_import(
             "keys_renamed": s.keys_renamed,
             "groups_added": s.groups_added,
             "settings_changed": s.settings_changed,
+            "jump_routes_added": s.jump_routes_added,
+            "jump_routes_replaced": s.jump_routes_replaced,
+            "jump_routes_dropped": s.jump_routes_dropped,
             "skipped_sections": prepared.skipped.len(),
             "hosts_only": hosts_only,
             "elapsed_ms": started.elapsed().as_millis() as u64,

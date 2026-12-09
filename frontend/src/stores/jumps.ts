@@ -23,7 +23,7 @@ export interface JumpRoute {
   relayCommand: string
 }
 
-/** 后端解析出的跳板链上的一跳（由近及远） */
+/** 后端解析出的跳板链上的一跳（按连接顺序：最外层在前） */
 export interface JumpChainHop {
   /** 跳板主机 id（前端据此去钥匙串取该跳的密码） */
   hostId: string
@@ -58,7 +58,7 @@ export async function deleteJumpRoute(id: string): Promise<void> {
 }
 
 /**
- * 解析目标主机的跳板链（由近及远）。空数组 = 直连目标。
+ * 解析目标主机的跳板链（按连接顺序：最外层在前）。空数组 = 直连目标。
  * 断链（成环、跳板主机已删）时后端返回 `JUMP_CHAIN_INVALID:` 前缀错误。
  */
 export async function resolveJumpChain(targetId: string): Promise<JumpChainHop[]> {
