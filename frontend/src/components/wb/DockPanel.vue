@@ -598,9 +598,56 @@ interface Transfer {
   /** 编辑回写任务：无视 sftpOverwritePolicy 强制覆盖（副本就是要落回原文件，
    *  冲突已在回写前由「远端已变化」弹窗裁决过，不能再被跳过策略静默拦下） */
   forceOverwrite?: boolean
+  /** 批次号：目录整棵传输（上传/下载）时同批任务共用一个批次号，
+   *  用于整批完成提醒与整批取消（见 batchReg / batchSettle） */
+  batchId?: string
+  /** 本任务是否已计入批次统计（防止重复计数） */
+  batchCounted?: boolean
   /** 任务终结回调（完成/失败/跳过/取消），参数为远端是否已写入：
    *  编辑回写用它归还 busy 标记并刷新远端基线，其他调用方不传 */
   onSettled?: (ok: boolean) => void
+}
+
+/* ---- 批次（目录整棵传输）登记：整批完成提醒 + 整批规模提示 ---- */
+interface BatchEntry {
+  /** 批次标题，如「下载文件夹 jpom」 */
+  label: string
+  /** 本批任务总数 */
+  total: number
+  ok: number
+  skip: number
+  fail: number
+}
+const batchReg = new Map<string, BatchEntry>()
+let batchSeq = 0
+
+/** 批次规模达到该数量时提示「耗时较长 + 可一键取消」 */
+const BATCH_BIG_FILES = 20
+
+/** 登记一个批次：label 为展示用标题，total 为本批任务数 */
+function registerBatch(label: string, total: number): string {
+  const id = `batch-${++batchSeq}`
+  batchReg.set(id, { label, total, ok: 0, skip: 0, fail: 0 })
+  return id
+}
+
+/** 批次内单个任务终结时计数；全部终结后给一次汇总提醒 */
+function batchSettle(t: Transfer, outcome: 'ok' | 'skip' | 'fail' | 'cancel') {
+  if (!t.batchId || t.batchCounted) return
+  t.batchCounted = true
+  const b = batchReg.get(t.batchId)
+  if (!b) return
+  if (outcome === 'ok') b.ok++
+  else if (outcome === 'skip') b.skip++
+  else if (outcome === 'fail') b.fail++
+  else b.fail++
+  b.total--
+  if (b.total > 0) return
+  batchReg.delete(t.batchId!)
+  const parts = [`${b.ok} 个成功`]
+  if (b.skip) parts.push(`${b.skip} 个跳过`)
+  if (b.fail) parts.push(`${b.fail} 个失败/取消`)
+  toast(`${b.label}完成：${parts.join('，')}`, b.fail ? 'warn' : 'ok', 3400)
 }
 const transfers = ref<Transfer[]>([])
 let seq = 0
@@ -742,7 +789,12 @@ const queueSummary = computed(() => {
   if (r) {
     const arrow = r.dir === 'up' ? '↑' : '↓'
     const speed = r.speed > 0 ? ' · ' + fmtSpeed(r.speed) : ''
-    return `${arrow} 传输中 ${Math.floor(Math.min(100, r.pct))}%${speed}`
+    // 同一方向有多项（目录整棵传输）时补整批计数：单个文件的百分比
+    // 反映不了「还剩多少」，整批的 已终结/总数 才是用户关心的
+    const same = list.filter(t => t.dir === r.dir)
+    const done = same.filter(t => t.status === 'success' || t.status === 'error').length
+    const scope = same.length > 1 ? ` ${done}/${same.length}` : ''
+    return `${arrow} 传输中 ${Math.floor(Math.min(100, r.pct))}%${scope}${speed}`
   }
   const pending = list.filter(t => t.status === 'pending').length
   if (pending) return `等待中 ${pending} 项`
@@ -807,6 +859,8 @@ function startTask(
     forceOverwrite?: boolean; onSettled?: (ok: boolean) => void
     /** 覆盖归属会话：编辑回写可能在用户切到别的主机后才触发，任务要回到文件所属那台 */
     ownerId?: string
+    /** 批次号：目录整棵传输时同批共用，用于整批完成提醒 */
+    batchId?: string
   },
 ) {
   /* 不自动弹出传输记录浮层：入队后顶栏按钮的 LED / 数量 / 摘要已足够反馈，
@@ -818,6 +872,7 @@ function startTask(
     cutSrc: extra.cutSrc,
     forceOverwrite: extra.forceOverwrite,
     onSettled: extra.onSettled,
+    batchId: extra.batchId,
     // 归属会话在入队时定死：切到别的标签页后，本任务仍回到自己那台主机执行
     ownerId: extra.ownerId ?? activeSession.value?.backendId,
   })
@@ -914,7 +969,9 @@ async function runTask(t: Transfer, backendId: string) {
     reportLog('info', SFTP_TRANSFER_START, `${dirLabel}开始`, {
       name: t.name, size: t.size, resume_from: 0,
     })
-    toast(`开始${dirLabel}：${taskName(t)}`, 'info', 1700)
+    // 批次任务不逐条弹提示：几千个文件的目录传输会把屏幕刷爆。
+    // 进度看「传输记录」台账，整批结果由批次汇总提醒给出。
+    if (!t.batchId) toast(`开始${dirLabel}：${taskName(t)}`, 'info', 1700)
   }
 
   const settle = (ok: boolean) => {
@@ -930,7 +987,8 @@ async function runTask(t: Transfer, backendId: string) {
     reportLog('error', SFTP_TRANSFER_FAILED, `${dirLabel}失败`, {
       name: t.name, err: msg, transferred: Math.round(t.size * t.pct / 100), total: t.size,
     })
-    toast(`${dirLabel}失败：${taskName(t)}`, 'warn', 2200)
+    if (!t.batchId) toast(`${dirLabel}失败：${taskName(t)}`, 'warn', 2200)
+    batchSettle(t, 'fail')
     settle(false)
   }
   const finishTask = () => {
@@ -943,7 +1001,7 @@ async function runTask(t: Transfer, backendId: string) {
       elapsed_ms: t.startAt ? Date.now() - t.startAt : 0,
       speed_bps: finalSpeedBps, verify: verifyRan(t) ? 'pass' : 'none',
     })
-    toast(`${dirLabel}完成：${taskName(t)}`, 'ok', 2000)
+    if (!t.batchId) toast(`${dirLabel}完成：${taskName(t)}`, 'ok', 2000)
     // 跨侧剪切粘贴：传输成功后删除源文件（失败仅记日志，目标已完整）
     if (t.cutSrc) {
       if (t.dir === 'up') {
@@ -957,6 +1015,7 @@ async function runTask(t: Transfer, backendId: string) {
     // 传输完成自动刷新对侧目录，免去手动点刷新：上传→远端，下载→本地
     if (t.dir === 'up') void loadRemote(remotePath.value)
     else void loadLocal(localPath.value)
+    batchSettle(t, 'ok')
     settle(true)
   }
 
@@ -971,7 +1030,8 @@ async function runTask(t: Transfer, backendId: string) {
       elapsed_ms: t.startAt ? Date.now() - t.startAt : 0,
       verify: 'skipped',
     })
-    toast(`${dirLabel}跳过：${taskName(t)}`, 'info', 2000)
+    if (!t.batchId) toast(`${dirLabel}跳过：${taskName(t)}`, 'info', 2000)
+    batchSettle(t, 'skip')
     settle(false)
   }
 
@@ -1019,6 +1079,7 @@ async function runTask(t: Transfer, backendId: string) {
         reportLog('warn', SFTP_TRANSFER_CANCEL, `${dirLabel}已取消`, {
           name: t.name, transferred: Math.round(t.size * t.pct / 100), total: t.size,
         })
+        batchSettle(t, 'cancel')
         settle(false)
       } else if (msg.startsWith('SFTP_SKIPPED:')) {
         skipTask()
@@ -1101,7 +1162,34 @@ function removeTask(t: Transfer) {
   reportLog('warn', SFTP_TRANSFER_CANCEL, `${t.dir === 'up' ? '上传' : '下载'}${t.status === 'success' ? '记录移除' : '已取消'}`, {
     name: t.name, transferred: Math.round(t.size * t.pct / 100), total: t.size,
   })
+  if (t.status !== 'success') batchSettle(t, 'cancel')
   if (t.status === 'running') void pumpQueue()
+}
+
+/** 全部取消：停掉本面板所有未终结的任务。
+ *  批量下载几千个文件时，逐条点 ✕ 不可行——这里一次清掉：
+ *  进行中 → 通知后端取消（invoke 以「已取消」失败，回到统一的收尾路径），
+ *  排队/暂停 → 直接出队。已完成的任务保留在台账里。 */
+function cancelAllTasks() {
+  const active = transfers.value.filter(
+    t => t.status === 'running' || t.status === 'pending' || t.status === 'paused',
+  )
+  if (!active.length) return
+  for (const t of active) {
+    if (t.ownerId) {
+      void invoke('sftp_transfer_cancel', { sessionId: t.ownerId, taskId: t.id }).catch(() => {})
+    }
+    // 排队/暂停的任务没有在飞 invoke，直接出队；进行中的由后端取消回调收尾
+    if (t.status !== 'running') {
+      transfers.value = transfers.value.filter(x => x.id !== t.id)
+      batchSettle(t, 'cancel')
+    }
+  }
+  void pumpQueue()
+  toast(`已取消 ${active.length} 个传输任务`, 'warn', 2600)
+  reportLog('warn', SFTP_TRANSFER_CANCEL, '全部取消', {
+    count: active.length, dir: active[0]!.dir,
+  })
 }
 
 /** 暂停任务：通知后端暂停开关，invoke 仍挂起（保留串行槽位避免并发） */
@@ -1291,7 +1379,10 @@ async function uploadLocalPaths(absPaths: string[]) {
   let enqueued = 0
   let blocked = 0
   let emptyDirs = 0
+  let bytes = 0
   const failed: string[] = []
+  // 先枚举再入队：批次号覆盖整批，规模提示要先知道总量
+  const plan: { name: string; size: number; localPath: string; remotePath: string }[] = []
   for (const p of absPaths) {
     let walk: LocalWalkResult
     try {
@@ -1324,9 +1415,23 @@ async function uploadLocalPaths(absPaths: string[]) {
       if (!keep.length) emptyDirs++
     }
     for (const f of keep) {
-      startTask('up', walk.isDir ? `${walk.name}/${f.rel}` : f.rel, f.size, {
+      plan.push({
+        name: walk.isDir ? `${walk.name}/${f.rel}` : f.rel,
+        size: f.size,
         localPath: f.abs,
         remotePath: joinPath(dstRoot, f.rel),
+      })
+      bytes += f.size
+    }
+  }
+  if (plan.length) {
+    const label = `上传文件夹 ${absPaths.length > 1 ? `${absPaths.length} 项` : baseNameOf(absPaths[0] ?? '')}`
+    const batchId = registerBatch(label, plan.length)
+    for (const f of plan) {
+      startTask('up', f.name, f.size, {
+        localPath: f.localPath,
+        remotePath: f.remotePath,
+        batchId,
       })
       enqueued++
     }
@@ -1334,7 +1439,15 @@ async function uploadLocalPaths(absPaths: string[]) {
   const parts: string[] = []
   if (enqueued) parts.push(`${enqueued} 个文件`)
   if (emptyDirs) parts.push(`${emptyDirs} 个空目录`)
+  if (bytes) parts.push(fmtSize(bytes))
   if (parts.length) toast(`上传：${parts.join(' + ')} → ${base}`, 'ok', 2600)
+  // 大批量：提示耗时较长 + 一键取消入口
+  if (plan.length >= BATCH_BIG_FILES) {
+    toast(
+      `已排队 ${plan.length} 个文件（${fmtSize(bytes)}），耗时较长；可在「传输记录」里一键取消`,
+      'info', 5200,
+    )
+  }
   if (blocked) toast(`${blocked} 个文件命中上传黑名单，未创建任务`, 'info', 2200)
   if (failed.length) {
     toast(`${failed.length} 项未能加入队列：${failed[0]}`, 'warn', 3200)
@@ -1363,7 +1476,10 @@ async function downloadRemotePaths(remotePaths: string[]) {
   const base = localPath.value
   let enqueued = 0
   let emptyDirs = 0
+  let bytes = 0
   const failed: string[] = []
+  // 先枚举全部目录树再入队：批次号要覆盖整批任务，规模提示也要先知道总量
+  const plan: { name: string; size: number; localPath: string; remotePath: string }[] = []
   for (const p of remotePaths) {
     let walk: RemoteWalkResult
     try {
@@ -1386,17 +1502,46 @@ async function downloadRemotePaths(remotePaths: string[]) {
       if (!walk.files.length) emptyDirs++
     }
     for (const f of walk.files) {
-      startTask('down', walk.isDir ? `${walk.name}/${f.rel}` : f.rel, f.size, {
+      plan.push({
+        name: walk.isDir ? `${walk.name}/${f.rel}` : f.rel,
+        size: f.size,
         localPath: joinPath(dstRoot, f.rel),
         remotePath: f.abs,
       })
-      enqueued++
+      bytes += f.size
     }
+  }
+  if (!plan.length) {
+    if (failed.length) {
+      toast(`${failed.length} 项未能加入队列：${failed[0]}`, 'warn', 3200)
+      reportLog('warn', SFTP_TRANSFER_FAILED, '目录下载准备失败', {
+        name: baseNameOf(remotePaths[0] ?? ''), err: failed.join(' | '), transferred: 0, total: 0,
+      })
+    }
+    return
+  }
+  const label = `下载文件夹 ${remotePaths.length > 1 ? `${remotePaths.length} 项` : baseNameOf(remotePaths[0] ?? '')}`
+  const batchId = registerBatch(label, plan.length)
+  for (const f of plan) {
+    startTask('down', f.name, f.size, {
+      localPath: f.localPath,
+      remotePath: f.remotePath,
+      batchId,
+    })
+    enqueued++
   }
   const parts: string[] = []
   if (enqueued) parts.push(`${enqueued} 个文件`)
   if (emptyDirs) parts.push(`${emptyDirs} 个空目录`)
+  if (bytes) parts.push(fmtSize(bytes))
   if (parts.length) toast(`下载：${parts.join(' + ')} → ${shortLocal(base)}`, 'ok', 2600)
+  // 大批量要能预期耗时并知道怎么中断：明确给出「传输记录 → 全部取消」的入口
+  if (plan.length >= BATCH_BIG_FILES) {
+    toast(
+      `已排队 ${plan.length} 个文件（${fmtSize(bytes)}），耗时较长；可在「传输记录」里一键取消`,
+      'info', 5200,
+    )
+  }
   if (failed.length) {
     toast(`${failed.length} 项未能加入队列：${failed[0]}`, 'warn', 3200)
     reportLog('warn', SFTP_TRANSFER_FAILED, '目录下载准备失败', {
@@ -2498,6 +2643,8 @@ function buildMenu(side: Side, targets: FsEntry[]): MenuItem[] {
 
   const single = targets.length === 1 ? targets[0]! : null
   const onlyFiles = targets.every(t => t.type !== 'dir')
+  /** 选中项里有目录：传输走整棵递归（目录 → 目录），与上传/拖拽对称 */
+  const hasDirs = !onlyFiles
   const items: MenuItem[] = []
 
   if (single) {
@@ -2507,14 +2654,18 @@ function buildMenu(side: Side, targets: FsEntry[]): MenuItem[] {
     items.push({ divider: true })
   }
 
-  if (onlyFiles) {
+  // 传输：文件直接入队，目录递归传整棵（onUpload/onDownload 内部已分流）
+  {
+    const isLocal = side === 'local'
     items.push({
-      label: side === 'local' ? '上传到远程' : '下载到本地',
-      icon: side === 'local' ? ICON.up : ICON.down,
+      label: isLocal
+        ? (hasDirs ? '上传到远程（递归）' : '上传到远程')
+        : (hasDirs ? '下载到本地（递归）' : '下载到本地'),
+      icon: isLocal ? ICON.up : ICON.down,
       disabled: !connected.value,
       action: () => {
         sideSel(side).value = new Set(targets.map(t => t.name))
-        if (side === 'local') onUpload()
+        if (isLocal) onUpload()
         else onDownload()
       },
     })
@@ -3371,7 +3522,7 @@ onUnmounted(() => {
                 上传
               </button>
               <button class="sftp-btn" :class="{ ready: remoteSel.length }"
-                      :title="remoteSel.length ? `下载选中的 ${remoteSel.length} 个文件` : '先在文件列表中选择文件'"
+                      :title="remoteSel.length ? `下载选中的 ${remoteSel.length} 项（目录按整棵递归下载）` : '先在文件列表中选择文件'"
                       :disabled="!remoteSel.length" @click="onDownload">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                      stroke-linecap="round" stroke-linejoin="round">
@@ -3805,6 +3956,13 @@ onUnmounted(() => {
                       :disabled="!pausedCount" @click="resumeAllTasks">
                 <svg viewBox="0 0 16 16" fill="currentColor">
                   <path d="M5.6 3.4 12.1 8l-6.5 4.6z"/>
+                </svg>
+              </button>
+              <button class="queue-act danger" title="全部取消（批量下载/上传可一键中断）"
+                      :disabled="!runningCount && !pendingCount && !pausedCount" @click="cancelAllTasks">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor"
+                     stroke-width="1.8" stroke-linecap="round">
+                  <path d="M4 4l8 8M12 4l-8 8"/>
                 </svg>
               </button>
               <span class="queue-sep"></span>

@@ -2553,6 +2553,8 @@ html[data-theme="light"] .grid-link-arrow{stroke:var(--blue)}
 .queue-act:hover:not(:disabled),.queue-close:hover{background:var(--hover);color:var(--text)}
 .queue-act:disabled{opacity:.35;cursor:default}
 .queue-act svg{width:11px;height:11px}
+/* 全部取消：破坏性操作，悬停即显红 */
+.queue-act.danger:hover:not(:disabled){background:rgba(247,118,142,.14);color:var(--red)}
 .queue-close svg{width:12px;height:12px}
 .queue-sep{width:1px;height:14px;background:var(--border);margin:0 3px;flex-shrink:0}
 .queue-clear{
