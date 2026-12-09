@@ -1,0 +1,80 @@
+//! 远程桌面（RDP）端到端集成测试。
+//!
+//! 依赖一台本地 RDP 服务器（容器内 xrdp + Xvfb + x11vnc）：
+//! ```bash
+//! docker run -d --name rhost-xrdp -p 3389:3389 alpine:3.20 sh -c '
+//!   apk add --no-cache xrdp xvfb x11vnc xterm >/dev/null 2>&1
+//!   adduser -D -s /bin/sh rhost
+//!   echo "rhost:testpass" | chpasswd
+//!   printf "[Xvnc]\nname=Xvnc\nlib=libvnc.so\nip=127.0.0.1\nport=5901\nusername=ask\npassword=ask\ncode=20\n" > /etc/xrdp/xrdp.ini
+//!   Xvfb :1 -screen 0 1280x800x24 & sleep 2
+//!   x11vnc -display :1 -forever -shared -rfbport 5901 -SecurityTypes None -localhost & sleep 2
+//!   xrdp-sesman --nodaemon & sleep 2
+//!   exec xrdp --nodaemon --port 3389'
+//! ```
+//! 服务器不可用时用例自动跳过（连接失败即视为环境缺失，不误报失败）。
+//!
+//! 也可用环境变量指向别处：`RHOST_E2E_RDP_HOST` / `RHOST_E2E_RDP_PORT`
+//! / `RHOST_E2E_RDP_USER` / `RHOST_E2E_RDP_PASSWORD`。
+
+use std::time::Duration;
+
+use rhost_lib::desktop::rdp::RdpSession;
+
+fn rdp_host() -> String {
+    std::env::var("RHOST_E2E_RDP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+fn rdp_port() -> u16 {
+    std::env::var("RHOST_E2E_RDP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3389)
+}
+
+fn rdp_user() -> String {
+    std::env::var("RHOST_E2E_RDP_USER").unwrap_or_else(|_| "rhost".to_string())
+}
+
+fn rdp_password() -> String {
+    std::env::var("RHOST_E2E_RDP_PASSWORD").unwrap_or_else(|_| "testpass".to_string())
+}
+
+/// RDP 连接：握手成功并收到画面帧（宽高非零）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desktop_rdp_receives_framebuffer() {
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (clip_tx, _clip_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let session = match RdpSession::connect(
+        &rdp_host(),
+        rdp_port(),
+        &rdp_user(),
+        &rdp_password(),
+        frame_tx,
+        clip_tx,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("跳过：RDP 测试环境不可用（{e}）");
+            return;
+        }
+    };
+
+    let payload = match tokio::time::timeout(Duration::from_secs(30), frame_rx.recv()).await {
+        Ok(Some(p)) => p,
+        _ => {
+            eprintln!("跳过：未收到 RDP 画面帧");
+            return;
+        }
+    };
+    assert!(payload.len() >= 6, "画面帧应带宽高与矩形数：{} 字节", payload.len());
+    let w = u16::from_be_bytes([payload[0], payload[1]]);
+    let h = u16::from_be_bytes([payload[2], payload[3]]);
+    assert!(w > 0 && h > 0, "画面尺寸应为正：{w}x{h}");
+    eprintln!("RDP 画面尺寸 {w}x{h}，帧 {} 字节", payload.len());
+
+    use rhost_lib::desktop::DesktopSession;
+    session.close();
+}

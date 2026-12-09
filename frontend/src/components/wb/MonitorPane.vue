@@ -4,7 +4,7 @@ import { toast } from '../../composables/useToast'
 import { copyText } from '../../stores/keys'
 import {
   METRICS_HEARTBEAT_MS, activeHost, activeHostInfo, activeMetrics, activeNetHist,
-  activeReconnectAttempt, activeSession, isExternalSession, monitorVisible,
+  activeReconnectAttempt, activeSession, isDesktopSession, isExternalSession, monitorVisible,
   connected, disconnectSession, metricsHeartbeat, openDock, reconnectTick,
   startMetrics, stopMetrics, clearNetHist,
 } from '../../stores/session'
@@ -447,6 +447,8 @@ const metricsTarget = computed<{ id: string; iface: string | null; intervalMs: n
   // 外部连接（堡垒机链接）只有一条业务通道：指标采集要另开 exec 子通道，
   // 后端也会直接拒绝（EXTERNAL_SINGLE_CHANNEL），这里不发无谓的请求
   if (isExternalSession(s)) return null
+  // 远程桌面（VNC / RDP）会话没有 SSH 通道，指标采集无从谈起
+  if (isDesktopSession(s)) return null
   if (!autoRefresh.value || !monitorVisible.value || !panelVisible.value || !docVisible.value) {
     return null
   }

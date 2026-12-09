@@ -12,6 +12,7 @@
 pub mod commands;
 pub mod keysym;
 pub mod manager;
+pub mod rdp;
 pub mod transport;
 pub mod vnc;
 

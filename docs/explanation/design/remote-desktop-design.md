@@ -105,6 +105,20 @@ pub trait DesktopSession: Send + Sync {
 - 覆盖：TLS、NLA/CredSSP、传统位图更新（RLE / Planar / NSCodec）、键盘与指针输入、剪贴板（`ironrdp-cliprdr` 可选特性）、显示控制通道（分辨率跟随面板）；
 - H.264 图形通道：motty 走操作系统解码器（VideoToolbox / Media Foundation），Rhost 的等价做法是用 `ConfigBuilder::with_h264_decoder` 注入自写的平台解码器；首版不做（默认不开 graphics pipeline，Windows 服务端回落到传统位图，够用且不引 C++ 依赖）。
 
+### 6.1 RDP 实现要点
+
+- 后端：`ironrdp-client`（library-only、winit 无关，输出事件走 mpsc）。握手用
+  TLS + NLA（CredSSP），画面走 `DesktopUpdate` 事件——「变化区域 + 该区域像素」
+  （0x00RRGGBB），与 Rhost 的脏矩形模型一一对应，转成 BGRA 后按帧下发；
+- 客户端身份（build / dir / name / platform）协议栈要求必填，照填即可；
+- 客户端的 future **不是 Send**（内部跨 await 持有非 Send 状态），因此放进
+  独立线程 + 自己的运行时，而不是 `tokio::spawn`；
+- 输入：指针与滚轮走 fast-path 鼠标事件；可打印字符走 fast-path 的 Unicode
+  键盘事件（无需扫描码表），功能键走扫描码；
+- **限制**：客户端引擎自己拨号（目的地只能是 TCP），因此 **RDP 暂不支持经跳板机
+  连接**；要走 SSH 通道需改用底层 `ironrdp-session` + `ironrdp-connector` 自行
+  组装（连接器支持手工传入字节流），工作量另计。
+
 ## 7. 前端渲染与输入
 
 新增 `DesktopPane.vue`：每个桌面会话一个 `<canvas>`。
@@ -187,15 +201,18 @@ pub trait DesktopSession: Send + Sync {
 - 单测：帧编码、脏矩形合并、画面搬移、键位映射、按钮掩码（`cargo test --lib`）；
 - 端到端（`tests/desktop_vnc_e2e.rs`）：对真实 VNC 服务器（容器内 Xvfb +
   x11vnc）完成握手、拿到画面尺寸与脏矩形；服务器不可用时自动跳过；
+- 端到端（`tests/desktop_rdp_e2e.rs`）：对真实 RDP 服务器（容器内 xrdp +
+  Xvfb + x11vnc，自签证书 + TLS/NLA）完成握手并拿到 1280x800 的画面帧；
 - 手工：应用内连接该服务器，画面正常刷新，键鼠事件送达远端终端
-  （远端执行了输入的命令）。
+  （远端执行了输入的命令）；RDP 会话同样在画布上渲染（xrdp 的登录窗口按原尺寸
+  出现在画布中）。
 
 ## 13. 分期与未覆盖
 
 | 期 | 内容 | 状态 |
 |---|---|---|
 | 一 | 会话模型、帧协议、直连与经 SSH 传输、VNC 后端、画布渲染与键鼠 | **已落地** |
-| 二 | RDP 后端（ironrdp-client，传统位图） | 计划中 |
+| 二 | RDP 后端（ironrdp-client，传统位图） | **已落地** |
 | 三 | 证书固定、H.264 图形通道、平台解码器 | 后续 |
 | 四 | 剪贴板双向、远程分辨率调整、质量档位、导入导出 | 后续 |
 

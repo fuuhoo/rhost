@@ -115,7 +115,23 @@ pub async fn connect_desktop(
             .await?,
         ),
         DesktopProtocol::Rdp => {
-            return Err("RDP 后端尚未实现（计划中）".to_string());
+            // RDP 客户端引擎自己拨号（目的地只能是 TCP），因此不支持经跳板机连接
+            if payload.transport_mode != "direct" {
+                return Err("RDP 暂不支持经跳板机连接：客户端引擎只接受 TCP 目的地".to_string());
+            }
+            let username = payload.username.clone().unwrap_or_default();
+            let password = payload.password.clone().unwrap_or_default();
+            Arc::new(
+                crate::desktop::rdp::RdpSession::connect(
+                    &payload.host,
+                    port,
+                    &username,
+                    &password,
+                    frame_tx,
+                    clip_tx,
+                )
+                .await?,
+            )
         }
     };
 

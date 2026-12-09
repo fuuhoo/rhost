@@ -18,7 +18,8 @@ const activeIsDesktop = computed(() => {
 <template>
   <div class="workbench-root">
     <div class="body">
-      <MonitorPanel v-show="monitorVisible" />
+      <!-- 远程桌面会话没有 SSH 通道，监控面板（主机指标）不适用 -->
+      <MonitorPanel v-show="monitorVisible && !activeIsDesktop" />
 
       <main class="workspace" :class="{ 'sftp-fill': sftpFillActive }">
         <WbTabs />
