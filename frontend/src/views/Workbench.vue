@@ -1,10 +1,18 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import MonitorPanel from '../components/wb/MonitorPanel.vue'
 import WbTabs from '../components/wb/WbTabs.vue'
 import TerminalPane from '../components/wb/TerminalPane.vue'
+import DesktopPane from '../components/wb/DesktopPane.vue'
 import DockPanel from '../components/wb/DockPanel.vue'
 import QuickConnectModal from '../components/wb/QuickConnectModal.vue'
-import { dockVisible, monitorVisible, sftpFillActive } from '../stores/session'
+import { activeSession, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
+
+/** 活动会话是远程桌面（VNC / RDP）时切换到画布渲染器 */
+const activeIsDesktop = computed(() => {
+  const s = activeSession.value
+  return !!s && isDesktopSession(s)
+})
 </script>
 
 <template>
@@ -16,7 +24,10 @@ import { dockVisible, monitorVisible, sftpFillActive } from '../stores/session'
         <WbTabs />
 
         <!-- sftp:// 外部连接无 PTY：终端让位，由底部面板（SFTP）占满工作区 -->
-        <TerminalPane v-show="!sftpFillActive" />
+        <TerminalPane v-show="!sftpFillActive && !activeIsDesktop" />
+
+        <!-- 远程桌面（VNC / RDP）：画布渲染器，与终端互斥 -->
+        <DesktopPane v-show="!sftpFillActive && activeIsDesktop" />
 
         <DockPanel v-show="dockVisible || sftpFillActive" />
       </main>

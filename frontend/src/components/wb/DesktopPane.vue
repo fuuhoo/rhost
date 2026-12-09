@@ -1,0 +1,460 @@
+<script setup lang="ts">
+/**
+ * 远程桌面面板：每个桌面会话一个画布。
+ *
+ * 数据流：后端帧（0x0B 脏矩形）→ stores/desktop.ts 解码进 ImageData
+ *         → 本面板按缩放模式贴到画布
+ * 输入流：画布上的键鼠事件 → stores/desktop.ts → 后端 → 远端
+ */
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  attachDesktop, clearDesktop, closeDesktop, desktopScaleMode, infos, remoteClipboards,
+  sendDesktopInput, setRemoteClipboard, surfaces, unattachDesktop,
+  type DesktopSurface,
+} from '../../stores/desktop'
+import { activeSessionId, attachDesktopSession, sessions } from '../../stores/session'
+import { toast } from '../../composables/useToast'
+
+/** 会话 id → 画布元素 */
+const canvasEls = new Map<string, HTMLCanvasElement>()
+/** 会话 id → 离屏画布（远端原生分辨率） */
+const offCanvases = new Map<string, HTMLCanvasElement>()
+/** 会话 id → 上屏后的缩放与偏移（鼠标坐标反算用） */
+const viewMaps = new Map<string, { scale: number; dx: number; dy: number }>()
+/** 会话 id → 当前按下的鼠标键位掩码 */
+const buttonMasks = new Map<string, number>()
+
+const wrapEl = ref<HTMLElement | null>(null)
+let resizeObs: ResizeObserver | null = null
+
+/** 桌面会话（connType 为 vnc/rdp） */
+const desktopSessions = computed(() => sessions.value.filter(s => s.host.connType === 'vnc' || s.host.connType === 'rdp'))
+const activeId = computed(() => {
+  const id = activeSessionId.value
+  return id && desktopSessions.value.some(s => s.id === id) ? id : null
+})
+
+/** 当前会话的信息与画面尺寸 */
+const activeInfo = computed(() => (activeId.value ? infos.get(activeId.value) ?? null : null))
+const activeSize = computed(() => {
+  const id = activeId.value
+  if (!id) return { width: 0, height: 0 }
+  const s = surfaces.get(id)
+  return { width: s?.width ?? 0, height: s?.height ?? 0 }
+})
+
+/** 远端剪贴板文本 */
+const remoteClip = computed(() => (activeId.value ? remoteClipboards.get(activeId.value) ?? '' : ''))
+/** 剪贴板同步开关（默认关：VNC 传统认证下同步等于把本地文本交给远端） */
+const clipSync = ref(false)
+
+function setCanvasEl(id: string, el: Element | null) {
+  if (el) canvasEls.set(id, el as HTMLCanvasElement)
+  else canvasEls.delete(id)
+}
+
+/** 取会话的离屏画布（远端原生分辨率） */
+function offCanvas(id: string, w: number, h: number): HTMLCanvasElement | null {
+  if (w <= 0 || h <= 0) return null
+  let c = offCanvases.get(id)
+  if (!c || c.width !== w || c.height !== h) {
+    c = document.createElement('canvas')
+    c.width = w
+    c.height = h
+    offCanvases.set(id, c)
+  }
+  return c
+}
+
+/** 重画某个会话的画面 */
+function paint(id: string, surface: DesktopSurface) {
+  const canvas = canvasEls.get(id)
+  if (!canvas || !surface.image) return
+  const off = offCanvas(id, surface.width, surface.height)
+  if (!off) return
+  const octx = off.getContext('2d')
+  if (!octx) return
+  octx.putImageData(surface.image, 0, 0)
+
+  const dpr = window.devicePixelRatio || 1
+  const rect = canvas.getBoundingClientRect()
+  const cw = Math.max(1, Math.round(rect.width * dpr))
+  const ch = Math.max(1, Math.round(rect.height * dpr))
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw
+    canvas.height = ch
+  }
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.clearRect(0, 0, cw, ch)
+  ctx.imageSmoothingEnabled = desktopScaleMode.value === 'fit'
+  // 适应窗口：等比缩放并居中；1:1：原始像素
+  const scale = desktopScaleMode.value === 'fit'
+    ? Math.min(cw / surface.width, ch / surface.height)
+    : dpr
+  const dw = surface.width * scale
+  const dh = surface.height * scale
+  const dx = (cw - dw) / 2
+  const dy = (ch - dh) / 2
+  ctx.drawImage(off, 0, 0, surface.width, surface.height, dx, dy, dw, dh)
+  viewMaps.set(id, { scale, dx, dy })
+}
+
+/** 帧 sink：解码后的画面交给渲染 */
+function sink(id: string) {
+  return (info: unknown, surface: DesktopSurface) => {
+    if (!surface.image) return
+    paint(id, surface)
+    if (info) {
+      // 尺寸变化后重画一次（此时画面缓冲已重建）
+      requestAnimationFrame(() => paint(id, surface))
+    }
+  }
+}
+
+/** 客户端坐标 → 远端像素 */
+function toRemote(id: string, ev: { clientX: number; clientY: number }): { x: number; y: number } {
+  const canvas = canvasEls.get(id)
+  const map = viewMaps.get(id)
+  if (!canvas || !map || map.scale <= 0) return { x: 0, y: 0 }
+  const rect = canvas.getBoundingClientRect()
+  const dpr = window.devicePixelRatio || 1
+  const px = (ev.clientX - rect.left) * dpr
+  const py = (ev.clientY - rect.top) * dpr
+  return {
+    x: Math.max(0, Math.min(65535, Math.round((px - map.dx) / map.scale))),
+    y: Math.max(0, Math.min(65535, Math.round((py - map.dy) / map.scale))),
+  }
+}
+
+/* ============================================================
+ *  输入
+ * ============================================================ */
+function onKeyDown(ev: KeyboardEvent) {
+  const id = activeId.value
+  if (!id) return
+  // 浏览器默认行为会吃掉这些键（Tab 切焦点、F5 刷新、⌘R 刷新等）
+  ev.preventDefault()
+  void sendDesktopInput(id, { type: 'key', key: ev.key, down: true })
+}
+
+function onKeyUp(ev: KeyboardEvent) {
+  const id = activeId.value
+  if (!id) return
+  ev.preventDefault()
+  void sendDesktopInput(id, { type: 'key', key: ev.key, down: false })
+}
+
+function onMouseMove(ev: MouseEvent) {
+  const id = activeId.value
+  if (!id) return
+  const { x, y } = toRemote(id, ev)
+  const buttons = buttonMasks.get(id) ?? 0
+  void sendDesktopInput(id, { type: 'pointer', x, y, buttons })
+}
+
+function onMouseDown(ev: MouseEvent) {
+  const id = activeId.value
+  if (!id) return
+  ev.preventDefault()
+  canvasEls.get(id)?.focus()
+  const { x, y } = toRemote(id, ev)
+  let mask = buttonMasks.get(id) ?? 0
+  if (ev.button === 0) mask |= 1
+  else if (ev.button === 1) mask |= 2
+  else if (ev.button === 2) mask |= 4
+  buttonMasks.set(id, mask)
+  void sendDesktopInput(id, { type: 'pointer', x, y, buttons: mask })
+}
+
+function onMouseUp(ev: MouseEvent) {
+  const id = activeId.value
+  if (!id) return
+  ev.preventDefault()
+  const { x, y } = toRemote(id, ev)
+  let mask = buttonMasks.get(id) ?? 0
+  if (ev.button === 0) mask &= ~1
+  else if (ev.button === 1) mask &= ~2
+  else if (ev.button === 2) mask &= ~4
+  buttonMasks.set(id, mask)
+  void sendDesktopInput(id, { type: 'pointer', x, y, buttons: mask })
+}
+
+function onWheel(ev: WheelEvent) {
+  const id = activeId.value
+  if (!id) return
+  ev.preventDefault()
+  const { x, y } = toRemote(id, ev)
+  void sendDesktopInput(id, {
+    type: 'wheel',
+    x,
+    y,
+    dx: ev.deltaX > 0 ? 1 : ev.deltaX < 0 ? -1 : 0,
+    dy: ev.deltaY > 0 ? 1 : ev.deltaY < 0 ? -1 : 0,
+  })
+}
+
+function onContextMenu(ev: MouseEvent) {
+  // 远端右键由鼠标事件带按钮位表达，本地菜单不弹
+  ev.preventDefault()
+}
+
+/* ============================================================
+ *  工具条
+ * ============================================================ */
+function toggleScale() {
+  desktopScaleMode.value = desktopScaleMode.value === 'fit' ? 'actual' : 'fit'
+  const id = activeId.value
+  if (!id) return
+  const s = surfaces.get(id)
+  if (s) paint(id, s)
+}
+
+async function toggleClipSync() {
+  clipSync.value = !clipSync.value
+  if (clipSync.value) {
+    // 打开同步：把远端剪贴板送回本地
+    const text = remoteClip.value
+    if (text) {
+      try {
+        const { writeText } = await import('@tauri-apps/plugin-clipboard-manager')
+        await writeText(text)
+        toast('已把远端剪贴板复制到本机', 'ok', 2000)
+      } catch {
+        toast('复制远端剪贴板失败', 'err', 2000)
+      }
+    }
+  }
+}
+
+/** 把本机剪贴板送到远端 */
+async function pushClipboard() {
+  const id = activeId.value
+  if (!id) return
+  try {
+    const { readText } = await import('@tauri-apps/plugin-clipboard-manager')
+    const text = await readText()
+    if (!text) return
+    await setRemoteClipboard(id, text)
+    toast('本机剪贴板已送到远端', 'ok', 2000)
+  } catch {
+    toast('读取本机剪贴板失败', 'err', 2000)
+  }
+}
+
+async function toggleFullscreen() {
+  const el = wrapEl.value
+  if (!el) return
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await el.requestFullscreen()
+  } catch {
+    toast('无法进入全屏', 'err', 2000)
+  }
+}
+
+/* ============================================================
+ *  生命周期
+ * ============================================================ */
+onMounted(() => {
+  // 面板为每个桌面会话登记 sink，并发起连接（与 TerminalPane 同职责）
+  for (const s of desktopSessions.value) {
+    attachDesktop(s.id, sink(s.id))
+    attachDesktopSession(s.id)
+  }
+  // 面板尺寸变化 → 重画（适应窗口模式）
+  resizeObs = new ResizeObserver(() => {
+    for (const s of desktopSessions.value) {
+      const surf = surfaces.get(s.id)
+      if (surf) paint(s.id, surf)
+    }
+  })
+  if (wrapEl.value) resizeObs.observe(wrapEl.value)
+})
+
+onUnmounted(() => {
+  resizeObs?.disconnect()
+  resizeObs = null
+  for (const s of desktopSessions.value) unattachDesktop(s.id)
+})
+
+// 新出现的桌面会话（后打开的主机）补登记 sink 并发起连接
+watch(desktopSessions, list => {
+  for (const s of list) {
+    attachDesktop(s.id, sink(s.id))
+    attachDesktopSession(s.id)
+  }
+})
+
+// 切换会话后，把当前画面补画一次（画布此前是隐藏的，尺寸为 0）
+watch(activeId, id => {
+  if (!id) return
+  requestAnimationFrame(() => {
+    const s = surfaces.get(id)
+    if (s) paint(id, s)
+    canvasEls.get(id)?.focus()
+  })
+})
+
+/** 关闭会话：断开后端并清理本地状态 */
+async function closeSession(id: string) {
+  await closeDesktop(id)
+  clearDesktop(id)
+}
+</script>
+
+<template>
+  <div ref="wrapEl" class="desktop-wrap" :class="{ 'has-sessions': desktopSessions.length > 0 }">
+    <!-- 工具条：浮在画面上方，不遮挡远端自身面板（贴顶排布） -->
+    <div v-if="activeId" class="dt-tools">
+      <span class="dt-proto">{{ activeInfo?.protocol ?? '桌面' }}</span>
+      <span class="dt-size">{{ activeSize.width }}×{{ activeSize.height }}</span>
+      <span v-if="activeInfo && !activeInfo.encrypted" class="dt-warn" title="该连接未加密，建议改用 SSH 隧道">
+        未加密
+      </span>
+      <button :title="desktopScaleMode === 'fit' ? '切换为 1:1' : '切换为适应窗口'" @click="toggleScale">
+        {{ desktopScaleMode === 'fit' ? '适应' : '1:1' }}
+      </button>
+      <button title="全屏" @click="toggleFullscreen">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+        </svg>
+      </button>
+      <button :class="{ on: clipSync }" title="把远端剪贴板复制到本机" @click="toggleClipSync">剪贴板</button>
+      <button title="把本机剪贴板送到远端" @click="pushClipboard">送出</button>
+      <button class="danger" title="断开连接" @click="closeSession(activeId)">断开</button>
+    </div>
+
+    <!-- 画面：每会话一个画布，v-show 保持实例存活 -->
+    <div class="dt-stage">
+      <canvas
+        v-for="s in desktopSessions"
+        :key="s.id"
+        v-show="s.id === activeSessionId"
+        :ref="el => setCanvasEl(s.id, el as Element | null)"
+        class="dt-canvas"
+        tabindex="0"
+        @keydown="onKeyDown"
+        @keyup="onKeyUp"
+        @mousemove="onMouseMove"
+        @mousedown="onMouseDown"
+        @mouseup="onMouseUp"
+        @wheel="onWheel"
+        @contextmenu="onContextMenu"
+      ></canvas>
+      <div v-if="!desktopSessions.length" class="dt-empty">
+        <p class="dt-empty-title">没有远程桌面会话</p>
+        <p class="dt-empty-hint">在主机列表里新建一台 VNC / RDP 主机即可。</p>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.desktop-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #0f1115;
+}
+
+.dt-tools {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(20, 24, 32, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #d8dee9;
+  font-size: 12px;
+}
+
+.dt-tools button {
+  height: 22px;
+  padding: 0 8px;
+  white-space: nowrap;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dt-tools button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.dt-tools button.on {
+  border-color: #2f9e6e;
+  color: #7ee2ac;
+}
+
+.dt-tools button.danger:hover {
+  border-color: #d9534f;
+  color: #ff9d9a;
+}
+
+.dt-proto {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dt-size {
+  color: #9aa4b2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.dt-warn {
+  color: #e6b422;
+  white-space: nowrap;
+}
+
+.dt-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.dt-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  outline: none;
+  cursor: crosshair;
+}
+
+.dt-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #9aa4b2;
+}
+
+.dt-empty-title {
+  margin: 0;
+  font-size: 14px;
+  color: #d8dee9;
+}
+
+.dt-empty-hint {
+  margin: 0;
+  font-size: 12px;
+}
+</style>

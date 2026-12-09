@@ -77,6 +77,7 @@ function storedToHost(s: StoredHost): Host {
   const extra = (s.extra ?? {}) as Record<string, unknown>
   return {
     id: s.id,
+    connType: s.connType,
     user: s.user,
     ip: s.ip,
     port: s.port,
@@ -119,7 +120,7 @@ function hostToStored(h: Host, connType: string): StoredHost {
   if (h.testTimeout !== undefined) extra.testTimeout = h.testTimeout
   return {
     id: h.id,
-    connType,
+    connType: h.connType ?? connType,
     user: h.user,
     ip: h.ip,
     port: h.port,

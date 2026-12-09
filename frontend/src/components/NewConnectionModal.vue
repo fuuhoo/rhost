@@ -20,7 +20,7 @@ import type { HostColor, TunnelRule, TunnelType } from '../types'
 /* =========================================================
    类型与表单定义（数据驱动）
    ========================================================= */
-type ConnType = 'ssh' | 'sftp' | 'local' | 'serial' | 'docker' | 'telnet'
+type ConnType = 'ssh' | 'sftp' | 'local' | 'serial' | 'docker' | 'telnet' | 'vnc' | 'rdp'
 type Values = Record<string, string>
 
 interface FieldOption { v: string; t: string }
@@ -61,6 +61,8 @@ const ICONS: Record<string, string> = {
   telnet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 010 18 15 15 0 010-18z"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   sftp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 9.5v5M10 12.5l2 2 2-2"/></svg>',
+  vnc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+  rdp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M6 9h5M6 13h9"/></svg>',
 }
 
 const TYPES: { v: ConnType; t: string; icon: string; sub: string }[] = [
@@ -70,7 +72,16 @@ const TYPES: { v: ConnType; t: string; icon: string; sub: string }[] = [
   { v: 'serial', t: '串口', icon: 'serial', sub: '串口设备连接' },
   { v: 'docker', t: 'Docker', icon: 'docker', sub: 'Docker 容器终端' },
   { v: 'telnet', t: 'Telnet', icon: 'telnet', sub: 'Telnet 网络设备连接' },
+  { v: 'vnc', t: 'VNC', icon: 'vnc', sub: 'VNC · 远程图形桌面' },
+  { v: 'rdp', t: 'RDP', icon: 'rdp', sub: 'RDP · Windows 远程桌面' },
 ]
+
+/** 各连接类型的默认端口 */
+function defaultPortFor(connType: string): number {
+  if (connType === 'vnc') return 5900
+  if (connType === 'rdp') return 3389
+  return 22
+}
 
 /** 分组下拉里的哨兵项：选中即打开新建分组弹窗，本身不作为分组值保存 */
 const GROUP_SENTINEL = '+ 新建分组…'/** 分组下拉选项：真实分组（含由主机引入的未登记分组）+ 新建哨兵 */
@@ -110,6 +121,78 @@ const TNL_UI: Record<TunnelType, { bind: string; target: string; desc: string }>
 const tunnelRules = ref<TunnelRule[]>([])
 
 const FORMS: Record<ConnType, { cards: CardDef[] }> = {
+  vnc: {
+    cards: [
+      {
+        id: 'basic', title: '基本信息', icon: 'info',
+        desc: '设置连接的显示名称、分组、目标主机和颜色标签。',
+        summary: v => [v.name, v.host && (v.host + (v.port && v.port !== '5900' ? ':' + v.port : ''))]
+          .filter(Boolean).join(' · '),
+        fields: [
+          { label: '名称', name: 'name', span: 1, placeholder: '留空自动生成' },
+          { label: '分组', name: 'group', span: 1, type: 'select', get options() { return groupOpts.value } },
+          { label: '主机地址', name: 'host', span: 2, required: true, placeholder: '192.168.1.10 或 example.com' },
+          { label: '端口', name: 'port', span: 1, required: true, value: '5900', type: 'number' },
+          { label: '用户名', name: 'user', span: 1, placeholder: '可留空', hint: '多数 VNC 服务端不需要账号' },
+          { label: '标签', name: 'tags', span: 2, type: 'tags', placeholder: '输入标签后回车，如：内网' },
+        ],
+      },
+      {
+        id: 'auth', title: '口令与传输', icon: 'lock',
+        desc: 'VNC 传统认证为 DES 加密、口令最多 8 位，且画面本身不加密——建议给该主机配一条跳板路由，经 SSH 隧道连接。',
+        summary: v => v.password ? '已设口令' : '无口令',
+        fields: [
+          { label: 'VNC 口令', name: 'password', span: 2, type: 'password', placeholder: '留空表示服务端不校验口令' },
+        ],
+      },
+      {
+        id: 'network', title: '网络与跳板', icon: 'globe',
+        desc: '桌面服务器常在内网：配一条跳板路由即可经跳板机连接（流量走 SSH 通道，不再裸奔）。',
+        summary: v => v.jumpHost ? '经跳板机' : '直连',
+        fields: [
+          { label: '跳板机', name: 'jumpHost', span: 2, type: 'selectSearch', value: '',
+            get options() { return jumpHostOpts.value },
+            hint: '经所选跳板机连接；跳板机本身还可再配跳板，形成多级链' },
+        ],
+      },
+    ],
+  },
+  rdp: {
+    cards: [
+      {
+        id: 'basic', title: '基本信息', icon: 'info',
+        desc: '设置连接的显示名称、分组、目标主机和颜色标签。',
+        summary: v => [v.name, v.host && (v.host + (v.port && v.port !== '3389' ? ':' + v.port : ''))]
+          .filter(Boolean).join(' · '),
+        fields: [
+          { label: '名称', name: 'name', span: 1, placeholder: '留空自动生成' },
+          { label: '分组', name: 'group', span: 1, type: 'select', get options() { return groupOpts.value } },
+          { label: '主机地址', name: 'host', span: 2, required: true, placeholder: '192.168.1.10 或 example.com' },
+          { label: '端口', name: 'port', span: 1, required: true, value: '3389', type: 'number' },
+          { label: '用户名', name: 'user', span: 1, required: true, placeholder: 'administrator', hint: 'RDP 需要 Windows 账号' },
+          { label: '标签', name: 'tags', span: 2, type: 'tags', placeholder: '输入标签后回车，如：内网' },
+        ],
+      },
+      {
+        id: 'auth', title: '口令', icon: 'lock',
+        desc: 'RDP 需要 Windows 账号口令；NLA 由服务端协商，证书暂不校验（界面会提示）。',
+        summary: v => v.password ? '已设口令' : '未设口令',
+        fields: [
+          { label: '登录口令', name: 'password', span: 2, type: 'password', placeholder: 'Windows 账号口令' },
+        ],
+      },
+      {
+        id: 'network', title: '网络与跳板', icon: 'globe',
+        desc: '桌面服务器常在内网：配一条跳板路由即可经跳板机连接（流量走 SSH 通道，不再裸奔）。',
+        summary: v => v.jumpHost ? '经跳板机' : '直连',
+        fields: [
+          { label: '跳板机', name: 'jumpHost', span: 2, type: 'selectSearch', value: '',
+            get options() { return jumpHostOpts.value },
+            hint: '经所选跳板机连接；跳板机本身还可再配跳板，形成多级链' },
+        ],
+      },
+    ],
+  },
   ssh: {
     cards: [
       {
@@ -585,7 +668,9 @@ async function openNewConn() {
   saving.value = false
   if (h) {
     // 编辑态：当前持久化的主机只有 SSH / SFTP 两种
-    const type: ConnType = h.os === 'SFTP 主机' ? 'sftp' : 'ssh'
+    const type: ConnType = h.connType === 'vnc' ? 'vnc'
+      : h.connType === 'rdp' ? 'rdp'
+      : h.os === 'SFTP 主机' ? 'sftp' : 'ssh'
     currentType.value = type
     currentCardId.value = FORMS[type].cards[0].id
     const d = formData[type]
@@ -1295,7 +1380,9 @@ async function save() {
   const tagList = (v.tags || '').split(',').map(t => t.trim()).filter(Boolean)
   const tagVal = tagList.length ? tagList.join(',') : (currentType.value === 'sftp' ? 'SFTP' : '新建')
   const connType = currentType.value
-  const hasPassword = v.auth === 'password' && !!v.password
+  // 远程桌面（VNC / RDP）没有「认证方式」分段：口令字段即密码
+  const isDesktopType = connType === 'vnc' || connType === 'rdp'
+  const hasPassword = (v.auth === 'password' || isDesktopType) && !!v.password
   const tunnelsVal = tunnelRules.value.length ? tunnelRules.value.map(t => ({ ...t })) : undefined
   // 保活间隔：非法输入回落 0（禁用）前的兜底——表单 number 输入正常只会给数字串
   const keepaliveVal = Math.max(0, parseInt(v.keepalive, 10) || 0)
@@ -1320,7 +1407,7 @@ async function save() {
       id: v.name,
       user: v.user,
       ip: v.host,
-      port: parseInt(v.port, 10) || 22,
+      port: parseInt(v.port, 10) || defaultPortFor(connType),
       label,
       tag: tagVal,
       group: v.group || GROUP_FALLBACK,
@@ -1331,7 +1418,7 @@ async function save() {
       testTimeout: testTimeoutVal,
       // 密码仅暂存内存（hostToStored 不会写入 JSON），供本次会话连接直接使用；
       // 同时异步写入系统钥匙串，供下次启动读取
-      password: v.auth === 'password' ? v.password : undefined,
+      password: isDesktopType ? v.password : (v.auth === 'password' ? v.password : undefined),
     }, connType)
     if (updated) {
       rehostSession(oldId, updated)
@@ -1344,14 +1431,16 @@ async function save() {
     return
   }
 
-  if (currentType.value === 'ssh' || currentType.value === 'sftp') {
+  if (currentType.value === 'ssh' || currentType.value === 'sftp' || isDesktopType) {
     const isSftp = currentType.value === 'sftp'
     const newHost = {
       id: v.name,
       user: v.user,
       ip: v.host,
-      port: parseInt(v.port, 10) || 22,
-      os: isSftp ? 'SFTP 主机' : 'Linux (未知发行版)',
+      port: parseInt(v.port, 10) || defaultPortFor(connType),
+      os: isSftp ? 'SFTP 主机'
+        : isDesktopType ? `${connType.toUpperCase()} 主机`
+        : 'Linux (未知发行版)',
       color: (isSftp ? 'cyan' : 'green') as HostColor,
       label,
       tag: tagVal,
@@ -1367,7 +1456,7 @@ async function save() {
       connectTimeout: connectTimeoutVal,
       testTimeout: testTimeoutVal,
       // 密码仅暂存内存（不入 JSON），首次连接直接使用免弹框；钥匙串持久化由 persistPassword 完成
-      password: v.auth === 'password' ? v.password : undefined,
+      password: isDesktopType ? v.password : (v.auth === 'password' ? v.password : undefined),
     }
     await addHost(newHost, connType)
     await persistPassword(newHost.id)

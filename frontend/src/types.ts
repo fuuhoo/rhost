@@ -61,6 +61,8 @@ export interface TunnelStatus {
 
 export interface Host {
   id: string
+  /** 连接类型：`ssh` / `vnc` / `rdp`（远程桌面走画布渲染，不开 PTY） */
+  connType?: string
   user: string
   ip: string
   port: number

@@ -21,6 +21,7 @@ import { clampBgImgBlur, clampBgImgOpacity, resolveTerminalFontFamily, savedSett
 import { resolveTermBgImage } from '../../lib/termThemes'
 import {
   activeReconnectAttempt, activeSession, activeSessionId, appView, attachTerminal,
+  terminalSessions,
   autoReconnectDelayMs, clearRecentConnections, detachTerminal, disconnectSession, isBlankSession,
   openSession, recentConnections, reconnectBackend,
   reconnectTick, resizeTerminal, sendInput, sessions,
@@ -1100,7 +1101,7 @@ function dotClass(status: HostStatus) {
       <!-- 背景图片图层：铺在 .term-stage 的背景色之上、xterm 实例之下（见 style.css） -->
       <div v-if="bgImageOn" class="term-bgimg" aria-hidden="true"></div>
       <div
-        v-for="s in sessions"
+        v-for="s in terminalSessions"
         :key="s.id"
         v-show="s.id === activeSessionId"
         :ref="el => setTermEl(s.id, el as Element | null)"

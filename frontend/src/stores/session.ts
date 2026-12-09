@@ -3,6 +3,10 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 import type { Host } from '../types'
 import { hosts, setHostOs } from './hosts'
 import { resolveJumpChain, type JumpChainHop } from './jumps'
+import {
+  applyDesktopClipboard, applyDesktopFrame, applyDesktopInfo, backendIds, clearDesktop,
+  FRAME_DESKTOP, FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_INFO,
+} from './desktop'
 import { savedSettings, termPalette } from './settings'
 import { hexToSgr, type TermPalette } from '../lib/termThemes'
 import { clearSessionTunnels, handleTunnelFrame, restoreOnReconnect, startSavedOnConnect, tunnelSnapshots } from './tunnels'
@@ -35,10 +39,17 @@ export interface Session {
   alias: string
 }
 
+/** 是否远程桌面会话（VNC / RDP）：渲染器不同（画布而非 xterm），连接命令也不同 */
+export function isDesktopSession(s: Session): boolean {
+  return s.host.connType === 'vnc' || s.host.connType === 'rdp'
+}
+
 export const appView = ref<AppView>('home')
 /** 快速连接弹窗（标签栏「+」入口）：浮在工作台之上，选完即关，不占用页签 */
 export const showQuickConnect = ref(false)
 export const sessions = ref<Session[]>([])
+/** 终端会话（SSH）：由 TerminalPane 渲染 xterm；桌面会话由 DesktopPane 渲染画布 */
+export const terminalSessions = computed(() => sessions.value.filter(s => !isDesktopSession(s)))
 export const activeSessionId = ref<string | null>(null)
 
 export const activeSession = computed(
@@ -567,6 +578,19 @@ function handleFrame(id: string, frame: Uint8Array) {
     deliver(id, payload)
     return
   }
+  // 远程桌面帧：画面更新 / 会话信息 / 远端剪贴板
+  if (type === FRAME_DESKTOP) {
+    applyDesktopFrame(id, payload)
+    return
+  }
+  if (type === FRAME_DESKTOP_INFO) {
+    applyDesktopInfo(id, payload)
+    return
+  }
+  if (type === FRAME_DESKTOP_CLIPBOARD) {
+    applyDesktopClipboard(id, payload)
+    return
+  }
   if (type === FRAME_MOTD) {
     // MOTD 首帧：本地渲染后写入终端（此时 PTY 数据尚未到达，严格先于 PS1）
     const bytes = renderMotd(payload)
@@ -858,6 +882,11 @@ async function connectBackend(
   trustFp?: string,
   trustPersist = true,
 ) {
+  // 远程桌面（VNC / RDP）走另一条通路：命令与帧类型都不同
+  if (isDesktopSession(s)) {
+    await connectDesktopBackend(s)
+    return
+  }
   if (!isTauri) {
     deliver(s.id, textEncoder.encode('\x1b[33m[dev] 浏览器模式无 Tauri 后端，无法建立 SSH 连接\x1b[0m\r\n'))
     setSessionState(s.id, 'offline')
@@ -1040,6 +1069,83 @@ async function connectBackend(
 }
 
 /**
+ * 远程桌面连接：命令 connect_desktop，帧走 0x0B/0x0C/0x0D。
+ *
+ * 传输方式：目标主机若配了跳板路由则经跳板（viaJump），否则直连（direct）。
+ * 凭据沿用钥匙串/弹框那一条路（与 SSH 密码同源）。
+ */
+async function connectDesktopBackend(s: Session) {
+  if (!isTauri) {
+    setSessionState(s.id, 'offline')
+    return
+  }
+  const gen = (connectGen.get(s.id) ?? 0) + 1
+  connectGen.set(s.id, gen)
+  setSessionState(s.id, 'connecting')
+
+  const channel = new Channel<number[] | ArrayBuffer | Uint8Array>()
+  channel.onmessage = raw => {
+    if (gen !== connectGen.get(s.id)) return
+    handleFrame(s.id, toU8(raw))
+  }
+
+  try {
+    // 跳板链：有路由则经跳板连接桌面（凭据随每一跳收集）
+    let jumpChain: JumpSpecPayload[] = []
+    try {
+      const hops = await resolveJumpChain(s.host.id)
+      jumpChain = await buildJumpChain(hops)
+    } catch (e) {
+      const msg = String(e)
+      if (msg.startsWith('JUMP_CHAIN_INVALID')) {
+        s.disconnectReason = '跳板路由已失效，请先修复路由'
+        s.retryAt = null
+        setSessionState(s.id, 'offline')
+        toast('跳板路由已失效，请先修复路由', 'err', 3600)
+        return
+      }
+      throw e
+    }
+
+    const password = await resolvePassword(s.host)
+    const res = await invoke<{ backendId: string; protocol: string; encrypted: boolean; name: string }>(
+      'connect_desktop',
+      {
+        payload: {
+          protocol: s.host.connType,
+          host: s.host.ip,
+          port: s.host.port,
+          username: s.host.user,
+          password,
+          transportMode: jumpChain.length ? 'viaJump' : 'direct',
+          jumpChain,
+        },
+        channel,
+      },
+    )
+    if (gen !== connectGen.get(s.id)) {
+      void invoke('desktop_disconnect', { backendId: res.backendId }).catch(() => {})
+      return
+    }
+    backendIds.set(s.id, res.backendId)
+    s.backendId = res.backendId
+    reconnectAttemptMap.delete(s.id)
+    manualClosed.delete(s.id)
+    s.disconnectReason = ''
+    s.retryAt = null
+    setSessionState(s.id, 'online')
+    addRecentConnection(s)
+  } catch (e) {
+    if (gen !== connectGen.get(s.id)) return
+    const msg = String(e)
+    s.disconnectReason = `连接失败：${msg}`
+    s.retryAt = null
+    setSessionState(s.id, 'offline')
+    if (reconnectAttemptMap.has(s.id)) scheduleAutoReconnect(s.id)
+  }
+}
+
+/**
  * TerminalPane 在 xterm 实例就绪后调用：
  * 注册写入回调、记录 PTY 尺寸，并在会话尚未连接时发起后端连接
  */
@@ -1058,6 +1164,17 @@ export function attachTerminal(id: string, sink: TermSink, cols: number, rows: n
   // openSession 双击主机转正后再连
   if (s && !s.backendId && s.state !== 'online' && s.host.external !== 'sftp' && !isBlankSession(s)) {
     void connectBackend(s, cols, rows)
+  }
+}
+
+/**
+ * DesktopPane 在画布就绪后调用：登记渲染 sink，并在会话尚未连接时发起连接
+ * （与 attachTerminal 同职责，只是命令与渲染器不同）
+ */
+export function attachDesktopSession(id: string) {
+  const s = sessions.value.find(x => x.id === id)
+  if (s && !s.backendId && s.state !== 'online' && !isBlankSession(s)) {
+    void connectBackend(s, 80, 24)
   }
 }
 
@@ -1667,10 +1784,21 @@ export async function disconnectSession(id: string): Promise<boolean> {
     const backendId = s.backendId
     s.backendId = undefined // 立即置空：断开的转发循环残留的 EXIT 帧不会重复处理
     forgetSudo(backendId)
-    try {
-      await invoke('disconnect_session', { sessionId: backendId })
-    } catch (e) {
-      console.warn('disconnect_session 失败:', e)
+    if (isDesktopSession(s)) {
+      // 远程桌面会话：断开桌面后端并清掉本地画面状态
+      backendIds.delete(id)
+      clearDesktop(id)
+      try {
+        await invoke('desktop_disconnect', { backendId })
+      } catch (e) {
+        console.warn('desktop_disconnect 失败:', e)
+      }
+    } else {
+      try {
+        await invoke('disconnect_session', { sessionId: backendId })
+      } catch (e) {
+        console.warn('disconnect_session 失败:', e)
+      }
     }
   }
   s.retryAt = null
