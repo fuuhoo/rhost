@@ -49,6 +49,8 @@ pub const APP_CONFIG_WRITE_REJECTED: &str = "app.config.write_rejected";
 pub const SSH_CONNECT_START: &str = "ssh.connect.start";
 pub const SSH_CONNECT_TCP: &str = "ssh.connect.tcp";
 pub const SSH_CONNECT_TCP_FAILED: &str = "ssh.connect.tcp_failed";
+/// 跳板链：正在经第 N 跳连接（payload 含 index/host/port/user/via_shell）
+pub const SSH_JUMP_HOP: &str = "ssh.jump.hop";
 pub const SSH_HANDSHAKE_START: &str = "ssh.handshake.start";
 pub const SSH_HANDSHAKE_COMPLETE: &str = "ssh.handshake.complete";
 pub const SSH_HANDSHAKE_FAILED: &str = "ssh.handshake.failed";
@@ -289,6 +291,7 @@ mod tests {
             SSH_CONNECT_START,
             SSH_CONNECT_TCP,
             SSH_CONNECT_TCP_FAILED,
+            SSH_JUMP_HOP,
             SSH_HANDSHAKE_START,
             SSH_HANDSHAKE_COMPLETE,
             SSH_HANDSHAKE_FAILED,

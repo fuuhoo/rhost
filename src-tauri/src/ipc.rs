@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 
-use crate::ssh::session::connect_and_auth;
+use crate::ssh::session::connect_via_jumps;
 use crate::ssh::sftp::{TransferPolicy, TransferProgress};
-use crate::ssh::{AuthMethod, HostKeyCheck, HostKeyPolicy, SessionConfig, SessionManager};
+use crate::ssh::{AuthMethod, HostKeyCheck, HostKeyPolicy, JumpSpec, SessionConfig, SessionManager};
 use crate::store::{self, StoredHost};
 
 use russh::Disconnect;
@@ -133,6 +133,61 @@ pub struct ConnectPayload {
     /// `sftp://` 链接：只开 SFTP 子系统通道，不申请 PTY（隐含 single_channel）
     #[serde(default)]
     pub sftp_only: bool,
+    /// 跳板链（由近及远）：第 0 跳是离目标最近的那台跳板机。
+    /// 空 = 直连目标。每跳各自带凭据与主机密钥确认信息
+    #[serde(default)]
+    pub jump_chain: Vec<JumpSpecPayload>,
+}
+
+/// 跳板链上的一跳（前端按由近及远给出）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpSpecPayload {
+    /// 跳板机地址
+    pub host: String,
+    /// 跳板机端口
+    pub port: u16,
+    /// 跳板机账号
+    pub username: String,
+    /// 密码认证凭据（与 key_path 二选一）
+    #[serde(default)]
+    pub password: Option<String>,
+    /// 公钥认证：私钥路径（提供时忽略 password）
+    #[serde(default)]
+    pub key_path: Option<String>,
+    /// 公钥认证：私钥口令（无口令可缺省）
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    /// 该跳的主机密钥已被用户确认（TOFU 二阶段重试时为 true）
+    #[serde(default)]
+    pub trust_host_key: bool,
+    /// 该跳用户确认的指纹
+    #[serde(default)]
+    pub trust_fingerprint: Option<String>,
+    /// 该跳确认后是否写入 known_hosts
+    #[serde(default = "default_true")]
+    pub trust_host_key_persist: bool,
+    /// shell 中继：跳板机只给 shell（要先切账号）时用终端字节流中继
+    #[serde(default)]
+    pub via_shell: bool,
+    /// 中继前在跳板机上敲入的命令（如切换账号），一行
+    #[serde(default)]
+    pub relay_prelude: String,
+    /// 中继程序：把标准输入输出接到下一跳，默认 `nc %h %p`
+    #[serde(default)]
+    pub relay_command: String,
+}
+
+impl JumpSpecPayload {
+    fn into_auth(&self) -> AuthMethod {
+        match &self.key_path {
+            Some(path) if !path.is_empty() => AuthMethod::Key {
+                path: path.clone(),
+                passphrase: self.passphrase.clone().unwrap_or_default(),
+            },
+            _ => AuthMethod::Password(self.password.clone().unwrap_or_default()),
+        }
+    }
 }
 
 /// 保活间隔解析：未指定 → 缺省 30s（保持现行行为）；0 → 禁用；其余 → 指定秒数
@@ -194,26 +249,76 @@ fn validate_trust_fingerprint(fp: &str) -> Result<(), String> {
 /// 两条连接命令统一的主机密钥策略构造：lookup → `HostKeyPolicy::Verify`。
 /// 读失败按无记录处理（fail-closed，走首连确认）。
 fn host_key_policy(app: &AppHandle, payload: &ConnectPayload) -> Result<HostKeyPolicy, String> {
+    host_key_policy_for(
+        app,
+        &payload.host,
+        payload.port,
+        payload.trust_host_key,
+        payload.trust_fingerprint.as_deref(),
+        payload.trust_host_key_persist,
+    )
+}
+
+/// 构造某一台主机（目标或某一跳）的主机密钥校验策略。
+///
+/// 跳板链上每一跳都独立走这套逻辑：跳板机的主机密钥与目标机一样必须校验，
+/// 只校验目标等于把整条链的信任都押在最后一跳上。
+fn host_key_policy_for(
+    app: &AppHandle,
+    host: &str,
+    port: u16,
+    trust: bool,
+    trust_fingerprint: Option<&str>,
+    persist: bool,
+) -> Result<HostKeyPolicy, String> {
     let path = crate::known_hosts::path(app)?;
     // trust_fingerprint 是不可信输入：格式非法直接返回参数错误
-    let trust_fp = match payload.trust_fingerprint.as_deref() {
+    let trust_fp = match trust_fingerprint {
         Some(fp) => {
             validate_trust_fingerprint(fp)?;
             Some(fp.to_string())
         }
         None => None,
     };
-    let stored = crate::known_hosts::lookup(&path, &payload.host, payload.port)
-        .map(|e| (e.algo, e.fingerprint));
+    let stored = crate::known_hosts::lookup(&path, host, port).map(|e| (e.algo, e.fingerprint));
     Ok(HostKeyPolicy::Verify(HostKeyCheck {
-        host: payload.host.clone(),
-        port: payload.port,
+        host: host.to_string(),
+        port,
         stored,
-        trust: payload.trust_host_key,
+        trust,
         trust_fp,
-        persist: payload.trust_host_key_persist,
+        persist,
         path,
     }))
+}
+
+/// 把前端给的跳板链载荷转成后端的跳板规格（每跳独立的主机密钥策略）
+fn build_jump_chain(
+    app: &AppHandle,
+    hops: &[JumpSpecPayload],
+) -> Result<Vec<JumpSpec>, String> {
+    let mut out = Vec::with_capacity(hops.len());
+    for hop in hops {
+        let host_key = host_key_policy_for(
+            app,
+            &hop.host,
+            hop.port,
+            hop.trust_host_key,
+            hop.trust_fingerprint.as_deref(),
+            hop.trust_host_key_persist,
+        )?;
+        out.push(JumpSpec {
+            host: hop.host.clone(),
+            port: hop.port,
+            username: hop.username.clone(),
+            auth: hop.into_auth(),
+            host_key,
+            via_shell: hop.via_shell,
+            relay_prelude: hop.relay_prelude.clone(),
+            relay_command: hop.relay_command.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// 连接成功返回：会话 ID（提示符注入由后端在 PTY 开启后自动完成，无需前端参与）
@@ -243,6 +348,8 @@ pub async fn connect_ssh(
     let auth = payload.into_auth();
     // sftp-only 必然单通道；通道的实际取舍在 session 层（开通道的那一层）落实
     let single_channel = payload.single_channel || payload.sftp_only;
+    // 跳板链：每跳独立构造主机密钥策略（读/写 known_hosts 需 AppHandle）
+    let jump_chain = build_jump_chain(&app, &payload.jump_chain)?;
     let cfg = SessionConfig {
         host: payload.host,
         port: payload.port,
@@ -259,6 +366,7 @@ pub async fn connect_ssh(
         host_key,
         single_channel,
         sftp_only: payload.sftp_only,
+        jump_chain,
     };
     let (session_id, mut frame_rx) = manager.create(cfg).await.map_err(|e| {
         // 主机密钥协议错误（HOSTKEY_*:）原样透传：payload `algo|fp` 需被前端
@@ -806,6 +914,8 @@ pub async fn test_ssh_connection(
     slow_span!("test_ssh_connection");
     let host_key = host_key_policy(&app, &payload)?;
     let auth = payload.into_auth();
+    // 跳板链：测试连接走与正式连接完全相同的链路，认证行为一致
+    let jump_chain = build_jump_chain(&app, &payload.jump_chain)?;
     let cfg = SessionConfig {
         host: payload.host,
         port: payload.port,
@@ -826,6 +936,7 @@ pub async fn test_ssh_connection(
         // 测试连接只握手与认证，不开任何通道
         single_channel: true,
         sftp_only: false,
+        jump_chain,
     };
 
     let start = Instant::now();
@@ -833,15 +944,19 @@ pub async fn test_ssh_connection(
     // sid 用固定值便于排障时过滤测试连接日志。
     // -R 回调共享件给默认值：registry 为空表、闸门不参与，测试连接不做转发
     let algo = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let test_fut = connect_and_auth(
-        &cfg,
-        algo,
-        "test",
-        Default::default(),
-        std::sync::Arc::new(tokio::sync::Semaphore::new(
-            crate::ssh::tunnel::MAX_CONN_GLOBAL,
-        )),
-    );
+    let test_fut = async {
+        connect_via_jumps(
+            &cfg,
+            algo,
+            "test",
+            Default::default(),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::ssh::tunnel::MAX_CONN_GLOBAL,
+            )),
+        )
+        .await
+        .map(|(handle, _jumps)| handle)
+    };
     // 测试超时：表单字段解析（缺省 30s，0 = 不限制）；None 时不限时
     let handle = match resolve_connect_timeout(payload.test_timeout_secs) {
         Some(d) => tokio::time::timeout(d, test_fut)
@@ -857,6 +972,92 @@ pub async fn test_ssh_connection(
         .disconnect(Disconnect::ByApplication, "test connection ok", "")
         .await;
     Ok(TestResult { latency_ms })
+}
+
+/* =========================================================
+ *  跳板路由（目标主机 → 跳板主机）
+ * ========================================================= */
+
+/// 跳板链上的一跳（前端据此取该跳的凭据，再组装 connect_ssh 的 jump_chain）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpChainHop {
+    /// 跳板主机 id（前端用它去钥匙串取密码）
+    pub host_id: String,
+    /// 跳板机地址
+    pub host: String,
+    /// 跳板机端口
+    pub port: u16,
+    /// 跳板机账号
+    pub username: String,
+    /// 跳板机的私钥路径（公钥认证时用）
+    pub key_path: Option<String>,
+    /// shell 中继模式
+    pub via_shell: bool,
+    /// 中继前敲入的命令
+    pub relay_prelude: String,
+    /// 中继程序
+    pub relay_command: String,
+}
+
+/// 解析目标主机的跳板链（由近及远）。
+///
+/// 空数组 = 直连目标。断链（成环、跳板主机已删）返回错误文本，
+/// 前端据此提示「跳板路由已失效」。
+#[tauri::command]
+pub async fn resolve_jump_chain(
+    app: AppHandle,
+    target_id: String,
+) -> Result<Vec<JumpChainHop>, String> {
+    slow_span!("resolve_jump_chain");
+    let routes = crate::jump::load_jump_routes(&app)?;
+    let hosts = store::load_hosts(&app)?;
+    let mut map = std::collections::HashMap::new();
+    for host in hosts {
+        map.insert(host.id.clone(), host);
+    }
+    let chain = crate::jump::resolve_chain(&routes, &map, &target_id)
+        .map_err(|e| format!("JUMP_CHAIN_INVALID: {e}"))?;
+    Ok(chain
+        .into_iter()
+        .map(|hop| {
+            let key_path = map.get(&hop.host_id).and_then(|h| h.key_path.clone());
+            JumpChainHop {
+                host_id: hop.host_id,
+                host: hop.address,
+                port: hop.port,
+                username: hop.user,
+                key_path,
+                via_shell: hop.via_shell,
+                relay_prelude: hop.relay_prelude,
+                relay_command: hop.relay_command,
+            }
+        })
+        .collect())
+}
+
+/// 读取全部跳板路由
+#[tauri::command]
+pub async fn load_jump_routes(app: AppHandle) -> Result<Vec<crate::jump::StoredJumpRoute>, String> {
+    slow_span!("load_jump_routes");
+    crate::jump::load_jump_routes(&app)
+}
+
+/// 保存单条跳板路由（新增或更新，按 id 去重）。启停通过 `stopped` 字段表达。
+#[tauri::command]
+pub async fn save_jump_route(
+    app: AppHandle,
+    route: crate::jump::StoredJumpRoute,
+) -> Result<(), String> {
+    slow_span!("save_jump_route");
+    crate::jump::upsert_jump_route(&app, route)
+}
+
+/// 删除单条跳板路由
+#[tauri::command]
+pub async fn delete_jump_route(app: AppHandle, id: String) -> Result<(), String> {
+    slow_span!("delete_jump_route");
+    crate::jump::delete_jump_route(&app, &id)
 }
 
 /* =========================================================
@@ -897,6 +1098,8 @@ pub async fn delete_connection(
         let _guard = state.0.lock().await;
         store::delete_host(&app, &id)?;
     }
+    // 引用该主机的跳板路由一并清理：路由指向的主机没了，路由就是死链
+    let _ = crate::jump::remove_routes_for_hosts(&app, &[id.clone()]);
     store::delete_password(&app, &id)
 }
 

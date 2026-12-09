@@ -22,6 +22,8 @@ use bytes::BytesMut;
 use log::{debug, warn};
 use russh::client;
 use russh::{ChannelMsg, Disconnect};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
@@ -918,6 +920,10 @@ pub struct SshSession {
     /// `sftp://` 外部连接：本会话没有 PTY，那条唯一通道就是 SFTP 子系统。
     /// 据此放行 SFTP（否则会被 single_channel 误拦）、并让 PTY 相关调用静默空转
     sftp_only: bool,
+    /// 跳板链中间跳板的已认证 handle：必须与本会话同生共死——
+    /// 它们承载着到下一跳/目标的通道，句柄被释放则通道断开，
+    /// 会话表现为「终端还在、但已连不上目标」
+    jump_handles: Vec<Arc<Mutex<client::Handle<ClientHandler>>>>,
 }
 
 /// 用户键入 → 远端 shell 的行编辑缓冲区可能残留半截命令，禁止注入命令。
@@ -950,37 +956,12 @@ fn expand_tilde(path: &str) -> String {
 /// 日志按 §4.2 分阶段产出：connect.start → connect.tcp → handshake.start →
 /// handshake.complete → auth.start → auth.success；任一阶段失败产出对应
 /// ERROR 事件后返回，不再产出后续阶段事件。
-pub(crate) async fn connect_and_auth(
-    cfg: &SessionConfig,
-    algo: Arc<StdMutex<Option<NegotiatedAlgo>>>,
-    sid: &str,
-    // -R 回调所需的共享件：正式连接传入与 TunnelManager 共享的实例；
-    // 测试连接无转发，传入默认值即可（registry 为空表，闸门不消费）
-    remote: RemoteRegistry,
-    global_conns: Arc<Semaphore>,
-) -> Result<client::Handle<ClientHandler>, SshError> {
-    let auth_method = match &cfg.auth {
-        AuthMethod::Password(_) => "password",
-        AuthMethod::Key { .. } => "publickey",
-    };
-    applog::emit(
-        log::Level::Info,
-        "ssh",
-        ev::SSH_CONNECT_START,
-        Some(sid),
-        "正在连接",
-        Some(serde_json::json!({
-            "host": cfg.host,
-            "port": cfg.port,
-            "user": cfg.username,
-            "auth": auth_method,
-        })),
-    );
-
-    // ---- TCP 阶段：自建 TcpStream 再交 connect_stream，与握手阶段精确区分 ----
+/// 建立到 `host:port` 的 TCP 连接（跳板链的第一跳也走这里）。
+async fn tcp_connect(host: &str, port: u16, sid: &str) -> Result<TcpStream, SshError> {
     let tcp_start = Instant::now();
-    let socket = match tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port)).await {
+    match tokio::net::TcpStream::connect((host, port)).await {
         Ok(s) => {
+            let _ = s.set_nodelay(true);
             applog::emit(
                 log::Level::Debug,
                 "ssh",
@@ -991,7 +972,7 @@ pub(crate) async fn connect_and_auth(
                     "rtt_ms": tcp_start.elapsed().as_millis() as u64,
                 })),
             );
-            s
+            Ok(s)
         }
         Err(e) => {
             applog::emit(
@@ -1001,15 +982,37 @@ pub(crate) async fn connect_and_auth(
                 Some(sid),
                 "TCP 连接失败",
                 Some(serde_json::json!({
-                    "host": cfg.host,
-                    "port": cfg.port,
+                    "host": host,
+                    "port": port,
                     "err": e.to_string(),
                 })),
             );
-            return Err(SshError::Connect(e.to_string()));
+            Err(SshError::Connect(e.to_string()))
         }
+    }
+}
+
+/// 在已建立的字节流上完成 SSH 握手与认证（密码或公钥）。
+///
+/// 直连传 TCP 流；经跳板时传上一跳开出的 direct-tcpip 通道流——
+/// 这正是「用跳板机当通道再连下一跳」的实现点：通道字节流对下一跳而言
+/// 与普通 TCP 无异，握手/认证/主机密钥校验全部照常进行。
+pub(crate) async fn connect_and_auth_on_stream<S>(
+    stream: S,
+    cfg: &SessionConfig,
+    algo: Arc<StdMutex<Option<NegotiatedAlgo>>>,
+    sid: &str,
+    remote: RemoteRegistry,
+    global_conns: Arc<Semaphore>,
+) -> Result<client::Handle<ClientHandler>, SshError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let auth_method = match &cfg.auth {
+        AuthMethod::Password(_) => "password",
+        AuthMethod::Key { .. } => "publickey",
     };
-    let _ = socket.set_nodelay(true);
+    let socket = stream;
 
     // ---- SSH 握手阶段 ----
     applog::emit(
@@ -1221,6 +1224,178 @@ pub(crate) async fn connect_and_auth(
     Ok(handle)
 }
 
+/// 经跳板链建立到目标的连接。
+///
+/// 链上每一跳：先开一条到它的字节流（第一跳直连 TCP，之后经上一跳的
+/// direct-tcpip 通道），再在这条流上做 SSH 握手与认证——每跳各自校验
+/// 主机密钥、各自使用各自的凭据。目标同样从最后一跳的通道接入，
+/// 因此目标侧的所有通道（PTY/SFTP/转发）都从最后一跳发出。
+///
+/// 返回 (目标 handle, 中间跳板 handles)。中间跳板必须保活：它们承载着
+/// 到下一跳的通道，句柄被释放则通道随之断开。
+pub(crate) async fn connect_via_jumps(
+    cfg: &SessionConfig,
+    algo: Arc<StdMutex<Option<NegotiatedAlgo>>>,
+    sid: &str,
+    remote: RemoteRegistry,
+    global_conns: Arc<Semaphore>,
+) -> Result<
+    (
+        client::Handle<ClientHandler>,
+        Vec<Arc<Mutex<client::Handle<ClientHandler>>>>,
+    ),
+    SshError,
+> {
+    applog::emit(
+        log::Level::Info,
+        "ssh",
+        ev::SSH_CONNECT_START,
+        Some(sid),
+        "正在连接",
+        Some(serde_json::json!({
+            "host": cfg.host,
+            "port": cfg.port,
+            "user": cfg.username,
+            "auth": match &cfg.auth {
+                AuthMethod::Password(_) => "password",
+                AuthMethod::Key { .. } => "publickey",
+            },
+            "jumps": cfg.jump_chain.len(),
+        })),
+    );
+
+    let mut previous: Option<Arc<Mutex<client::Handle<ClientHandler>>>> = None;
+    let mut intermediates: Vec<Arc<Mutex<client::Handle<ClientHandler>>>> = Vec::new();
+
+    for (index, hop) in cfg.jump_chain.iter().enumerate() {
+        let hop_index = index + 1;
+        applog::emit(
+            log::Level::Info,
+            "ssh",
+            ev::SSH_JUMP_HOP,
+            Some(sid),
+            format!("经第 {hop_index} 跳连接"),
+            Some(serde_json::json!({
+                "index": hop_index,
+                "host": hop.host,
+                "port": hop.port,
+                "user": hop.username,
+                "via_shell": hop.via_shell,
+            })),
+        );
+        let stream: BoxedStream = match &previous {
+            None => Box::new(tcp_connect(&hop.host, hop.port, sid).await?),
+            Some(handle) => {
+                // 打开到下一跳的通道：经上一跳的 direct-tcpip，
+                // 通道字节流对下一跳而言与普通 TCP 无异
+                let guard = handle.lock().await;
+                let channel = guard
+                    .channel_open_direct_tcpip(
+                        hop.host.clone(),
+                        hop.port as u32,
+                        "127.0.0.1".to_string(),
+                        0u32,
+                    )
+                    .await
+                    .map_err(|e| {
+                        SshError::Connect(format!(
+                            "经上一跳打开到 {}:{} 的通道失败: {e}",
+                            hop.host, hop.port
+                        ))
+                    })?;
+                drop(guard);
+                Box::new(channel.into_stream())
+            }
+        };
+        let hop_cfg = hop_config(cfg, hop);
+        let handle = connect_and_auth_on_stream(
+            stream,
+            &hop_cfg,
+            Arc::new(StdMutex::new(None)),
+            sid,
+            remote.clone(),
+            global_conns.clone(),
+        )
+        .await
+        .map_err(|e| with_jump_context(e, hop_index, &hop.host))?;
+        let handle = Arc::new(Mutex::new(handle));
+        intermediates.push(handle.clone());
+        previous = Some(handle);
+    }
+
+    // 目标：从最后一跳的通道接入（无跳板时直连 TCP）
+    let target_stream: BoxedStream = match &previous {
+        None => Box::new(tcp_connect(&cfg.host, cfg.port, sid).await?),
+        Some(handle) => {
+            let guard = handle.lock().await;
+            let channel = guard
+                .channel_open_direct_tcpip(
+                    cfg.host.clone(),
+                    cfg.port as u32,
+                    "127.0.0.1".to_string(),
+                    0u32,
+                )
+                .await
+                .map_err(|e| {
+                    SshError::Connect(format!("经跳板打开到 {}:{} 的通道失败: {e}", cfg.host, cfg.port))
+                })?;
+            drop(guard);
+            Box::new(channel.into_stream())
+        }
+    };
+    let target = connect_and_auth_on_stream(
+        target_stream,
+        cfg,
+        algo,
+        sid,
+        remote.clone(),
+        global_conns.clone(),
+    )
+    .await?;
+    Ok((target, intermediates))
+}
+
+/// 字节流的统一装箱类型：TCP 流与 russh 通道流都满足
+type BoxedStream = Box<dyn AsyncReadWrite + Send + Unpin>;
+
+/// 可读可写的字节流（trait object 需要一个「同时实现两者」的 trait：
+/// Rust 不允许 trait object 直接写 `dyn AsyncRead + AsyncWrite`）
+trait AsyncReadWrite: AsyncRead + AsyncWrite {}
+impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
+
+/// 跳板一跳的会话参数：沿用目标会话的其余设置，只换地址、账号、凭据与主机密钥策略
+fn hop_config(cfg: &SessionConfig, hop: &super::JumpSpec) -> SessionConfig {
+    let mut hop_cfg = cfg.clone();
+    hop_cfg.host = hop.host.clone();
+    hop_cfg.port = hop.port;
+    hop_cfg.username = hop.username.clone();
+    hop_cfg.auth = hop.auth.clone();
+    hop_cfg.host_key = hop.host_key.clone();
+    hop_cfg.jump_chain = Vec::new();
+    hop_cfg
+}
+
+/// 给错误补上「第几跳、哪台机」的上下文。
+///
+/// 协议标记类错误（HOSTKEY_UNKNOWN / HOSTKEY_MISMATCH / KEY_ENCRYPTED）
+/// 前缀不变：前端据此弹确认框或口令框。指纹 payload 末尾追加第 4 段
+/// `jump=<n>|host=<addr>`，前端取前三段（algo|fingerprint|pubkey），
+/// 需要显示跳信息时再读第 4 段。
+fn with_jump_context(err: SshError, index: usize, host: &str) -> SshError {
+    match err {
+        SshError::HostKeyUnknown(payload) => SshError::HostKeyUnknown(format!(
+            "{payload}|jump={index}|host={host}"
+        )),
+        SshError::HostKeyMismatch(payload) => SshError::HostKeyMismatch(format!(
+            "{payload}|jump={index}|host={host}"
+        )),
+        SshError::KeyEncrypted => SshError::KeyEncryptedJump(index),
+        SshError::Auth(msg) => SshError::Auth(format!("第 {index} 跳 {host} 认证失败: {msg}")),
+        SshError::Connect(msg) => SshError::Connect(format!("第 {index} 跳 {host} 连接失败: {msg}")),
+        other => other,
+    }
+}
+
 /// 全局同时在飞的指标 exec 通道上限（进程级保险丝）。
 /// 正常仅活动会话采集（前端门控），远触不到该上限；批量会话齐启动/重连风暴等
 /// 极端情况下削峰，避免瞬时打开大量 SSH channel 耗尽本机 fd 或撞远端 sshd MaxSessions。
@@ -1299,34 +1474,49 @@ impl SshSession {
         let global_conns = Arc::new(Semaphore::new(super::tunnel::MAX_CONN_GLOBAL));
         // 连接建立总超时：TCP 建连 + 握手 + 认证全程共享一个 deadline
         // （规避不可达主机让 DNS/TCP 把用户晾住数分钟）；`None` = 不限制。
-        let handle = Arc::new(Mutex::new(
-            match cfg.connect_timeout {
-                Some(d) => tokio::time::timeout(
-                    d,
-                    connect_and_auth(&cfg, algo.clone(), sid, remote.clone(), global_conns.clone()),
+        // 跳板链走同一条路径：链上每一跳的建连、握手、认证都算在这个 deadline 里。
+        let (target_handle, jump_handles) = match cfg.connect_timeout {
+            Some(d) => tokio::time::timeout(
+                d,
+                connect_via_jumps(
+                    &cfg,
+                    algo.clone(),
+                    sid,
+                    remote.clone(),
+                    global_conns.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                applog::emit(
+                    log::Level::Error,
+                    "ssh",
+                    ev::SSH_CONNECT_TCP_FAILED,
+                    Some(sid),
+                    "连接超时",
+                    Some(serde_json::json!({
+                        "host": cfg.host,
+                        "port": cfg.port,
+                        "timeout_secs": d.as_secs(),
+                    })),
+                );
+                SshError::Connect(format!(
+                    "连接超时（{} 秒内未完成 TCP 建连与认证）",
+                    d.as_secs()
+                ))
+            })??,
+            None => {
+                connect_via_jumps(
+                    &cfg,
+                    algo.clone(),
+                    sid,
+                    remote.clone(),
+                    global_conns.clone(),
                 )
-                .await
-                .map_err(|_| {
-                    applog::emit(
-                        log::Level::Error,
-                        "ssh",
-                        ev::SSH_CONNECT_TCP_FAILED,
-                        Some(sid),
-                        "连接超时",
-                        Some(serde_json::json!({
-                            "host": cfg.host,
-                            "port": cfg.port,
-                            "timeout_secs": d.as_secs(),
-                        })),
-                    );
-                    SshError::Connect(format!(
-                        "连接超时（{} 秒内未完成 TCP 建连与认证）",
-                        d.as_secs()
-                    ))
-                })??,
-                None => connect_and_auth(&cfg, algo.clone(), sid, remote.clone(), global_conns.clone()).await?,
-            },
-        ));
+                .await?
+            }
+        };
+        let handle = Arc::new(Mutex::new(target_handle));
 
         // 2.【阶段 A/B】PTY 尚未打开：独立 exec 子通道并行采集服务器状态，
         //    本地组装 MOTD 渲染指令数组（不碰 PTY、不经键盘、不解析 shell 输出）。
@@ -1564,6 +1754,7 @@ impl SshSession {
                 init_script_path,
                 single_channel: cfg.single_channel,
                 sftp_only: cfg.sftp_only,
+                jump_handles,
             },
             frame_rx,
         ))
@@ -1924,6 +2115,17 @@ impl SshSession {
             *guard = None;
         }
         self.cancel.cancel();
+        // 跳板链的中间跳板：它们承载着到下一跳的通道，主动断开，
+        // 否则跳板机上会留下孤儿会话（通道随 handle 释放而断）
+        for jump in &self.jump_handles {
+            let handle = jump.clone();
+            tokio::spawn(async move {
+                let guard = handle.lock().await;
+                let _ = guard
+                    .disconnect(Disconnect::ByApplication, "session closed", "")
+                    .await;
+            });
+        }
         // read_task 的 EOF 分支可能已先记录（异常断开）；原子 swap 保证只记一条
         if !self.dc_state.logged.swap(true, Ordering::Relaxed) {
             applog::emit(

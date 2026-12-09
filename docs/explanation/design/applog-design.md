@@ -151,6 +151,7 @@
 | 发起连接 | `ssh.connect.start` | INFO | `正在连接` host、port、user、auth（password/publickey/agent） |
 | TCP 建立 | `ssh.connect.tcp` | DEBUG | `TCP 已连接` rtt_ms |
 | TCP 失败 | `ssh.connect.tcp_failed` | ERROR | `TCP 连接失败` host、port、err（超时/拒绝/网络不可达） |
+| 跳板一跳 | `ssh.jump.hop` | INFO | `经第 N 跳连接` index、host、port、user、via_shell（跳板链每一跳各一条） |
 | 握手开始 | `ssh.handshake.start` | DEBUG | `SSH 握手开始` |
 | 握手失败 | `ssh.handshake.failed` | ERROR | `SSH 握手失败` err、server_banner（若有） |
 | 握手完成 | `ssh.handshake.complete` | INFO | `SSH 握手完成` server_banner、kex、host_key、cipher（复用 0x09 Algo 帧数据） |

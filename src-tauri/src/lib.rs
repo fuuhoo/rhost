@@ -6,6 +6,7 @@ mod config_migrate;
 mod external;
 mod fonts;
 mod ipc;
+mod jump;
 mod keygen;
 mod known_hosts;
 mod localfs;
@@ -369,6 +370,10 @@ pub fn run() {
         .manage(ai::AiState::default())
         .invoke_handler(tauri::generate_handler![
             ipc::connect_ssh,
+            ipc::load_jump_routes,
+            ipc::resolve_jump_chain,
+            ipc::save_jump_route,
+            ipc::delete_jump_route,
             external::take_external_links,
             ipc::write_terminal,
             ipc::resize_terminal,

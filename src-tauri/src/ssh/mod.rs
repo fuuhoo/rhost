@@ -26,6 +26,30 @@ pub enum AuthMethod {
     Key { path: String, passphrase: String },
 }
 
+/// 跳板链上的一跳：由近及远，第 0 跳是离目标最近的那台跳板机。
+///
+/// 每一跳自带凭据与主机密钥策略：跳板机与目标机往往用不同账号、
+/// 不同私钥，主机密钥也必须各自独立校验（只校验目标机等于没校验跳板）。
+#[derive(Debug, Clone)]
+pub struct JumpSpec {
+    /// 跳板机地址
+    pub host: String,
+    /// 跳板机端口
+    pub port: u16,
+    /// 跳板机账号
+    pub username: String,
+    /// 跳板机认证方式
+    pub auth: AuthMethod,
+    /// 跳板机的主机密钥校验策略（与目标机各自独立）
+    pub host_key: HostKeyPolicy,
+    /// shell 中继：跳板机只给 shell 时，用终端字节流中继到下一跳
+    pub via_shell: bool,
+    /// 中继前在跳板机上敲入的命令（如切换账号），一行
+    pub relay_prelude: String,
+    /// 中继程序：把标准输入输出接到下一跳，默认 `nc %h %p`
+    pub relay_command: String,
+}
+
 /// 建立一条 SSH PTY 会话所需的连接参数
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -68,6 +92,9 @@ pub struct SessionConfig {
     /// 仅 SFTP 会话（`sftp://` 链接）：不申请 PTY，也不启动读写/合并任务，
     /// 整条连接只有 SFTP 子系统这一个通道。隐含 [`Self::single_channel`]。
     pub sftp_only: bool,
+    /// 跳板链（由近及远）：空 = 直连目标。
+    /// 链上每一跳各自认证、各自校验主机密钥；目标连接从最后一跳的通道发起。
+    pub jump_chain: Vec<JumpSpec>,
 }
 
 /// `check_server_key` 回调的校验输入（ipc 层构造，session 层消费）
@@ -112,6 +139,11 @@ pub enum SshError {
     /// 前缀 KEY_ENCRYPTED 是前后端约定的标记，前端据此弹口令框后重试
     #[error("KEY_ENCRYPTED: 私钥已加密，需要口令（或口令错误）")]
     KeyEncrypted,
+    /// 跳板链上的私钥加密：载荷为该跳在链中的序号（从 1 起）。
+    /// 前缀 KEY_ENCRYPTED 与 [`Self::KeyEncrypted`] 一致，前端据此弹口令框，
+    /// 序号用于告诉用户是哪台跳板机的密钥需要口令
+    #[error("KEY_ENCRYPTED: 第 {0} 跳私钥已加密，需要口令（或口令错误）")]
+    KeyEncryptedJump(usize),
     #[error("通道错误: {0}")]
     Channel(String),
     #[error("会话不存在或已关闭")]
