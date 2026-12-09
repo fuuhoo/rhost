@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Keys still held when the window loses focus are now released on the remote, so a modifier key can no longer get stuck after switching away from a remote desktop
 - Double-clicking inside a remote desktop now works. The RDP mouse events carried only "which buttons are currently held", but the protocol expects press and release edges (the `DOWN` flag), so the server never saw a click and could not recognise a double click at all. The pointer state is now diffed against the previous one and sent as proper press/release events, and the wheel is sent as the press/release pair the protocol defines
 - Double-clicking a VNC or RDP host no longer opens a second session: remote desktops usually allow only one session per machine (Windows RDP is exclusive per account), so the second connection pushed the first one off and the two kept kicking each other off. A double click now focuses the existing tab instead, and desktop sessions no longer auto-reconnect on a drop
 - **RDP now covers more of what a desktop client offers**: clipboard sharing with the remote (per host, and it degrades gracefully — servers without the clipboard channel are detected and the session reconnects with clipboard off instead of dying), the network latency the server reports, the remote mouse pointer shape, Chinese input via an IME-aware input next to the canvas, and a proper "session ended" notice instead of a black screen

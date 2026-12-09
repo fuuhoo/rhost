@@ -147,6 +147,7 @@ function onKeyDown(ev: KeyboardEvent) {
   ev.preventDefault()
   // 输入法组合中：字符由 compositionend 统一发，这里不重发按键
   if (composing || ev.isComposing || ev.key === 'Process') return
+  heldKeys.set(ev.code, ev.key)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: true })
 }
 
@@ -155,6 +156,7 @@ function onKeyUp(ev: KeyboardEvent) {
   if (!id) return
   ev.preventDefault()
   if (composing || ev.isComposing || ev.key === 'Process') return
+  heldKeys.delete(ev.code)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
 }
 
@@ -297,6 +299,26 @@ const canvasCursor = computed(() => {
 const imeEl = ref<HTMLInputElement | null>(null)
 /** IME 组合中的文本（组合期间不发给远端，结束时一次发） */
 let composing = false
+/** 当前按住的键（物理键 code → 产生的字符 key）：
+ *  失焦时要在远端把它们松开，否则修饰键会卡住（motty 的同名行为）。
+ *  松开事件要带同一个 key：后端按 key 查 keysym，抬起必须用同一个键值。 */
+const heldKeys = new Map<string, string>()
+
+/** 释放远端仍按住的键：窗口失焦、面板卸载时调用 */
+function releaseHeldKeys() {
+  if (heldKeys.size === 0) return
+  const id = activeId.value
+  const keys = [...heldKeys.entries()]
+  heldKeys.clear()
+  if (!id) return
+  for (const [code, key] of keys) {
+    void sendDesktopInput(id, { type: 'key', code, key, down: false })
+  }
+}
+
+function onWindowBlur() {
+  releaseHeldKeys()
+}
 
 function onCompositionStart() {
   composing = true
@@ -341,6 +363,7 @@ function requestFollowSize() {
  *  生命周期
  * ============================================================ */
 onMounted(() => {
+  window.addEventListener('blur', onWindowBlur)
   // 面板为每个桌面会话登记 sink，并发起连接（与 TerminalPane 同职责）
   for (const s of desktopSessions.value) {
     attachDesktop(s.id, sink(s.id))
@@ -358,6 +381,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('blur', onWindowBlur)
+  releaseHeldKeys()
   resizeObs?.disconnect()
   resizeObs = null
   for (const s of desktopSessions.value) unattachDesktop(s.id)
