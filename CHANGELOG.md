@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.15.2] - 2026-12-09
+
+### Added
+
+- Public-key authentication in the new/edit connection dialog can now **pick the private key from a file**: the path used to be typed by hand, so a single wrong character was only discovered on a failed connection. A button next to the field opens the system file dialog, starting in the directory of the current value (`~/…` is expanded first); files inside your home directory are stored as `~/.ssh/xxx` so they still expand after moving to another machine
+- The toolbox SFTP panel can now transfer whole directory trees recursively: selecting a directory in the context menu offers "上传到远程（递归）/ 下载到本地（递归）", matching how drag-and-drop and the upload button already treat directories. All tasks of a tree share one batch id and produce a single summary when the batch finishes (succeeded / skipped / failed); batches of more than 20 files warn that they will take a while and point at the way to interrupt them
+- The SFTP transfer queue gains an **"全部取消"** button, so a large upload or download can be aborted in one click (a destructive action, shown in red on hover)
+
+### Fixed
+
+- "测试连接" only hit the backend for password authentication; public-key authentication and SSH Agent used a frontend mock that looked at the host name only, so a wrong port still reported "连接成功". Public-key authentication now runs the real backend test as well, so an unreachable port or a rejected key is reported as a failure; when the private key is encrypted the passphrase is requested and the test is retried
+- With SSH Agent authentication, "测试连接" always returned "连接成功" even though the backend has no agent implementation. It now states that connection testing is not supported for SSH Agent instead of returning a fake result
+- Editing a host that authenticates with a public key did not restore its key path: the dialog showed the default path, and saving it overwrote the real private key path. The host's actual key path is now restored
+
 ## [2.15.1] - 2026-12-03
 
 ### Fixed
