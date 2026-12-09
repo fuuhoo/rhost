@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Double-clicking a VNC or RDP host no longer opens a second session: remote desktops usually allow only one session per machine (Windows RDP is exclusive per account), so the second connection pushed the first one off and the two kept kicking each other off. A double click now focuses the existing tab instead, and desktop sessions no longer auto-reconnect on a drop
 - **RDP now covers more of what a desktop client offers**: clipboard sharing with the remote (per host, and it degrades gracefully — servers without the clipboard channel are detected and the session reconnects with clipboard off instead of dying), the network latency the server reports, the remote mouse pointer shape, Chinese input via an IME-aware input next to the canvas, and a proper "session ended" notice instead of a black screen
 - **Remote desktop fixes**: the picture is now transferred in RGBA order — the frame buffer was BGRA while the canvas expects RGBA, so every colour came out with red and blue swapped (a blue desktop looked like a different colour). Desktop sessions no longer trigger the file panel's SSH requests, which produced a "session does not exist" warning on every RDP connect
 - The host list now shows a **connection type tag** (SSH / VNC / RDP) next to each host name

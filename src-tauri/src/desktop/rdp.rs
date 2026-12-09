@@ -145,6 +145,29 @@ impl RdpSession {
     }
 }
 
+/// 把协议栈的原始结束原因翻成人话
+fn friendly_reason(raw: &str) -> String {
+    if raw.contains("Another user connected") {
+        return "远端已存在其它会话，本次连接被服务端断开（同一账号通常只允许一个会话）".to_string();
+    }
+    if raw.contains("channel not found") {
+        return "远端缺少必需的协议通道，连接中断".to_string();
+    }
+    // 原始串形如 Ok(Other("...")) / Err(Error { ... })，取出里面的文字即可
+    let text = raw
+        .trim_start_matches("Ok(")
+        .trim_start_matches("Err(")
+        .trim_end_matches(')')
+        .trim_matches(|c| c == '"' || c == '(' || c == ')')
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        "RDP 会话结束".to_string()
+    } else {
+        format!("RDP 会话结束：{text}")
+    }
+}
+
 /// 指针形状帧头：`[kind:u8][w:u16][h:u16][hotspot_x:u16][hotspot_y:u16]`
 fn pointer_payload_header(
     kind: u8,
@@ -701,7 +724,7 @@ async fn event_loop(
                 return Some(format!("RDP 连接失败: {err}"));
             }
             RdpOutputEvent::Terminated(reason) => {
-                let text = format!("{reason:?}");
+                let text = friendly_reason(&format!("{reason:?}"));
                 let _ = result_tx.send(Err(text.clone())).await;
                 return Some(text);
             }

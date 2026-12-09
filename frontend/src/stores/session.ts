@@ -43,7 +43,12 @@ export interface Session {
 
 /** 是否远程桌面会话（VNC / RDP）：渲染器不同（画布而非 xterm），连接命令也不同 */
 export function isDesktopSession(s: Session): boolean {
-  return s.host.connType === 'vnc' || s.host.connType === 'rdp'
+  return isDesktopHost(s.host)
+}
+
+/** 是否远程桌面主机（按连接类型判定） */
+export function isDesktopHost(host: { connType?: string }): boolean {
+  return host.connType === 'vnc' || host.connType === 'rdp'
 }
 
 export const appView = ref<AppView>('home')
@@ -714,15 +719,16 @@ function handleFrame(id: string, frame: Uint8Array) {
     if (s) s.retryAt = null
     setSessionState(id, 'offline')
     if (s) {
-      s.disconnectReason = lost
-        ? '连接已中断（远端无响应）'
-        : (reason || '远端会话已结束')
+      // 服务端给了原因就用它（如「被另一个会话挤掉」）；没有再按丢失与否兜底
+      s.disconnectReason = reason || (lost ? '连接已中断（远端无响应）' : '远端会话已结束')
     }
     // 断线时清理隧道快照（保留期望集供重连恢复），让用户看到状态变化
     tunnelSnapshots.value.delete(id)
     triggerRef(tunnelSnapshots)
-    // 仅连接意外丢失（无远端退出状态）时自动重连；用户主动 exit 不重连
-    if (lost) scheduleAutoReconnect(id)
+    // 仅连接意外丢失（无远端退出状态）时自动重连；用户主动 exit 不重连。
+    // 远程桌面不自动重连：服务端通常只允许一个会话，重连会把另一个会话踢掉，
+    // 两个会话互相踢、无限重连
+    if (lost && !s?.host.connType?.match(/vnc|rdp/)) scheduleAutoReconnect(id)
     return
   }
   if (type === FRAME_ERROR) {
@@ -1541,6 +1547,15 @@ export function openSession(hostId: string) {
   const host = hosts.value.find(h => h.id === hostId)
   if (!host) return
   if (host.status === 'offline') return
+  // 远程桌面（VNC / RDP）：同一台机器通常只允许一个会话（Windows RDP 同用户
+  // 独占），再开一个会把前一个踢下线并互相重连。双击时聚焦已有标签而不是新开
+  if (isDesktopHost(host)) {
+    const existing = sessions.value.find(s => s.host.id === hostId && !isBlankSession(s))
+    if (existing) {
+      activeSessionId.value = existing.id
+      return
+    }
+  }
   // FinalShell「新建终端窗口」语义：工作台内激活的空白窗口，双击主机直接连进该
   // 窗口，而不是另开一个新标签（复用同 id，已挂载的 xterm 实例与终端画面原样保留）。
   // 仅限本就在工作台的场景——从首页发起连接时用户目光不在那个空白窗口上，
