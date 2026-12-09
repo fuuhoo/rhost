@@ -140,7 +140,7 @@ pub struct ConnectPayload {
 }
 
 /// 跳板链上的一跳（前端按连接顺序给出：最外层在前）
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JumpSpecPayload {
     /// 跳板机地址
@@ -263,7 +263,7 @@ fn host_key_policy(app: &AppHandle, payload: &ConnectPayload) -> Result<HostKeyP
 ///
 /// 跳板链上每一跳都独立走这套逻辑：跳板机的主机密钥与目标机一样必须校验，
 /// 只校验目标等于把整条链的信任都押在最后一跳上。
-fn host_key_policy_for(
+pub(crate) fn host_key_policy_for(
     app: &AppHandle,
     host: &str,
     port: u16,
@@ -293,7 +293,7 @@ fn host_key_policy_for(
 }
 
 /// 把前端给的跳板链载荷转成后端的跳板规格（每跳独立的主机密钥策略）
-fn build_jump_chain(
+pub(crate) fn build_jump_chain(
     app: &AppHandle,
     hops: &[JumpSpecPayload],
 ) -> Result<Vec<JumpSpec>, String> {
