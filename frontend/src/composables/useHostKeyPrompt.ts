@@ -41,18 +41,40 @@ let resolver: ((value: HostKeyAction) => void) | null = null
  * 解析主机密钥协议错误（错误前缀即协议，不得改为普通文案）：
  * `HOSTKEY_UNKNOWN: {algo}|{fingerprint}|{pubkey}` /
  * `HOSTKEY_MISMATCH: {algo}|{fingerprint}|{pubkey}`。
+ * 跳板链上的某一跳失败时，后端在第四段追加 `jump={n}|host={addr}`，
+ * 前端据此告诉用户是哪台跳板机的指纹需要确认。
  * 非 HOSTKEY 错误返回 null。
  */
 export function parseHostKeyError(
   msg: string,
-): { kind: HostKeyKind; algo: string; fingerprint: string; pubkey: string } | null {
-  const m = /^HOSTKEY_(UNKNOWN|MISMATCH):\s*([^|\s]+)\|([^|]+)\|(.+)/.exec(msg)
+): {
+  kind: HostKeyKind
+  algo: string
+  fingerprint: string
+  pubkey: string
+  /** 跳板链中的跳序号（从 1 起）；直连目标时为 undefined */
+  jump?: number
+  /** 出问题的跳板机地址 */
+  hopHost?: string
+} | null {
+  const m = /^HOSTKEY_(UNKNOWN|MISMATCH):\s*([^|\s]+)\|([^|]+)\|([^|]+)(?:\|(.*))?$/.exec(msg)
   if (!m) return null
+  const extra = m[5]
+  let jump: number | undefined
+  let hopHost: string | undefined
+  if (extra) {
+    const jm = /(?:^|\|)jump=(\d+)/.exec(extra)
+    if (jm) jump = Number(jm[1])
+    const hm = /(?:^|\|)host=([^|]+)/.exec(extra)
+    if (hm) hopHost = hm[1]
+  }
   return {
     kind: m[1]!.toLowerCase() as HostKeyKind,
     algo: m[2]!,
     fingerprint: m[3]!,
     pubkey: m[4]!.trim(),
+    jump,
+    hopHost,
   }
 }
 

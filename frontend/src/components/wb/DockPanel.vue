@@ -9,6 +9,7 @@ import { savedSettings } from '../../stores/settings'
 import { toast } from '../../composables/useToast'
 import { confirmDialog, confirmState } from '../../composables/useConfirm'
 import TunnelPane from './TunnelPane.vue'
+import JumpRoutesPanel from './JumpRoutesPanel.vue'
 import FileIcon from './FileIcon.vue'
 import PermModal from './PermModal.vue'
 import { detectPlatform, isTauri } from '../../lib/tauri'
@@ -2955,7 +2956,7 @@ watch([extTerminal, externalActive], ([terminal, external]) => {
   if (dockTab.value === 'tunnel') dockTab.value = 'log'
 }, { immediate: true })
 
-function switchTab(tab: 'sftp' | 'log' | 'tunnel') {
+function switchTab(tab: 'sftp' | 'log' | 'tunnel' | 'jump') {
   activeTab.value = tab
   expandDock() // 折叠状态下点击 tab 时一并展开
 }
@@ -3440,6 +3441,17 @@ onUnmounted(() => {
         文件
       </button>
 
+      <button class="dock-tab" :class="{ active: activeTab === 'jump' }" title="跳板路由"
+              @click="switchTab('jump')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+             stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 7h6a4 4 0 0 1 4 4v2a4 4 0 0 0 4 4h2"></path>
+          <circle cx="4" cy="7" r="2"></circle>
+          <circle cx="20" cy="17" r="2"></circle>
+        </svg>
+        跳板
+      </button>
+
       <div class="spacer"></div>
 
       <button class="dock-toggle" title="收起 / 展开" @click="toggleDock">
@@ -3459,6 +3471,11 @@ onUnmounted(() => {
     </div>
 
     <div class="dock-body">
+      <!-- 跳板路由（全局配置：目标主机经由哪台跳板机连接） -->
+      <div class="dock-pane" :class="{ show: activeTab === 'jump' }">
+        <JumpRoutesPanel />
+      </div>
+
       <!-- SFTP -->
       <div class="dock-pane" :class="{ show: activeTab === 'sftp' }">
         <div class="sftp">

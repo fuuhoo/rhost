@@ -1018,6 +1018,8 @@ html:not([data-platform="macos"]) *{
 .file-pick{display:flex;gap:8px;min-width:0}
 .file-pick input{flex:1;min-width:0}
 .file-pick .file-btn{flex:0 0 auto;white-space:nowrap}
+/* 可搜索下拉：输入框 + datalist 建议 */
+.search-select{display:block;min-width:0}
 /* 密码可见切换 */
 .pw-wrap{position:relative}
 .pw-wrap input{padding-right:38px}

@@ -2,6 +2,7 @@ import { computed, reactive, ref, shallowRef, triggerRef, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type { Host } from '../types'
 import { hosts, setHostOs } from './hosts'
+import { resolveJumpChain, type JumpChainHop } from './jumps'
 import { savedSettings, termPalette } from './settings'
 import { hexToSgr, type TermPalette } from '../lib/termThemes'
 import { clearSessionTunnels, handleTunnelFrame, restoreOnReconnect, startSavedOnConnect, tunnelSnapshots } from './tunnels'
@@ -121,7 +122,7 @@ export const rightPanelMaximized = ref(false)
 export const dockCollapsed = ref(false)
 export const dockVisible = ref(true)
 /** Dock 当前激活页签 */
-export const dockTab = ref<'sftp' | 'log' | 'tunnel'>('sftp')
+export const dockTab = ref<'sftp' | 'log' | 'tunnel' | 'jump'>('sftp')
 
 /* ---- 历史会话（首页右栏展示，用于快速重连） ---- */
 export interface RecentConnection {
@@ -199,7 +200,7 @@ onConfigLoad(snap => {
   hydrateRecentConnections(ui.recentConnections)
   dockCollapsed.value = bool(ui.dockCollapsed, false)
   dockVisible.value = bool(ui.dockVisible, true)
-  dockTab.value = ui.dockTab === 'log' || ui.dockTab === 'sftp' || ui.dockTab === 'tunnel' ? ui.dockTab : 'sftp'
+  dockTab.value = ui.dockTab === 'log' || ui.dockTab === 'sftp' || ui.dockTab === 'tunnel' || ui.dockTab === 'jump' ? ui.dockTab : 'sftp'
   const savedRatio = num(ui.sftpLocalRatio)
   sftpLocalRatio.value =
     savedRatio !== null ? Math.min(0.8, Math.max(0.2, savedRatio)) : 0.5
@@ -767,6 +768,76 @@ interface ConnectResult {
   sessionId: string
 }
 
+/** connect_ssh 载荷里的跳板链一项 */
+interface JumpSpecPayload {
+  host: string
+  port: number
+  username: string
+  password?: string
+  keyPath?: string
+  passphrase?: string
+  trustHostKey: boolean
+  trustFingerprint?: string
+  trustHostKeyPersist: boolean
+  viaShell: boolean
+  relayPrelude: string
+  relayCommand: string
+}
+
+/**
+ * 跳板链的会话级缓存：按跳序号（从 1 起）存这一跳的口令与主机密钥确认结果。
+ *
+ * 一次连接里链的顺序是固定的（第 1 跳永远是离目标最近的那台），
+ * 所以按序号索引比按地址更稳——同一台机器可能出现在链的不同位置。
+ */
+const jumpPassphrases = new Map<number, string>()
+const jumpTrusts = new Map<number, { fp: string; persist: boolean }>()
+
+/** 取跳板机的登录密码：钥匙串优先，没有则弹框询问并回写钥匙串 */
+async function resolveJumpPassword(hop: JumpChainHop): Promise<string> {
+  if (isTauri) {
+    try {
+      const stored = await invoke<string | null>('get_connection_password', { id: hop.hostId })
+      if (stored) return stored
+    } catch (e) {
+      console.warn('读取跳板机密码失败，回退到弹框询问:', e)
+    }
+  }
+  const pw = await promptPassword(`输入跳板机 ${hop.username}@${hop.host} 的登录密码：`)
+  if (pw != null && pw !== '' && isTauri) {
+    invoke('save_connection_password', { id: hop.hostId, password: pw }).catch(e =>
+      console.error('save_connection_password 失败:', e),
+    )
+  }
+  return pw ?? ''
+}
+
+/** 把后端解析出的跳板链转成 connect_ssh 载荷（凭据在此处收集） */
+async function buildJumpChain(hops: JumpChainHop[]): Promise<JumpSpecPayload[]> {
+  const out: JumpSpecPayload[] = []
+  for (let i = 0; i < hops.length; i++) {
+    const hop = hops[i]!
+    const keyPath = hop.keyPath || undefined
+    const trust = jumpTrusts.get(i + 1)
+    out.push({
+      host: hop.host,
+      port: hop.port,
+      username: hop.username,
+      // 公钥认证时密码不参与；私钥加密的口令按跳序号缓存
+      password: keyPath ? undefined : await resolveJumpPassword(hop),
+      keyPath,
+      passphrase: keyPath ? jumpPassphrases.get(i + 1) : undefined,
+      trustHostKey: !!trust,
+      trustFingerprint: trust?.fp,
+      trustHostKeyPersist: trust?.persist ?? true,
+      viaShell: hop.viaShell,
+      relayPrelude: hop.relayPrelude,
+      relayCommand: hop.relayCommand,
+    })
+  }
+  return out
+}
+
 /**
  * 建立后端 SSH 连接：创建独立 Channel，invoke connect_ssh，帧流进 xterm。
  *
@@ -774,6 +845,10 @@ interface ConnectResult {
  * 首连后端返回 HOSTKEY_UNKNOWN/HOSTKEY_MISMATCH 前缀错误 → 弹窗确认 →
  * 以 trustHostKey=true + 用户确认的指纹重试一次（trustFp 只在本重试传）；
  * 「仅本次连接」不写 known_hosts（trustPersist=false），下次连接重新确认。
+ *
+ * 跳板链：每一跳独立认证、独立校验主机密钥。跳板机的主机密钥确认与
+ * 私钥口令都按跳序号缓存（jumpTrusts / jumpPassphrases），
+ * 确认后带着该跳的凭据重试整条链。
  */
 async function connectBackend(
   s: Session,
@@ -805,7 +880,25 @@ async function connectBackend(
     handleFrame(s.id, toU8(raw))
   }
 
+  // 跳板链：先解析链（后端负责成环/断链判断），再收集每一跳的凭据
+  // hops 在 catch 分支也要用（跳板的主机密钥/私钥口令要按跳序号提示用户）
+  let hops: JumpChainHop[] = []
+  let jumpChain: JumpSpecPayload[] = []
   try {
+    try {
+      hops = await resolveJumpChain(s.host.id)
+      jumpChain = await buildJumpChain(hops)
+    } catch (e) {
+      const msg = String(e)
+      if (msg.startsWith('JUMP_CHAIN_INVALID')) {
+        s.disconnectReason = '跳板路由已失效，请先修复路由'
+        s.retryAt = null
+        setSessionState(s.id, 'offline')
+        toast('跳板路由已失效，请先修复路由', 'err', 3600)
+        return
+      }
+      throw e
+    }
     // 密钥认证：keyPath 存在时跳过密码询问，凭据由一键连接门禁阶段收集并暂存在 host 上
     const keyPath = s.host.keyPath
     // 外部连接（堡垒机链接）：只保留业务真正需要的那一条通道——MOTD、彩色提示符、
@@ -843,6 +936,8 @@ async function connectBackend(
         // 外部连接单通道 / 仅 SFTP（不申请 PTY），后端在开通道那一层落实取舍
         singleChannel: !!external,
         sftpOnly: external === 'sftp',
+        // 跳板链（由近及远）：空 = 直连目标
+        jumpChain,
       },
       channel,
     })
@@ -873,6 +968,26 @@ async function connectBackend(
     // 代次失配：失败已无关当前状态（用户已断开或更新的连接在进行），静默丢弃
     if (gen !== connectGen.get(s.id)) return
     const msg = String(e)
+    // ---- 跳板链上某一跳的私钥加密：弹口令框后带着该跳的口令重试整条链 ----
+    const km = /^KEY_ENCRYPTED:\s*第\s*(\d+)\s*跳/.exec(msg)
+    if (km) {
+      const index = Number(km[1])
+      const hop = hops[index - 1]
+      const pw = await promptPassword(
+        `跳板机 ${hop?.host ?? ''} 的私钥已加密，输入口令解锁：`,
+        '输入私钥口令',
+        '输入私钥口令（passphrase）',
+      )
+      if (pw == null) {
+        s.disconnectReason = '连接失败：未输入私钥口令'
+        s.retryAt = null
+        setSessionState(s.id, 'offline')
+        return
+      }
+      jumpPassphrases.set(index, pw)
+      await connectBackend(s, cols, rows, trustHostKey, trustFp, trustPersist)
+      return
+    }
     // ---- 主机密钥校验失败分流（HOSTKEY_UNKNOWN / HOSTKEY_MISMATCH，§6.6）----
     const hk = parseHostKeyError(msg)
     if (hk) {
@@ -894,16 +1009,23 @@ async function connectBackend(
       }
       // 手动路径（首连/手动重连）：弹窗确认后带 trust 重试一次；取消维持失败态。
       // save/update → 落盘；once → 仅本次连接（不落盘）
+      // 跳板链上的某一跳：确认结果按跳序号缓存，重试时只带该跳的 trust
+      const hop = hk.jump ? hops[hk.jump - 1] : undefined
       const action = await confirmHostKey({
         kind: hk.kind,
-        host: s.host.ip,
-        port: s.host.port,
+        host: hk.hopHost ?? hop?.host ?? s.host.ip,
+        port: hop?.port ?? s.host.port,
         algo: hk.algo,
         fingerprint: hk.fingerprint,
         pubkey: hk.pubkey,
       })
       if (action !== 'reject') {
-        await connectBackend(s, cols, rows, true, hk.fingerprint, action !== 'once')
+        if (hk.jump) {
+          jumpTrusts.set(hk.jump, { fp: hk.fingerprint, persist: action !== 'once' })
+          await connectBackend(s, cols, rows, trustHostKey, trustFp, trustPersist)
+        } else {
+          await connectBackend(s, cols, rows, true, hk.fingerprint, action !== 'once')
+        }
       }
       return
     }

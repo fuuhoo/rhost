@@ -3,7 +3,9 @@ import type { HomeViewId } from '../stores/homeView'
 import HostsView from '../views/home/HostsView.vue'
 import QuickConnectView from '../views/home/QuickConnectView.vue'
 import KeysView from '../views/home/KeysView.vue'
+import JumpRoutesView from '../views/home/JumpRoutesView.vue'
 import { keys } from '../stores/keys'
+import { jumpRoutes } from '../stores/jumps'
 import HomePlaceholder from '../views/home/HomePlaceholder.vue'
 
 /**
@@ -50,6 +52,14 @@ export const HOME_NAV: HomeNavItem[] = [
     component: KeysView,
     badge: () => (keys.value.length ? String(keys.value.length) : null),
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.6 7.6a5 5 0 1 1-7.1 7.1 5 5 0 0 1 7.1-7.1zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3"/></svg>',
+  },
+  {
+    id: 'jump-routes',
+    label: '跳板路由',
+    enabled: true,
+    component: JumpRoutesView,
+    badge: () => (jumpRoutes.value.length ? String(jumpRoutes.value.length) : null),
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6a4 4 0 0 1 4 4v2a4 4 0 0 0 4 4h2"/><circle cx="4" cy="7" r="2"/><circle cx="20" cy="17" r="2"/></svg>',
   },
   {
     id: 'logs',

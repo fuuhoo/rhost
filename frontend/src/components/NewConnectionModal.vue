@@ -12,6 +12,8 @@ import { copyText } from '../stores/keys'
 import { addHost, editingHost, showNewConn, updateHost } from '../stores/hosts'
 import { rehostSession } from '../stores/session'
 import { allGroups, lastAddedGroup, openGroupModal } from '../stores/groups'
+import { hosts } from '../stores/hosts'
+import { deleteJumpRoute, jumpRoutes, loadJumpRoutes, saveJumpRoute } from '../stores/jumps'
 import { isTauri } from '../lib/tauri'
 import type { HostColor, TunnelRule, TunnelType } from '../types'
 
@@ -27,7 +29,7 @@ interface FieldDef {
   name: string
   span: 1 | 2
   required?: boolean
-  type?: 'text' | 'number' | 'password' | 'file' | 'select' | 'segmented' | 'tags' | 'textarea' | 'tunnels'
+  type?: 'text' | 'number' | 'password' | 'file' | 'select' | 'selectSearch' | 'segmented' | 'tags' | 'textarea' | 'tunnels'
   value?: string
   placeholder?: string
   hint?: string
@@ -71,8 +73,7 @@ const TYPES: { v: ConnType; t: string; icon: string; sub: string }[] = [
 ]
 
 /** 分组下拉里的哨兵项：选中即打开新建分组弹窗，本身不作为分组值保存 */
-const GROUP_SENTINEL = '+ 新建分组…'
-/** 分组下拉选项：真实分组（含由主机引入的未登记分组）+ 新建哨兵 */
+const GROUP_SENTINEL = '+ 新建分组…'/** 分组下拉选项：真实分组（含由主机引入的未登记分组）+ 新建哨兵 */
 const groupOpts = computed<FieldOption[]>(() => [
   ...allGroups.value.map(g => ({ v: g.name, t: g.name })),
   { v: GROUP_SENTINEL, t: GROUP_SENTINEL },
@@ -167,9 +168,10 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
             ] },
           { label: '代理地址', name: 'proxyHost', span: 1, placeholder: '127.0.0.1:7890',
             showWhen: v => !!v.proxyType && v.proxyType !== 'none' },
-          { label: '跳板机', name: 'jumpHost', span: 2, type: 'textarea',
-            placeholder: 'user@jump.example.com:22\n支持多级，每行一台，从上到下依次连接',
-            hint: '多条跳板机按顺序串联' },
+          { label: '跳板机', name: 'jumpHost', span: 2, type: 'selectSearch', value: '',
+            get options() { return jumpHostOpts.value },
+            hint: '经所选跳板机连接；给跳板机本身再配跳板即可形成多级链',
+            showWhen: v => v.auth === 'key' || v.auth === 'password' },
           { label: '保活间隔（秒）', name: 'keepalive', span: 1, value: '30', type: 'number', hint: '0 = 禁用' },
           { label: '连接超时（秒）', name: 'connectTimeout', span: 1, value: '30', type: 'number', hint: '0 = 不限制；含 TCP 建连 + 握手 + 认证' },
           { label: '测试连接超时（秒）', name: 'testTimeout', span: 1, value: '30', type: 'number', hint: '0 = 不限制；「测试连接」按钮的等待上限' },
@@ -326,9 +328,10 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
             ] },
           { label: '代理地址', name: 'proxyHost', span: 1, placeholder: '127.0.0.1:7890',
             showWhen: v => !!v.proxyType && v.proxyType !== 'none' },
-          { label: '跳板机', name: 'jumpHost', span: 2, type: 'textarea',
-            placeholder: 'user@jump.example.com:22\n支持多级，每行一台，从上到下依次连接',
-            hint: '多条跳板机按顺序串联' },
+          { label: '跳板机', name: 'jumpHost', span: 2, type: 'selectSearch', value: '',
+            get options() { return jumpHostOpts.value },
+            hint: '经所选跳板机连接；给跳板机本身再配跳板即可形成多级链',
+            showWhen: v => v.auth === 'key' || v.auth === 'password' },
           { label: '保活间隔（秒）', name: 'keepalive', span: 1, value: '30', type: 'number', hint: '0 = 禁用' },
           { label: '连接超时（秒）', name: 'connectTimeout', span: 1, value: '30', type: 'number', hint: '0 = 不限制；含 TCP 建连 + 握手 + 认证' },
           { label: '测试连接超时（秒）', name: 'testTimeout', span: 1, value: '30', type: 'number', hint: '0 = 不限制；「测试连接」按钮的等待上限' },
@@ -528,6 +531,18 @@ const currentType = ref<ConnType>('ssh')
 const currentCardId = ref('basic')
 /** 编辑态：正在编辑的主机原 id；null 表示新建 */
 const editingId = ref<string | null>(null)
+/** 跳板机下拉：可选已保存的其它主机。空值 = 直连（不经过跳板）。
+ *  排除自身与外部连接（堡垒机链接不是可用的跳板）。
+ *  值用主机 id（路由表按 id 存），下拉里显示地址与账号便于辨认 */
+const jumpHostOpts = computed<FieldOption[]>(() => {
+  const opts: FieldOption[] = [{ v: '', t: '直连（不经过跳板）' }]
+  for (const h of hosts.value) {
+    if (h.id === editingId.value) continue
+    if (h.external) continue
+    opts.push({ v: h.id, t: `${h.ip}:${h.port} · ${h.user}` })
+  }
+  return opts
+})
 const isEdit = computed(() => !!editingId.value)
 const formData = reactive({} as Record<ConnType, Values>)
 const fieldErrors = reactive<Record<string, boolean>>({})
@@ -605,6 +620,9 @@ async function openNewConn() {
     tunnelRules.value = (h.tunnels ?? []).map(t => ({ ...t }))
     // 回填保活间隔与连接/测试超时：未配置走缺省 30s
     d.keepalive = String(h.keepalive ?? 30)
+    // 回填跳板路由：编辑的主机若配了跳板机，预选它
+    const route = jumpRoutes.value.find(r => r.targetId === h.id)
+    if (route) d.jumpHost = route.jumpId
     d.connectTimeout = String(h.connectTimeout ?? 30)
     d.testTimeout = String(h.testTimeout ?? 30)
   } else {
@@ -620,7 +638,11 @@ async function openNewConn() {
 }
 watch(showNewConn, v => { if (v) void openNewConn() })
 // 懒挂载：开屏初始化放 onMounted（setup 完成后），immediate watch 会引用后声明的 const 触发 TDZ
-onMounted(() => { if (showNewConn.value) void openNewConn() })
+onMounted(() => {
+  // 跳板路由表：编辑态要回填「这台主机经哪台跳板机连」
+  void loadJumpRoutes().catch(e => console.warn('加载跳板路由失败:', e))
+  if (showNewConn.value) void openNewConn()
+})
 
 function close() {
   showNewConn.value = false
@@ -1222,6 +1244,38 @@ function autoName(v: Values): string {
   }
 }
 
+/**
+ * 同步该主机的跳板路由：选了跳板机就建/改路由，取消选择就删掉路由。
+ *
+ * 路由表存的是「目标 → 跳板」的映射，目标主机 id 即连接名；
+ * 多级链不给目标写多行，而是给跳板机本身也配一条路由。
+ */
+async function syncJumpRoute(targetId: string, jumpId: string) {
+  const existing = jumpRoutes.value.find(r => r.targetId === targetId)
+  try {
+    if (!jumpId) {
+      if (existing) await deleteJumpRoute(existing.id)
+      return
+    }
+    if (existing) {
+      if (existing.jumpId !== jumpId) await saveJumpRoute({ ...existing, jumpId })
+      return
+    }
+    await saveJumpRoute({
+      id: crypto.randomUUID(),
+      targetId,
+      jumpId,
+      stopped: false,
+      viaShell: false,
+      relayPrelude: '',
+      relayCommand: 'nc %h %p',
+    })
+  } catch (e) {
+    console.error('同步跳板路由失败:', e)
+    toast('跳板路由保存失败，连接仍按直连处理', 'warn', 3200)
+  }
+}
+
 async function save() {
   if (saving.value) return
   if (tnlEditorOpen.value) return // 隧道编辑子弹窗打开时不触发主保存
@@ -1282,6 +1336,7 @@ async function save() {
     if (updated) {
       rehostSession(oldId, updated)
       await persistPassword(updated.id)
+      await syncJumpRoute(updated.id, v.jumpHost)
     }
     saving.value = false
     close()
@@ -1316,6 +1371,7 @@ async function save() {
     }
     await addHost(newHost, connType)
     await persistPassword(newHost.id)
+    await syncJumpRoute(newHost.id, v.jumpHost)
   }
 
   saving.value = false
@@ -1575,6 +1631,25 @@ async function save() {
                   <div v-if="tunnelRules.length" class="tnl-hint">
                     拖拽左侧 <b>⠿</b> 手柄调整顺序，或聚焦后按 <kbd>↑</kbd> <kbd>↓</kbd> 移动
                   </div>
+                </div>
+
+                <div v-else-if="f.type === 'selectSearch'" class="search-select">
+                  <input
+                    :id="`f-${f.name}`"
+                    type="text"
+                    :value="values[f.name]"
+                    :placeholder="f.placeholder || '输入或选择'"
+                    :class="{ invalid: hasError(f.name) }"
+                    :list="`dl-${f.name}`"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    @input="setField(f.name, ($event.target as HTMLInputElement).value)"
+                  >
+                  <datalist :id="`dl-${f.name}`">
+                    <option v-for="op in f.options" :key="op.v" :value="op.v">{{ op.t }}</option>
+                  </datalist>
                 </div>
 
                 <div v-else-if="f.type === 'file'" class="file-pick">

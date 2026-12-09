@@ -18,6 +18,7 @@ import { startExternalLinks } from './lib/externalLinks'
 import { startToolboxSessionBroadcast } from './lib/toolboxWindowSync'
 import { appView, rightPanelMaximized, rightPanelVisible } from './stores/session'
 import { loadHosts, showNewConn } from './stores/hosts'
+import { loadJumpRoutes } from './stores/jumps'
 import { savedSettings, showSettings } from './stores/settings'
 import { showGroupModal } from './stores/groups'
 import { showPalette, showToolbox } from './lib/uiBus'
@@ -104,6 +105,8 @@ onMounted(async () => {
   const restBoot = (async () => {
     syncLogConfig()
     await loadHosts()
+    // 跳板路由表：侧栏徽标与主机表单回填都要用，后台加载不阻塞首屏
+    void loadJumpRoutes().catch(e => console.warn('加载跳板路由失败:', e))
     void startExternalLinks()
   })()
   await Promise.all([
