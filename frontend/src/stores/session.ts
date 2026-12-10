@@ -1552,7 +1552,9 @@ export function openSession(hostId: string) {
   if (isDesktopHost(host)) {
     const existing = sessions.value.find(s => s.host.id === hostId && !isBlankSession(s))
     if (existing) {
+      // 聚焦已有会话，并切到工作台——否则留在首页看起来像「点了没反应」
       activeSessionId.value = existing.id
+      appView.value = 'workbench'
       return
     }
   }

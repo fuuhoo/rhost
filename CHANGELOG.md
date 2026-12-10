@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Clicking a remote desktop host that already has an open session now switches to that session instead of silently staying on the host list
 - The remote desktop now uses the **graphics pipeline with an H.264 decoder**, so Windows 11 translucent windows (the Mica material) render opaque instead of washed out, and the picture is both sharper and smaller over the wire
 - A remote desktop can be spread across **all local monitors** when it goes fullscreen: the local display layout is sent to the remote over the display control channel
 - Keys still held when the window loses focus are now released on the remote, so a modifier key can no longer get stuck after switching away from a remote desktop
