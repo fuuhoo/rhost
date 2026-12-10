@@ -1102,6 +1102,10 @@ async function connectDesktopBackend(s: Session) {
     setSessionState(s.id, 'offline')
     return
   }
+  // 同一会话只允许一条在途连接：面板挂载与列表监听可能各触发一次，
+  // 并发连接会让服务端把先建的那条踢掉（「另一个用户已连接」）
+  if (desktopConnecting.has(s.id)) return
+  desktopConnecting.add(s.id)
   const gen = (connectGen.get(s.id) ?? 0) + 1
   connectGen.set(s.id, gen)
   setSessionState(s.id, 'connecting')
@@ -1174,6 +1178,8 @@ async function connectDesktopBackend(s: Session) {
     s.retryAt = null
     setSessionState(s.id, 'offline')
     if (reconnectAttemptMap.has(s.id)) scheduleAutoReconnect(s.id)
+  } finally {
+    desktopConnecting.delete(s.id)
   }
 }
 
@@ -1381,6 +1387,9 @@ const manualClosed = new Set<string>()
  *  失败则不碰状态，防止"已取消的连接延迟返回把状态打回 online"竞态 */
 const connectGen = new Map<string, number>()
 
+/** 远程桌面会话的在途连接标记：同一会话不允许并发两条连接 */
+const desktopConnecting = new Set<string>()
+
 /** 活动会话当前自动重连尝试次数（0 = 未在自动重连） */
 export const activeReconnectAttempt = computed(
   () => (activeSessionId.value && reconnectAttemptMap.get(activeSessionId.value)) || 0,
@@ -1478,7 +1487,12 @@ export async function reconnectBackend(id: string) {
   setSessionState(id, 'reconnecting')
   pendingFrames.delete(id)
   if (s.backendId && isTauri) {
-    await invoke('disconnect_session', { sessionId: s.backendId }).catch(() => {})
+    // 远程桌面会话不在 SSH 会话表里，要走自己的断开命令
+    if (isDesktopSession(s)) {
+      await invoke('desktop_disconnect', { backendId: s.backendId }).catch(() => {})
+    } else {
+      await invoke('disconnect_session', { sessionId: s.backendId }).catch(() => {})
+    }
     forgetSudo(s.backendId)
     s.backendId = undefined
   }
@@ -1555,6 +1569,10 @@ export function openSession(hostId: string) {
       // 聚焦已有会话，并切到工作台——否则留在首页看起来像「点了没反应」
       activeSessionId.value = existing.id
       appView.value = 'workbench'
+      // 已断开的会话重连一次：远端会话互斥，断着不重连就再也回不去
+      if (existing.state === 'offline' || existing.state === 'idle') {
+        void reconnectBackend(existing.id)
+      }
       return
     }
   }
@@ -1680,7 +1698,13 @@ export function closeSession(id: string) {
   cancelAutoReconnect(id)
   manualClosed.delete(id)
   if (s.backendId && isTauri) {
-    void invoke('disconnect_session', { sessionId: s.backendId }).catch(() => {})
+    // 远程桌面会话不在 SSH 会话表里：必须走自己的断开命令，
+    // 否则远端会话留着不散，下次连同一台会被服务端「另一个用户已连接」踢掉
+    if (isDesktopSession(s)) {
+      void invoke('desktop_disconnect', { backendId: s.backendId }).catch(() => {})
+    } else {
+      void invoke('disconnect_session', { sessionId: s.backendId }).catch(() => {})
+    }
   }
   forgetSudo(s.backendId)
   // 外部连接：关闭标签即抹掉内存中的凭据引用（不落盘、不写钥匙串）
@@ -1699,6 +1723,12 @@ export function closeSession(id: string) {
   if (timer) { clearTimeout(timer); resizeTimers.delete(id) }
   pendingResize.delete(id)
   lastSentResize.delete(id)
+  desktopConnecting.delete(id)
+  // 远程桌面：标签关掉后画布与远端画面状态一并清掉（否则留在内存里）
+  if (isDesktopSession(s)) {
+    backendIds.delete(id)
+    clearDesktop(id)
+  }
   sessions.value.splice(idx, 1)
   if (activeSessionId.value === id) {
     const rest = sessions.value

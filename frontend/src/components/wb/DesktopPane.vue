@@ -9,11 +9,13 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  attachDesktop, backendIds, clearDesktop, closeDesktop, desktopPointers, desktopRtt,
+  attachDesktop, backendIds, desktopPointers, desktopRtt,
   desktopScaleMode, infos, remoteClipboards, sendDesktopInput, setRemoteClipboard,
   surfaces, unattachDesktop, type DesktopSurface,
 } from '../../stores/desktop'
-import { activeSession, activeSessionId, attachDesktopSession, sessions } from '../../stores/session'
+import {
+  activeSession, activeSessionId, attachDesktopSession, closeSession, reconnectBackend, sessions,
+} from '../../stores/session'
 import { toast } from '../../composables/useToast'
 
 /** 会话 id → 画布元素 */
@@ -58,12 +60,33 @@ const rttText = computed(() => {
 /** 剪贴板同步开关（默认关：VNC 传统认证下同步等于把本地文本交给远端） */
 const clipSync = ref(false)
 
+/** 活动桌面会话是否已断开（断开后画面是冻结的最后一帧，不能当作实时画面） */
+const activeOffline = computed(() => {
+  const s = activeSession.value
+  if (!s) return false
+  return s.state === 'offline' || s.state === 'idle'
+})
+
+/** 断开后清空画布：否则留下一帧冻结画面，看着像还在连着 */
+watch(activeOffline, off => {
+  if (!off) return
+  const id = activeId.value
+  if (!id) return
+  const canvas = canvasEls.get(id)
+  if (!canvas) return
+  const ctx = canvas.getContext('2d')
+  if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height)
+})
+
 function setCanvasEl(id: string, el: Element | null) {
-  if (el) canvasEls.set(id, el as HTMLCanvasElement)
-  else canvasEls.delete(id)
+  if (el) {
+    canvasEls.set(id, el as HTMLCanvasElement)
+  } else {
+    canvasEls.delete(id)
+  }
 }
 
-/** 取会话的离屏画布（远端原生分辨率） */
+/** 取会话的离屏画布（远端原生分辨率）；尺寸变化时重建 */
 function offCanvas(id: string, w: number, h: number): HTMLCanvasElement | null {
   if (w <= 0 || h <= 0) return null
   let c = offCanvases.get(id)
@@ -438,10 +461,21 @@ watch(activeId, id => {
   })
 })
 
-/** 关闭会话：断开后端并清理本地状态 */
-async function closeSession(id: string) {
-  await closeDesktop(id)
-  clearDesktop(id)
+/**
+ * 断开连接：断开后端并把这一页（标签）关掉。
+ *
+ * 走会话 store 的 closeSession——此前这里只调 `closeDesktop`，会话状态仍是
+ * online：标签页看着还连着，画面也停在最后一帧，页面并没有真正关掉。
+ */
+function disconnect(id: string) {
+  closeSession(id)
+}
+
+/** 重新连接断开的桌面会话 */
+function reconnect() {
+  const id = activeId.value
+  if (!id) return
+  void reconnectBackend(id)
 }
 </script>
 
@@ -465,7 +499,7 @@ async function closeSession(id: string) {
       </button>
       <button :class="{ on: clipSync }" title="把远端剪贴板复制到本机" @click="toggleClipSync">剪贴板</button>
       <button title="把本机剪贴板送到远端" @click="pushClipboard">送出</button>
-      <button class="danger" title="断开连接" @click="closeSession(activeId)">断开</button>
+      <button class="danger" title="断开连接" @click="disconnect(activeId)">断开</button>
     </div>
 
     <!-- 画面：每会话一个画布，v-show 保持实例存活 -->
@@ -502,6 +536,11 @@ async function closeSession(id: string) {
       <div v-if="!desktopSessions.length" class="dt-empty">
         <p class="dt-empty-title">没有远程桌面会话</p>
         <p class="dt-empty-hint">在主机列表里新建一台 VNC / RDP 主机即可。</p>
+      </div>
+      <div v-if="activeOffline" class="dt-offline">
+        <p class="dt-offline-title">会话已断开</p>
+        <p class="dt-offline-hint">{{ activeSession?.disconnectReason || '远程桌面连接已结束' }}</p>
+        <button class="dt-offline-btn" @click="reconnect">重新连接</button>
       </div>
     </div>
   </div>
@@ -628,5 +667,46 @@ async function closeSession(id: string) {
 .dt-empty-hint {
   margin: 0;
   font-size: 12px;
+}
+
+.dt-offline {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #9aa4b2;
+  background: rgba(15, 17, 21, 0.6);
+}
+
+.dt-offline-title {
+  margin: 0;
+  font-size: 14px;
+  color: #d8dee9;
+}
+
+.dt-offline-hint {
+  margin: 0;
+  font-size: 12px;
+  max-width: 60%;
+  text-align: center;
+}
+
+.dt-offline-btn {
+  height: 26px;
+  padding: 0 12px;
+  margin-top: 4px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #d8dee9;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dt-offline-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
 }
 </style>
