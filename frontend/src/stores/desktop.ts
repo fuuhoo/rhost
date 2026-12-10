@@ -108,10 +108,16 @@ export function applyDesktopFrame(id: string, payload: Uint8Array) {
   }
   let surface = surfaces.get(id)
   if (!surface || surface.width !== width || surface.height !== height) {
+    const image = new ImageData(width, height)
+    // 新建的缓冲先铺成不透明黑：远端还没送到的区域若留成透明，
+    // 画布上就会透出系统壁纸（蓝底），看着像远端画面发灰/半透明
+    for (let i = 3; i < image.data.length; i += 4) {
+      image.data[i] = 255
+    }
     surface = {
       width,
       height,
-      image: new ImageData(width, height),
+      image,
       frames: 0,
     }
     surfaces.set(id, surface)

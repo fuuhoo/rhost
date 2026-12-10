@@ -26,6 +26,8 @@ const offCanvases = new Map<string, HTMLCanvasElement>()
 const viewMaps = new Map<string, { scale: number; dx: number; dy: number }>()
 /** 会话 id → 当前按下的鼠标键位掩码 */
 const buttonMasks = new Map<string, number>()
+/** 会话 id → 已排队待重绘（rAF 合帧） */
+const paintPending = new Set<string>()
 
 const wrapEl = ref<HTMLElement | null>(null)
 let resizeObs: ResizeObserver | null = null
@@ -99,7 +101,14 @@ function offCanvas(id: string, w: number, h: number): HTMLCanvasElement | null {
   return c
 }
 
-/** 重画某个会话的画面 */
+/**
+ * 重画某个会话的画面。
+ *
+ * 一次动画帧只画一次（见 schedulePaint），但每次都是整幅贴：脏矩形上屏要把
+ * 远端坐标换算过当前的缩放与居中偏移，画布尺寸或缩放模式在「收帧」和「上屏」
+ * 之间变过一次，那些矩形就会贴到错位的地方、留下没刷到的旧区域。整幅贴只是一
+ * 趟 GPU 拷贝，代价远小于这类漏刷。
+ */
 function paint(id: string, surface: DesktopSurface) {
   const canvas = canvasEls.get(id)
   if (!canvas || !surface.image) return
@@ -107,6 +116,8 @@ function paint(id: string, surface: DesktopSurface) {
   if (!off) return
   const octx = off.getContext('2d')
   if (!octx) return
+  // 画面缓冲整幅贴进离屏画布：putImageData 的「脏矩形」重载在不同 WebKit
+  // 上语义不一致（有的忽略 dirtyX/dirtyY 而从原点取），会出现局部错位。
   octx.putImageData(surface.image, 0, 0)
 
   const dpr = window.devicePixelRatio || 1
@@ -119,7 +130,6 @@ function paint(id: string, surface: DesktopSurface) {
   }
   const ctx = canvas.getContext('2d')
   if (!ctx) return
-  ctx.clearRect(0, 0, cw, ch)
   ctx.imageSmoothingEnabled = desktopScaleMode.value === 'fit'
   // 适应窗口：等比缩放并居中；1:1：原始像素
   const scale = desktopScaleMode.value === 'fit'
@@ -129,19 +139,31 @@ function paint(id: string, surface: DesktopSurface) {
   const dh = surface.height * scale
   const dx = (cw - dw) / 2
   const dy = (ch - dh) / 2
-  ctx.drawImage(off, 0, 0, surface.width, surface.height, dx, dy, dw, dh)
   viewMaps.set(id, { scale, dx, dy })
+  ctx.clearRect(0, 0, cw, ch)
+  ctx.drawImage(off, 0, 0, surface.width, surface.height, dx, dy, dw, dh)
+}
+
+/**
+ * 排队重绘：一次动画帧只画一次。
+ *
+ * 远端建连后会连着送来几百帧 64×64 的小块，逐帧整屏拷贝会把主线程打满，
+ * 画面反而追不上。按 rAF 合帧后，每个动画帧最多重绘一次，永远画的是最新画面。
+ */
+function schedulePaint(id: string) {
+  if (paintPending.has(id)) return
+  paintPending.add(id)
+  requestAnimationFrame(() => {
+    paintPending.delete(id)
+    const s = surfaces.get(id)
+    if (s) paint(id, s)
+  })
 }
 
 /** 帧 sink：解码后的画面交给渲染 */
 function sink(id: string) {
-  return (info: unknown, surface: DesktopSurface) => {
-    if (!surface.image) return
-    paint(id, surface)
-    if (info) {
-      // 尺寸变化后重画一次（此时画面缓冲已重建）
-      requestAnimationFrame(() => paint(id, surface))
-    }
+  return (_info: unknown, _surface: DesktopSurface) => {
+    schedulePaint(id)
   }
 }
 
