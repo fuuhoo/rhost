@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- The remote desktop picture is now **received incrementally and coalesced per animation frame** (mirroring motty's Present model): a remote sends a few hundred 64×64 tiles right after connecting, and every one of them used to copy the whole screen into the canvas, which saturated the main thread so the picture could not keep up. The wire still only carries the changed rectangles, the buffer accumulates them, and repaints are merged so each animation frame blits the newest state at most once — the initial picture keeps up
+- A disconnected remote desktop now **clears the canvas and states the reason**: the last frame used to stay on screen, looking alive while the session was long gone
+- Clicking a remote desktop host whose session has dropped now **reconnects**: it used to only focus the dead session, which felt like the click did nothing
+- Printable characters are now sent as **the character typed**, looked up in the US keyboard layout (mirroring motty): when the local keyboard layout differs from the remote one, the character the user actually typed comes out instead of whatever the remote makes of the physical key
 - Clicking a remote desktop host that already has an open session now switches to that session instead of silently staying on the host list
 - The remote desktop now uses the **graphics pipeline with an H.264 decoder**, so Windows 11 translucent windows (the Mica material) render opaque instead of washed out, and the picture is both sharper and smaller over the wire
 - A remote desktop can be spread across **all local monitors** when it goes fullscreen: the local display layout is sent to the remote over the display control channel
@@ -28,6 +32,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Password fields (login password, private-key passphrase, key import passphrase) now use a masked text input instead of `type="password"`. On macOS the secure text field rejects synthetic keystrokes, which left the boxes refusing input in some cases; the masking and the show/hide toggle are unchanged
 - A VNC session can be reached **through a jump host**: the existing jump-route chain is reused, so a desktop server that is only reachable from a bastion needs no extra configuration, and the traffic travels inside the SSH channel instead of in the clear
 - The VNC client speaks RFB 3.3/3.7/3.8 with None and VNC authentication and the Tight / ZRLE / Raw / CopyRect encodings; the password is taken from the system keychain (or asked for once) exactly like an SSH password
+
+### Fixed
+
+- Right-clicking inside a remote desktop covered the whole picture in a **flat translucent blue layer** that only went away after clicking elsewhere: macOS WebKit treats a right-click on `<canvas>` as "select this object", so the selection highlight was painted over the entire canvas while the picture itself was fine. The canvas can no longer be selected and any selection left by the gesture is cleared
+- The **Disconnect** button in the remote desktop toolbar did not actually close the page: it only dropped the backend, so the session stayed "online", the tab remained and the picture froze on its last frame. It now goes through the session store's close path — the backend is dropped and the page (tab) is closed, leaving the workbench empty state
+- Closing a remote desktop tab did not **disconnect the remote session**: it used the SSH disconnect command, but desktop sessions do not live in the SSH session table, so the remote session stayed alive and the next connection to the same host was pushed off by the server with "another user connected"
+- The same remote desktop host could end up with **two concurrent connections**: both the panel mounting and the session list watcher could start one, and two concurrent connections make the server drop the first. Only one connection per session is now allowed at a time
+- The two remote desktop end-to-end tests **no longer compiled** (their call signatures had drifted); they are fixed and run again
 
 ## [2.15.2] - 2026-12-09
 

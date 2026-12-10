@@ -121,6 +121,10 @@ pub trait DesktopSession: Send + Sync {
     表现为远端输入框打不进字——与真实 RDP 客户端（mstsc）一致，键盘必须发扫描码；
   - 扫描码按 **QWERTY 键盘位置**排布（Q=0x10、Z=0x2C、B=0x30），不是字母序，
     写错会打成别的字母（单测逐个校验）；
+  - **可打印字符按「字符」查 US 布局**（对齐 motty 的 `runeCode`）：本机布局与
+    远端不一致时（本机德语、远端美式），按物理键发会被远端按自己的布局解释成
+    别的字符；按字符发则始终打出用户真正输入的那个字符。需要 Shift 的字符
+    （`!` / `A`）在远端没按住 Shift 时补一个 Shift 的按下/抬起；
   - 物理键不认识时才退回 Unicode 事件（输入法提交的字符走这条）。
 - **限制**：客户端引擎自己拨号（目的地只能是 TCP），因此 **RDP 暂不支持经跳板机
   连接**；要走 SSH 通道需改用底层 `ironrdp-session` + `ironrdp-connector` 自行
@@ -130,13 +134,46 @@ pub trait DesktopSession: Send + Sync {
 
 新增 `DesktopPane.vue`：每个桌面会话一个 `<canvas>`。
 
-- 渲染：后端帧到达 → `putImageData` 绘制变化矩形（脏矩形直接贴，不整帧重传）；
+- 渲染：后端帧到达 → 按脏矩形累积进 `ImageData` 缓冲，再整幅贴到画布（线路上只传变化区域，不整帧重传）；
 - 缩放：默认「适应窗口」，另有「1:1」；按 `devicePixelRatio` 处理，避免高分屏发虚；
 - 输入：画布获得焦点后捕获 `keydown`/`keyup`/`mousemove`/`mousedown`/`mouseup`/`wheel`，转成桌面事件回传后端；
 - 焦点：画布聚焦时终端快捷键失效（与 motty 的焦点捕获同义），用 `Ctrl+Alt+G` 释放键盘；
 - 工具条：缩放模式、全屏、剪贴板开关、断开（放在画布上方浮层，不遮挡远端任务栏）。
 
 工作台按活动会话的 `connType` 分派渲染器（SSH → `TerminalPane`，VNC/RDP → `DesktopPane`），两者共用同一个会话标签栏。
+
+### 7.1 增量收帧 + 合帧呈现：对齐 motty 的 Present 模型
+
+远端建连后不是「一帧全屏」到达的：RDP 图形通道（`ironrdp` 的 `DesktopUpdate`）
+先给一张全屏帧，随后把画面按 **64×64 的小块**陆续送来——实测一台
+1280×800 的 Windows 主机在 ~760ms 内来了 400 帧。若每帧都把整屏（4MB）拷进
+画布，主线程会被打满，画面追不上，用户看到的就是「半张底 + 后面才是完整桌面」。
+
+按 motty（`internal/desktop/frame.go` + `Present`）的做法分两层处理：
+
+- **线路上增量**：后端只在变化区域上累积画面，帧里带脏矩形列表；前端把矩形逐个
+  写进远端原生分辨率的 `ImageData` 缓冲；
+- **呈现上合帧**：每来一帧只登记一次重绘请求，`requestAnimationFrame` 里最多画
+  一次，永远画的是最新缓冲。初始那 400 帧小块因此只花掉几次整屏贴图，而不是 400 次；
+- **上屏整幅贴**：离屏画布整幅 `putImageData`，再整幅 `drawImage` 到可见画布。脏矩形
+  上屏要把远端坐标换算过当前的缩放与居中偏移，画布尺寸或缩放模式在「收帧」和「上屏」
+  之间变过一次，那些矩形就贴到错位的地方、留下没刷到的旧区域；整幅只是一趟 GPU 拷贝，
+  比漏刷一次便宜。`putImageData` 也不用脏矩形重载——各 WebKit 对 `dirtyX/dirtyY`
+  的语义不一致，有的会忽略它们从原点取，导致局部错位。
+
+### 7.2 断线不留「假活画面」
+
+会话断开（服务端踢下线、用户断开）后画布仍留着最后一帧，看着像还在连着。
+现在断线即清空画布，并在画面中央标出断开原因；标签页与状态栏同步显示「已断开」。
+
+### 7.3 右键不留「蓝色半透明层」
+
+在远端桌面上右键，整个画面会蒙一层均匀的淡蓝，点一下别处又好了。这不是解码或
+配色问题：`<canvas>` 是替换元素，macOS 上的 WebKit 会把右键当成「选中这个对象」，
+选区恰好铺满画布，于是给画布盖上半透明的选区高亮色——画面数据全对，只是被遮住了。
+`mousedown` 里 `preventDefault()` 拦不住这种选区（与 `WbTabs.vue` 里标签右键的
+同一坑）。两层处理：画布 `user-select: none`（压根不允许选中），`contextmenu`
+里再 `removeAllRanges()` 兜底。
 
 ## 8. 主机模型与凭据
 
@@ -286,10 +323,44 @@ Media Foundation（`ironrdp-egfx-native`）；macOS/Linux 不开则没有解码�
 | motty 能力 | 差距 | 取舍 |
 |---|---|---|
 | 音频播放（rdpsnd） | 未实现 | RDPSND 依赖 Opus 编解码：要么构建期装 cmake 编译 bundled Opus，要么系统装 libopus；性价比低，暂不做 |
-| H.264 图形通道 | 未实现 | motty 走操作系统解码器；我们要么编 bundled openh264（C++ 依赖），要么自己写 VideoToolbox/MediaFoundation 解码器 |
-| 多显示器布局 | ✅ | 已做：本机显示器经 `display-info` 枚举，全屏时把逻辑布局经 RDPEDISP 发给远端 |
+| 剪贴板文件传输 | 未实现 | motty 有完整的文件列表/分段下载 UI；我们目前只做文本、图片 |
 | RDP 经跳板机连接 | 未实现 | `ironrdp-client` 自己拨号、只接受 TCP 目的地；要用跳板链得改用底层 `ironrdp-session` + `ironrdp-connector` 自行组装 |
+| 隐藏标签时暂停远端更新 | 未实现 | motty 用 Suppress Output 让服务端停发，切回时再要一次整屏重绘；我们后台照常收帧、切回时整幅重画即可，代价是后台流量 |
 | TLS 兼容模式 / 标准 RDP 安全 / CredSSP 兼容模式 | 未实现 | 属于安全层开关，需要时再加 |
+| 证书固定（pin store） | 未实现 | 首版沿用 ironrdp 默认（不校验证书），界面已标注 |
+
+### 13.5 与 motty 的代码对照
+
+motty 是 Apache-2.0 的开源实现（`github.com/t8y2/motty`），其 RDP 部分分两层：
+
+- `internal/rdpcore/`：约 1.3 万行的 Go 自研 RDP 协议栈（含 `egfx` 图形通道、
+  `fastpath` 输入、`cliprdr`、`disp` 显示控制）；
+- `internal/desktop/`：协议无关的会话/画面框架，其中 `frame.go` 的
+  `Frame`/`Present` 就是「变化矩形 + 只贴变化部分」的呈现模型。
+
+Rhost 的分层与之对应：协议栈用 `ironrdp-client`（Rust 生态里同定位的实现），
+画面框架按 motty 的 `Frame`/`Present` 模型实现（见 §7.1）。差异集中在两点：
+
+1. **协议栈不是同一份代码**：`ironrdp-client` 与 motty 的 `rdpcore` 是两套独立
+   实现，行为大体一致（都做登录后整屏重绘、图形通道合成、fast-path 输入），
+   但细节（认证协商、剪贴板文件、锁键同步）各有取舍；
+2. **motty 的 rdpcore 是 Go**，整体移植到 Rust 不划算；按需对齐逻辑（呈现模型、
+   按字符发键、刷新请求）比搬运代码更合适。
+
+`ironrdp-client` 已经会在登录完成后主动请求一次整屏重绘
+（`ActiveStage::request_full_redraw`，走 Refresh Rect PDU，与 motty 的
+`Client.RefreshRect` 同一机制），因此初始画面不必额外补一次刷新。
+
+### 13.6 会话生命周期：桌面会话的坑
+
+同一台 Windows 主机只允许一个 RDP 会话，连接时必须避免自伤：
+
+- 关闭标签页要真正断开后端（`desktop_disconnect`）。之前误用 SSH 的
+  `disconnect_session`，远端会话留着不散，下次连接反而把服务端会话顶掉，
+  表现为「另一个用户已连接」的断开原因；
+- 同一会话不允许并发两条连接：面板挂载与列表监听都可能触发建连，
+  两条并发会让服务端把先建的那条踢掉；
+- 断线的会话再点主机应当重连，而不是只聚焦一个死会话。
 
 ## 14. 分期与未覆盖
 
