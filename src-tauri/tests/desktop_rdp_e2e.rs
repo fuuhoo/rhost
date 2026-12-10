@@ -19,7 +19,7 @@
 
 use std::time::Duration;
 
-use rhost_lib::desktop::rdp::RdpSession;
+use rhost_lib::desktop::rdp::{RdpOptions, RdpSession};
 
 fn rdp_host() -> String {
     std::env::var("RHOST_E2E_RDP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string())
@@ -45,13 +45,20 @@ fn rdp_password() -> String {
 async fn desktop_rdp_receives_framebuffer() {
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (clip_tx, _clip_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (rtt_tx, _rtt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (pointer_tx, _pointer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (exit_tx, _exit_rx) = tokio::sync::mpsc::channel::<String>(8);
     let session = match RdpSession::connect(
         &rdp_host(),
         rdp_port(),
         &rdp_user(),
         &rdp_password(),
+        RdpOptions::default(),
         frame_tx,
         clip_tx,
+        rtt_tx,
+        pointer_tx,
+        exit_tx,
     )
     .await
     {

@@ -51,7 +51,8 @@ async fn connect_and_first_frame(password: Option<String>) -> Option<(u16, u16, 
     };
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(8);
     let (clip_tx, _clip_rx) = mpsc::channel::<String>(8);
-    let session = match VncSession::connect(opened.stream, password, frame_tx, clip_tx).await {
+    let (exit_tx, _exit_rx) = mpsc::channel::<String>(8);
+    let session = match VncSession::connect(opened.stream, password, frame_tx, clip_tx, exit_tx).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("跳过：VNC 握手失败（{e}）");
