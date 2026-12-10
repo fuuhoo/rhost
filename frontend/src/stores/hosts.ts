@@ -173,6 +173,9 @@ export async function loadHosts() {
 }
 
 export async function addHost(h: Host, connType = 'ssh') {
+  // 连接类型写回主机对象：列表的协议徽标读的是 h.connType，缺了就会回退成 SSH
+  // （新建 RDP / VNC 时徽标显示成 SSH，重启后从落盘记录读回来才又变对）
+  h.connType = h.connType ?? connType
   // 后端 upsert_host 落盘时会把 updated_at 刷成当前时间；前端先补上同样的值，
   // 否则新主机在本次运行期间没有时间戳，列表排序会把它甩到最后面
   h.updatedAt = Date.now()

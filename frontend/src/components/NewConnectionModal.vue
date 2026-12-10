@@ -1487,6 +1487,7 @@ async function save() {
     const isSftp = currentType.value === 'sftp'
     const newHost = {
       id: v.name,
+      connType,
       user: v.user,
       ip: v.host,
       port: parseInt(v.port, 10) || defaultPortFor(connType),

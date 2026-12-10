@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [Unreleased]
+
+### Fixed
+
+- A newly created RDP / VNC connection showed the **SSH badge** in the host list: the connection type was only written to the saved record, not to the in-memory host object, so the badge fell back to SSH — it looked like the host had been stored as SSH, and only turned into RDP after restarting the app. The connection type is now written back onto the host object, so the badge is correct right away
+
 ## [2.16.0] - 2026-12-10
 
 ### Added
