@@ -748,8 +748,28 @@ fn build_config(
             ironrdp_client::config::ClipboardType::Enable
         } else {
             ironrdp_client::config::ClipboardType::Disable
-        });
+        })
+        // H.264 解码器：图形通道要靠它把服务端合成的画面解出来。
+        // 解码器起不来时协议栈会退回「无 AVC」的能力集，服务端改用位图 +
+        // Alpha 通道下发窗口——Windows 的 Mica 窗口就带着 alpha 下来，
+        // 客户端合成后看着是半透明的（背景透出来）。这里自建工厂并记录结果。
+        .with_h264_decoder(Some(h264_factory()));
     builder.build().map_err(|e| format!("RDP 配置无效: {e}"))
+}
+
+/// H.264 解码器工厂：bundled OpenH264（随 crate 编译，三平台通用）。
+///
+/// 协议栈会把它放到后台线程里创建，因此起不来时只有日志能看出来；
+/// 这里把结果打出来，便于判断「窗口半透明」是不是解码器没起来导致的。
+fn h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
+    ironrdp_client::h264::H264DecoderFactory::new(|| {
+        let decoder = ironrdp_client::h264::H264DecoderFactory::openh264().create();
+        match decoder {
+            Some(_) => log::info!("H.264 解码器就绪（bundled OpenH264）：服务端将用图形通道下发合成后的画面"),
+            None => log::warn!("H.264 解码器不可用：退回位图通道，远端窗口可能显示为半透明"),
+        }
+        decoder
+    })
 }
 
 /// 输出事件循环：把协议事件翻译成画面帧 / RTT / 指针形状。
