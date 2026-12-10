@@ -57,6 +57,8 @@ pub struct RdpSession {
     /// 上一次鼠标按键状态（RFB 口径的掩码）：用来把「当前按住哪些键」翻译成
     /// RDP fast-path 需要的「按下/抬起」沿。少了这个沿，服务端识别不出单击与双击
     buttons: Arc<std::sync::Mutex<u8>>,
+    /// Shift 当前是否按着：按字符发键时用来判断要不要补一个 Shift
+    shift: Arc<std::sync::Mutex<bool>>,
 }
 
 impl RdpSession {
@@ -146,7 +148,21 @@ impl RdpSession {
             frame,
             input: input_slot,
             buttons: buttons_slot,
+            shift: Arc::new(std::sync::Mutex::new(false)),
         })
+    }
+
+    /// 发送 fast-path 事件：协议栈一批最多两个事件，多出来的逐批下发
+    fn send_fastpath(&self, mut events: SmallVec<[FastPathInputEvent; 4]>) {
+        while !events.is_empty() {
+            let take = events.len().min(2);
+            let batch: SmallVec<[FastPathInputEvent; 2]> = events.drain(..take).collect();
+            if let Ok(slot) = self.input.lock()
+                && let Some(tx) = slot.as_ref()
+            {
+                let _ = tx.try_send(RdpInputEvent::FastPath(batch));
+            }
+        }
     }
 }
 
@@ -171,6 +187,32 @@ fn friendly_reason(raw: &str) -> String {
     } else {
         format!("RDP 会话结束：{text}")
     }
+}
+
+/// US 键盘布局：字符 →（扫描码，是否要按住 Shift）。
+///
+/// 对标 motty 的 `runeCode`：可打印字符按「字符」而不是「物理键」发键。
+/// 本机键盘布局与远端不一致时（如本机德语、远端美式），按物理键发会被远端
+/// 按自己的布局解释成别的字符；按字符发则始终打出用户真正输入的那个字符。
+fn us_scancode(ch: char) -> Option<(u8, bool)> {
+    /// (行首扫描码, 不按 Shift 的字符, 按住 Shift 的字符)
+    const ROWS: &[(u8, &str, &str)] = &[
+        (0x02, "1234567890-=", "!@#$%^&*()_+"),
+        (0x10, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (0x1e, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+        (0x2b, "\\", "|"),
+        (0x2c, "zxcvbnm,./", "ZXCVBNM<>?"),
+        (0x39, " ", " "),
+    ];
+    for (first, plain, shifted) in ROWS {
+        if let Some(i) = plain.chars().position(|c| c == ch) {
+            return Some((first + i as u8, false));
+        }
+        if let Some(i) = shifted.chars().position(|c| c == ch) {
+            return Some((first + i as u8, true));
+        }
+    }
+    None
 }
 
 /// 指针形状帧头：`[kind:u8][w:u16][h:u16][hotspot_x:u16][hotspot_y:u16]`
@@ -499,6 +541,40 @@ impl DesktopSession for RdpSession {
                 if !down {
                     flags |= KeyboardFlags::RELEASE;
                 }
+                // Shift 的按住状态：按字符发键时据此决定要不要补一个 Shift
+                if code == "ShiftLeft" || code == "ShiftRight" {
+                    if let Ok(mut s) = self.shift.lock() {
+                        *s = down;
+                    }
+                }
+                // 可打印字符按「字符」查 US 布局扫描码（motty 的做法）；
+                // 其余（功能键、方向键、IME 提交的字符）走物理键/Unicode
+                let mut events: SmallVec<[FastPathInputEvent; 4]> = SmallVec::new();
+                let mut ch = key.chars();
+                let single = ch.next();
+                let is_single = single.is_some() && ch.next().is_none();
+                if is_single {
+                    if let Some((sc, needs_shift)) = us_scancode(single.unwrap()) {
+                        let shift_held = self.shift.lock().map(|s| *s).unwrap_or(false);
+                        // 远端没按住 Shift 而这个字符需要：按下前补一个 Shift
+                        if needs_shift && !shift_held {
+                            events.push(FastPathInputEvent::KeyboardEvent(
+                                KeyboardFlags::empty(),
+                                0x2a,
+                            ));
+                        }
+                        events.push(FastPathInputEvent::KeyboardEvent(flags, sc));
+                        // 抬起后补一个 Shift（只补自己加的那个）
+                        if needs_shift && !shift_held && down {
+                            events.push(FastPathInputEvent::KeyboardEvent(
+                                KeyboardFlags::RELEASE,
+                                0x2a,
+                            ));
+                        }
+                        self.send_fastpath(events);
+                        return Ok(());
+                    }
+                }
                 // 优先发扫描码（Windows 服务端只认这个）；物理键不认识时
                 // 退回 Unicode 事件（输入法提交的字符走这条）
                 let fast = match scancode(&code) {
@@ -523,8 +599,7 @@ impl DesktopSession for RdpSession {
             }
             DesktopInput::Text { text } => {
                 // 文本：逐字符发 Unicode 键盘事件（按下 + 抬起）
-                // fast-path 一批最多两个事件：按下 + 抬起，逐字符成对下发
-                let mut events: SmallVec<[FastPathInputEvent; 2]> = SmallVec::new();
+                let mut events: SmallVec<[FastPathInputEvent; 4]> = SmallVec::new();
                 for ch in text.chars() {
                     let cp = ch as u32;
                     if cp == 0 || cp > 0xffff {
@@ -538,23 +613,8 @@ impl DesktopSession for RdpSession {
                         KeyboardFlags::RELEASE,
                         cp as u16,
                     ));
-                    if events.len() == 2 {
-                        let batch: SmallVec<[FastPathInputEvent; 2]> = events.drain(..).collect();
-                        if let Ok(slot) = self.input.lock()
-                        && let Some(tx) = slot.as_ref()
-                    {
-                        let _ = tx.try_send(RdpInputEvent::FastPath(batch));
-                    }
-                    }
                 }
-                if !events.is_empty() {
-                    let batch: SmallVec<[FastPathInputEvent; 2]> = events.drain(..).collect();
-                    if let Ok(slot) = self.input.lock()
-                        && let Some(tx) = slot.as_ref()
-                    {
-                        let _ = tx.try_send(RdpInputEvent::FastPath(batch));
-                    }
-                }
+                self.send_fastpath(events);
                 return Ok(());
             }
         };
@@ -614,6 +674,19 @@ impl DesktopSession for RdpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 字符按_us_布局取扫描码() {
+        assert_eq!(us_scancode('a'), Some((0x1e, false)));
+        assert_eq!(us_scancode('A'), Some((0x1e, true)));
+        assert_eq!(us_scancode('1'), Some((0x02, false)));
+        assert_eq!(us_scancode('!'), Some((0x02, true)));
+        assert_eq!(us_scancode(' '), Some((0x39, false)));
+        assert_eq!(us_scancode('z'), Some((0x2c, false)));
+        assert_eq!(us_scancode('Z'), Some((0x2c, true)));
+        // 非 ASCII 字符没有 US 布局扫描码：走 Unicode 事件
+        assert_eq!(us_scancode('中'), None);
+    }
 
     #[test]
     fn 像素转换出_不透明_rgba() {
