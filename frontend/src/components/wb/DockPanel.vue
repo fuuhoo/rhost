@@ -277,6 +277,8 @@ function treeKidsOf(list: FsEntry[], dir: string): TreeDir[] {
 async function loadTreeChildren(path: string) {
   const backendId = activeSession.value?.backendId
   if (!isTauri || !backendId) return
+  // 远程桌面（VNC / RDP）会话没有 SFTP 通道：请求只会得到「会话不存在」
+  if (activeSession.value && isDesktopSession(activeSession.value)) return
   if (treeChildren.value[path] !== undefined || treeLoading.value[path]) return
   treeLoading.value[path] = true
   treeFailed.value[path] = false
