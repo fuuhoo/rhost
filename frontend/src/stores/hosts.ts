@@ -10,7 +10,20 @@ export const viewStyle = ref<ViewStyle>('list')
 export const filter = ref('')
 /** 分组筛选；空串表示全部分组 */
 export const groupFilter = ref('')
+/** 连接类型筛选；空串表示全部类型 */
+export const connTypeFilter = ref<'' | 'ssh' | 'vnc' | 'rdp'>('')
 export const showNewConn = ref(false)
+
+/**
+ * 连接类型归类：列表徽标与类型筛选共用同一套口径。
+ *
+ * 徽标只有 SSH / VNC / RDP 三种，其余类型（SFTP 等）一律归到 SSH 一类，
+ * 筛选与徽标对不上会让人以为筛漏了。
+ */
+export function connTypeGroup(t?: string): 'ssh' | 'vnc' | 'rdp' {
+  const v = (t || 'ssh').toLowerCase()
+  return v === 'vnc' ? 'vnc' : v === 'rdp' ? 'rdp' : 'ssh'
+}
 
 /**
  * 主机列表排序：**按最后保存时间倒序**（最近添加/修改的排最前面）。
@@ -42,8 +55,10 @@ export const sortedHosts = computed(() => sortByRecency(hosts.value))
 export const filtered = computed(() => {
   const q = filter.value.trim().toLowerCase()
   const g = groupFilter.value
+  const t = connTypeFilter.value
   return sortedHosts.value.filter(h => {
     if (g && h.group !== g) return false
+    if (t && connTypeGroup(h.connType) !== t) return false
     if (!q) return true
     return (
       h.id.toLowerCase().includes(q) ||
@@ -61,8 +76,10 @@ export const styleLabel = computed(() => STYLE_LABELS[viewStyle.value])
 export const filterInfo = computed(() => {
   const q = filter.value.trim()
   const g = groupFilter.value
-  if (!q && !g) return '无筛选'
+  const t = connTypeFilter.value
+  if (!q && !g && !t) return '无筛选'
   const parts = [`筛选出 ${filtered.value.length} 台主机`]
+  if (t) parts.push(`类型「${t.toUpperCase()}」`)
   if (g) parts.push(`分组「${g}」`)
   if (q) parts.push(`关键词「${q}」`)
   return parts.join(' · ')

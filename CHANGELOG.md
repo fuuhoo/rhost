@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The host list now has a **connection-type filter** (All / SSH / VNC / RDP): until now you could only filter by group or keyword, so RDP and VNC hosts sat mixed in with the SSH ones. The tabs live at the right of the host-count line and work in both the flat and the grouped view (in the grouped view, groups without a matching host are hidden); the filter uses the same rules as the protocol badge on each row
+
 ### Fixed
 
 - An RDP connection failure only reported the useless string "[CredSSP] CredSSP": the stack surfaced the outermost error type and dropped the real cause (credentials rejected, account locked, clock skew with the server, ...) that lives one level down in the error chain. The chain is now expanded and translated into plain language, e.g. "the server rejected the credentials: the account or password is wrong, or the account may not log in remotely"

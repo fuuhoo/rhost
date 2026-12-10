@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onUnmounted, ref } from 'vue'
 import { toast } from '../composables/useToast'
-import { filtered, openEdit, removeHost, viewStyle } from '../stores/hosts'
+import { connTypeGroup, filtered, openEdit, removeHost, viewStyle } from '../stores/hosts'
 import { closeHostSessions, openSession } from '../stores/session'
 import { COLOR_MAP } from '../data/mockHosts'
 import type { Host } from '../types'
@@ -10,10 +10,9 @@ function onConnect(h: Host) {
   openSession(h.id)
 }
 
-/** 连接类型标签：SSH / VNC / RDP（未知类型按 SSH 显示） */
+/** 连接类型标签：SSH / VNC / RDP（未知类型按 SSH 显示）；与类型筛选页签同一口径 */
 function protoOf(h: Host): string {
-  const t = (h.connType || 'ssh').toLowerCase()
-  return t === 'vnc' ? 'VNC' : t === 'rdp' ? 'RDP' : 'SSH'
+  return connTypeGroup(h.connType).toUpperCase()
 }
 
 function accent(h: Host) {

@@ -9,7 +9,7 @@ import {
   removeGroup,
   type GroupStat,
 } from '../stores/groups'
-import { filter, groupFilter } from '../stores/hosts'
+import { connTypeFilter, connTypeGroup, filter, groupFilter } from '../stores/hosts'
 import { groupedView } from '../stores/hostDisplay'
 import { openSession } from '../stores/session'
 import type { Host, HostStatus } from '../types'
@@ -30,11 +30,15 @@ function matches(h: Host, k: string) {
 /** 分组名命中时展示组内全部主机，否则只展示命中主机；无命中的分组隐藏 */
 const visible = computed<GroupStat[]>(() => {
   const k = q.value
+  const t = connTypeFilter.value
   const out: GroupStat[] = []
   for (const s of groupStats.value) {
     const nameHit = !k || s.def.name.toLowerCase().includes(k)
-    const list = nameHit ? s.hosts : s.hosts.filter(h => matches(h, k))
+    // 类型筛选与平铺视图同一口径：先按类型筛，再按关键词筛
+    const byType = t ? s.hosts.filter(h => connTypeGroup(h.connType) === t) : s.hosts
+    const list = nameHit ? byType : byType.filter(h => matches(h, k))
     if (k && !nameHit && !list.length) continue
+    if (t && !list.length) continue
     out.push({
       def: s.def,
       hosts: list,
