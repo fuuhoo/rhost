@@ -236,6 +236,10 @@ function onWheel(ev: WheelEvent) {
 function onContextMenu(ev: MouseEvent) {
   // 远端右键由鼠标事件带按钮位表达，本地菜单不弹
   ev.preventDefault()
+  // macOS 上右键会把画布当成对象选中（选区恰好覆盖整个画布），
+  // WebKit 给选区铺一层半透明蓝，画面看着就整片发蓝；mousedown 的
+  // preventDefault 拦不住这种选区，只能在 contextmenu 里直接清掉。
+  window.getSelection()?.removeAllRanges()
 }
 
 /* ============================================================
@@ -630,6 +634,9 @@ function reconnect() {
   display: block;
   outline: none;
   cursor: crosshair;
+  /* 画布是替换元素：右键会被当成对象整个选中，铺一层半透明蓝 */
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* IME 输入框：透明但可聚焦（承接输入法组合与按键） */
