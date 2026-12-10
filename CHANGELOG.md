@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [Unreleased]
+
+### Fixed
+
+- An RDP connection failure only reported the useless string "[CredSSP] CredSSP": the stack surfaced the outermost error type and dropped the real cause (credentials rejected, account locked, clock skew with the server, ...) that lives one level down in the error chain. The chain is now expanded and translated into plain language, e.g. "the server rejected the credentials: the account or password is wrong, or the account may not log in remotely"
+
 ## [2.16.1] - 2026-12-10
 
 ### Fixed

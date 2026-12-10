@@ -166,6 +166,46 @@ impl RdpSession {
     }
 }
 
+/// 错误链：协议栈的 Display 常常只剩 "[CredSSP] CredSSP" 这种没信息量的串，
+/// 真正的原因（凭据被拒、时间偏差、加密协商失败…）在 source 链的下一层。
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut src = err.source();
+    while let Some(e) = src {
+        let s = e.to_string();
+        if !s.is_empty() && !text.contains(&s) {
+            text.push_str(" ← ");
+            text.push_str(&s);
+        }
+        src = e.source();
+    }
+    text
+}
+
+/// 连接失败原因：把协议栈原文翻成人话
+fn friendly_connect_error(raw: &str) -> String {
+    if raw.contains("LogonDenied")
+        || raw.contains("UnknownCredentials")
+        || raw.contains("MessageAltered")
+        || raw.contains("Logon failure")
+    {
+        return "服务端拒绝了凭据：账号或口令不对，或该账号不允许远程登录".to_string();
+    }
+    if raw.contains("TimeSkew") {
+        return "本机与远端时间偏差过大，NLA 校验不通过".to_string();
+    }
+    if raw.contains("DecryptFailure") || raw.contains("EncryptFailure") {
+        return "与远端的加密协商失败（服务端策略不允许当前加密方式）".to_string();
+    }
+    if raw.contains("AccessDenied") || raw.contains("access denied") {
+        return "远端拒绝了本次连接（权限不足或策略限制）".to_string();
+    }
+    if raw.contains("UntrustedRoot") || raw.contains("CertificateUnknown") {
+        return "远端证书不受信任".to_string();
+    }
+    format!("RDP 连接失败: {raw}")
+}
+
 /// 把协议栈的原始结束原因翻成人话
 fn friendly_reason(raw: &str) -> String {
     if raw.contains("Another user connected") {
@@ -928,8 +968,11 @@ async fn event_loop(
                 let _ = pointer.send(payload).await;
             }
             RdpOutputEvent::ConnectionFailure(err) => {
-                let _ = result_tx.send(Err(format!("RDP 连接失败: {err}"))).await;
-                return Some(format!("RDP 连接失败: {err}"));
+                let detail = error_chain(&err);
+                log::warn!("RDP 连接失败（错误链）：{detail}");
+                let msg = friendly_connect_error(&detail);
+                let _ = result_tx.send(Err(msg.clone())).await;
+                return Some(msg);
             }
             RdpOutputEvent::Terminated(reason) => {
                 let text = friendly_reason(&format!("{reason:?}"));
