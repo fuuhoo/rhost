@@ -281,6 +281,28 @@ pub async fn desktop_set_clipboard(
     session.set_clipboard(&text)
 }
 
+/// 枚举本机显示器（全屏铺多屏时用）
+#[tauri::command]
+pub fn list_desplays() -> Vec<crate::desktop::displays::LocalDisplay> {
+    crate::desktop::displays::local_displays()
+}
+
+/// 把远端桌面铺到指定的显示器布局（RDPEDISP 显示器布局）
+#[tauri::command]
+pub async fn desktop_set_monitors(
+    backend_id: String,
+    displays: Vec<crate::desktop::displays::LocalDisplay>,
+    manager: State<'_, DesktopManager>,
+) -> Result<(), String> {
+    let session = manager
+        .get(&backend_id)
+        .await
+        .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    let layout = crate::desktop::displays::build_layout(&displays)?;
+    session.set_monitors(layout);
+    Ok(())
+}
+
 /// 请求远端桌面改成指定尺寸（display control）：面板尺寸变化时前端调用
 #[tauri::command]
 pub async fn desktop_resize(

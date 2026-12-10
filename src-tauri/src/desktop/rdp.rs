@@ -578,6 +578,14 @@ impl DesktopSession for RdpSession {
         Ok(())
     }
 
+    fn set_monitors(&self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
+        if let Ok(slot) = self.input.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            let _ = tx.try_send(RdpInputEvent::MonitorLayout(layout));
+        }
+    }
+
     fn close(&self) {
         if let Ok(slot) = self.input.lock()
             && let Some(tx) = slot.as_ref()

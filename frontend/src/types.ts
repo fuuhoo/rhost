@@ -109,6 +109,8 @@ export interface Host {
   rdpClipboard?: boolean
   /** RDP 是否显示服务端自报的链路延迟 */
   rdpRtt?: boolean
+  /** RDP 全屏时是否把远端铺到本机所有显示器 */
+  rdpAllMonitors?: boolean
   /**
    * 堡垒机拉起的外部连接（不进主机列表、不落盘）：
    * terminal = `ssh://` 链接（只开 PTY 一条通道）；sftp = `sftp://` 链接（只开 SFTP 子系统）。

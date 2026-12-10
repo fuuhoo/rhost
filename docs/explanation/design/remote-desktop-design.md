@@ -257,35 +257,37 @@ VNC 的线路格式是 BGRA、RDP 是 0x00RRGGBB，都由各自后端转成 RGBA
 | 中文输入法 | ✅（隐藏输入框接 IME 组合） | ✅ | 组合结束后按 Unicode 事件发回 |
 | 远端指针形状 | ✅ | ✅ | 服务端形状转 CSS 光标；远端隐藏时本机也不显示 |
 | 剪贴板（文本） | ✅ | ✅ | CLIPRDR 通道；服务端不支持时降级重连 |
-| 剪贴板（图片/文件） | ✅ | ❌ | 未做 |
+| 剪贴板（图片/文件） | ✅ | ✅ | 系统剪贴板后端原生支持 CF_DIB 图片与文件列表，开了剪贴板通道即有 |
 | 链路延迟 RTT | ✅（服务端自报） | ✅ | 服务端不上报时不显示 |
 | 远端 DPI 缩放 | ✅（100% / 匹配显示器） | ✅ | 匹配显示器按本机缩放请求 |
 | 远端分辨率跟随 | ✅（显示控制通道） | ✅ | 服务端不支持该通道时静默忽略 |
-| 图形通道（H.264） | ✅（系统解码器） | ❌ | 见 §13.3 |
+| 图形通道（H.264） | ✅（系统解码器） | ✅（bundled OpenH264） | 见 §13.3 |
+| 全屏铺多显示器 | ✅ | ✅ | 本机显示器布局经 RDPEDISP 发给远端 |
 
-### 13.3 半透明窗口：图形通道的差异
+### 13.3 半透明窗口：图形通道的差异（已解决）
 
 Windows 11 的 Mica/亚克力窗口在**传统位图通道**下由服务端带 alpha 下发，客户端
 在帧缓冲上合成——于是窗口看起来是半透明的（实测内容区采样为壁纸与白色的混合值）。
 motty 不出现这个现象，是因为它开了 **RDPGFX 图形通道**：服务端先把窗口合成好、
 再编码成 H.264 发过来，画面天然不透明。
 
-我们目前没开图形通道（`with_graphics_pipeline` 默认「有 H.264 解码器才开」），
-所以会看到半透明窗口。三条路：
+**已解决**：开启 `ironrdp-client` 的 `openh264` 特性后，客户端有了 H.264 解码器
+（bundled OpenH264，C++ 源码随 crate 编译，三平台通用），图形通道随之默认开启——
+服务端先合成好窗口再编码下发，**半透明消失**（实测窗口内容区采样从混合值变成纯白），
+画质与带宽同时变好。
 
-| 方案 | 代价 | 效果 |
-|---|---|---|
-| 保持 32 位色 | 无 | 半透明窗口（服务端材质效果本身） |
-| 改 16 位色 | 小，但我们的解码按 32bpp 假设，需先补 16bpp 解码 | 无 alpha 通道 → 窗口不透明，颜色有 banding |
-| 开图形通道 + H.264 解码器 | 大：macOS 要写 VideoToolbox 解码器，Windows 可用 `ironrdp-egfx-native` 的 MediaFoundation，Linux 用 bundled openh264（C++ 依赖） | 不透明 + 画质与带宽都更好（与 motty 一致） |
+各平台的解码器来源：`ironrdp-client` 的 `H264DecoderFactory::platform_default()`
+——开了 `openh264` 用 bundled OpenH264；Windows 不开 `openh264` 时用系统
+Media Foundation（`ironrdp-egfx-native`）；macOS/Linux 不开则没有解码器
+（图形通道自动关闭）。
 
 ### 13.4 仍未对齐的 motty 能力
 
 | motty 能力 | 差距 | 取舍 |
 |---|---|---|
-| 音频播放（rdpsnd） | 未实现 | 需要 `sound` 特性 + 平台音频后端与音量控制 |
+| 音频播放（rdpsnd） | 未实现 | RDPSND 依赖 Opus 编解码：要么构建期装 cmake 编译 bundled Opus，要么系统装 libopus；性价比低，暂不做 |
 | H.264 图形通道 | 未实现 | motty 走操作系统解码器；我们要么编 bundled openh264（C++ 依赖），要么自己写 VideoToolbox/MediaFoundation 解码器 |
-| 多显示器布局 | 未实现 | 需要显示控制通道的显示器布局协商与 UI |
+| 多显示器布局 | ✅ | 已做：本机显示器经 `display-info` 枚举，全屏时把逻辑布局经 RDPEDISP 发给远端 |
 | RDP 经跳板机连接 | 未实现 | `ironrdp-client` 自己拨号、只接受 TCP 目的地；要用跳板链得改用底层 `ironrdp-session` + `ironrdp-connector` 自行组装 |
 | TLS 兼容模式 / 标准 RDP 安全 / CredSSP 兼容模式 | 未实现 | 属于安全层开关，需要时再加 |
 

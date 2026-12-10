@@ -377,6 +377,8 @@ pub fn run() {
             desktop::commands::desktop_set_clipboard,
             desktop::commands::desktop_disconnect,
             desktop::commands::desktop_resize,
+            desktop::commands::desktop_set_monitors,
+            desktop::commands::list_desplays,
             ipc::load_jump_routes,
             ipc::resolve_jump_chain,
             ipc::save_jump_route,

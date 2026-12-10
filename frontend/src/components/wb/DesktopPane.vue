@@ -262,11 +262,42 @@ async function toggleFullscreen() {
   const el = wrapEl.value
   if (!el) return
   try {
-    if (document.fullscreenElement) await document.exitFullscreen()
-    else await el.requestFullscreen()
+    if (document.fullscreenElement) {
+      await document.exitFullscreen()
+      return
+    }
+    await el.requestFullscreen()
+    // 全屏铺多屏：把本机显示器布局发给远端（服务端按 RDPEDISP 铺开）
+    await spreadToAllDisplays()
   } catch {
     toast('无法进入全屏', 'err', 2000)
   }
+}
+
+/** 把远端桌面铺到本机所有显示器（仅 RDP 且主机开启该选项） */
+async function spreadToAllDisplays() {
+  const host = activeSession.value?.host
+  if (!host?.rdpAllMonitors) return
+  if (host.connType !== 'rdp') return
+  const backendId = backendIds.get(activeId.value ?? '')
+  if (!backendId) return
+  try {
+    const displays = await invoke<LocalDisplay[]>('list_displays')
+    if (!displays.length) return
+    await invoke('desktop_set_monitors', { backendId, displays })
+  } catch (e) {
+    console.warn('设置远端显示器布局失败:', e)
+  }
+}
+
+/** 本机显示器（逻辑坐标，逻辑像素=点） */
+interface LocalDisplay {
+  x: number
+  y: number
+  width: number
+  height: number
+  scale: number
+  primary: boolean
 }
 
 /** 画布光标：远端指针形状（服务端自绘的形状优先，隐藏时用 none） */

@@ -10,6 +10,7 @@
 //! `0x0B Desktop`（脏矩形 + 像素）、`0x0C DesktopInfo`、`0x0D DesktopClipboard`。
 
 pub mod commands;
+pub mod displays;
 pub mod keysym;
 pub mod manager;
 pub mod rdp;
@@ -252,6 +253,8 @@ pub trait DesktopSession: Send + Sync {
     /// 请求远端桌面改成指定尺寸（display control）：只有 RDP 支持，
     /// 其余协议忽略（画面按原尺寸缩放显示）
     fn resize(&self, _width: u16, _height: u16, _scale_factor: u32) {}
+    /// 把远端桌面铺到给定的显示器布局（RDPEDISP）：只有 RDP 支持
+    fn set_monitors(&self, _layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {}
     /// 关闭会话
     fn close(&self);
 }
