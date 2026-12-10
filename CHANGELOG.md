@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
-## [Unreleased]
+## [2.16.0] - 2026-12-10
 
 ### Added
 - The remote desktop picture is now **received incrementally and coalesced per animation frame** (mirroring motty's Present model): a remote sends a few hundred 64×64 tiles right after connecting, and every one of them used to copy the whole screen into the canvas, which saturated the main thread so the picture could not keep up. The wire still only carries the changed rectangles, the buffer accumulates them, and repaints are merged so each animation frame blits the newest state at most once — the initial picture keeps up
