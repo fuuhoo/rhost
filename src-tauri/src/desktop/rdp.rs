@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ironrdp_client::config::{ConfigBuilder, Destination};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
 use ironrdp_pdu::geometry::Rectangle;
@@ -33,8 +34,13 @@ pub struct RdpOptions {
     pub color_depth: u32,
     /// 是否开启有损压缩（画质与带宽的取舍）
     pub lossy_compression: bool,
-    /// 设备缩放（百分比）：100 = 100%，200 = Retina
-    pub device_scale_factor: u32,
+    /// 远端会话的显示缩放（DPI 百分比）：100 = 跟远端默认 DPI 一致，
+    /// 200 = 与本机 Retina 屏的物理大小一致
+    ///
+    /// 这是握手里的 `desktopScaleFactor`（DPI），不是 `deviceScaleFactor`
+    /// （显示器物理像素密度）：后者协议栈只接受 100/140/180，传 200 会让
+    /// 整条连接直接失败。
+    pub desktop_scale_factor: u32,
     /// 剪贴板同步：与远端共享剪贴板（CLIPRDR 通道）
     pub clipboard: bool,
     /// 远端桌面宽度（物理像素）：按本机窗口实际尺寸请求，服务端 1:1 输出，不缩放
@@ -48,7 +54,7 @@ impl Default for RdpOptions {
         Self {
             color_depth: 32,
             lossy_compression: false,
-            device_scale_factor: 100,
+            desktop_scale_factor: 100,
             clipboard: false,
             desktop_width: 1280,
             desktop_height: 800,
@@ -68,13 +74,18 @@ pub struct RdpSession {
     buttons: Arc<std::sync::Mutex<u8>>,
     /// Shift 当前是否按着：按字符发键时用来判断要不要补一个 Shift
     shift: Arc<std::sync::Mutex<bool>>,
+    /// 应用句柄：剪贴板桥只能在**主线程**上创建/轮询/析构，命令层拿不到主线程。
+    /// 独立测试里没有应用上下文（None），此时不启用剪贴板共享
+    app: Option<tauri::AppHandle>,
 }
 
 impl RdpSession {
     /// 建立 RDP 会话并返回句柄
     ///
     /// `host`/`port` 是目标地址，`username`/`password` 是 Windows 账号凭据。
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
+        app: Option<tauri::AppHandle>,
         host: &str,
         port: u16,
         username: &str,
@@ -82,6 +93,7 @@ impl RdpSession {
         opts: RdpOptions,
         frames: tokio::sync::mpsc::Sender<Vec<u8>>,
         clipboard_tx: tokio::sync::mpsc::Sender<String>,
+        notice_tx: crate::desktop::clipboard::NoticeSender,
         rtt_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         pointer_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         exit_tx: tokio::sync::mpsc::Sender<String>,
@@ -105,6 +117,8 @@ impl RdpSession {
 
         let frame_task = frame.clone();
         let frames_task = frames.clone();
+        // 远端剪贴板文本通道（RFB 式的「远端复制文本」）：RDP 走 CLIPRDR 通道，
+        // 远端复制的文本直接落到本机系统剪贴板，不经过这条通道
         let _ = clipboard_tx;
         let rtt_task = rtt_tx.clone();
         let pointer_task = pointer_tx.clone();
@@ -117,6 +131,7 @@ impl RdpSession {
 
         // 协议栈在后台跑：客户端的 future 不是 Send（内部跨 await 持有非 Send 状态），
         // 因此放进独立线程 + 自己的运行时，而不是 tokio::spawn。
+        let app_task = app.clone();
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -127,6 +142,7 @@ impl RdpSession {
             };
             rt.block_on(async move {
                 run_session(
+                    app_task,
                     &host,
                     port,
                     &username,
@@ -137,6 +153,7 @@ impl RdpSession {
                     rtt_task,
                     pointer_task,
                     input_task,
+                    notice_tx,
                     result_tx,
                     exit_task,
                 )
@@ -158,6 +175,7 @@ impl RdpSession {
             input: input_slot,
             buttons: buttons_slot,
             shift: Arc::new(std::sync::Mutex::new(false)),
+            app,
         })
     }
 
@@ -286,19 +304,19 @@ fn pointer_payload_default() -> Vec<u8> {
     pointer_payload_header(0, 0, 0, 0, 0)
 }
 
-/// 0x00RRGGBB 像素 → RGBA 字节（前端按 RGBA 贴 ImageData，alpha 置不透明）
-fn to_rgba(buffer: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(buffer.len() * 4);
-    for px in buffer {
-        let r = (px >> 16) & 0xff;
-        let g = (px >> 8) & 0xff;
-        let b = px & 0xff;
-        out.push(r as u8);
-        out.push(g as u8);
-        out.push(b as u8);
-        out.push(0xff);
-    }
-    out
+/// RDP 的线路像素是 0x00RRGGBB 的 u32；小端机器上它的内存字节序恰好是
+/// B,G,R,X —— 也就是 BGRA，和 CoreGraphics / cairo RGB24 / Windows DIB
+/// 要的顺序一致。于是后端缓冲 → 载荷 → 原生视图一路不用换通道。
+///
+/// 高端平台上字节序相反，转换就不成立了，直接编译不过。
+#[cfg(target_endian = "big")]
+compile_error!("RDP 像素按小端内存序当 BGRA 用，只支持小端平台");
+
+/// u32 像素流 → 等价的 BGRA 字节流（零拷贝，只是换个看法）
+fn bgra_bytes(buffer: &[u32]) -> &[u8] {
+    // SAFETY: u32 数组的内存连续、每元素 4 字节，按字节读同样长度仍在同一块
+    // 分配内；读取长度与对齐都满足 u8 的要求
+    unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, buffer.len() * 4) }
 }
 
 /// 浏览器物理键（`KeyboardEvent.code`）→ PC/AT set-1 扫描码。
@@ -682,9 +700,20 @@ impl DesktopSession for RdpSession {
     }
 
     fn set_clipboard(&self, text: &str) -> Result<(), String> {
-        // 剪贴板通道未启用（ironrdp-cliprdr 可选特性）：首版不支持
-        let _ = text;
-        Ok(())
+        // RDP 共享剪贴板：把文本写进**本机**系统剪贴板。
+        //
+        // 为什么绕一圈走系统剪贴板、而不是直接发一条协议消息：CLIPRDR 的文本、
+        // 图片、文件三种内容走的是同一条路（剪贴板桥在本机剪贴板与远端之间做
+        // 中转），统一走剪贴板三种内容的行为才一致——写进本机剪贴板后，桥会
+        // 侦测到变化并把它推给远端（随后在远端 ⌘V 即可）。
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        let app = self
+            .app
+            .as_ref()
+            .ok_or_else(|| "会话没有应用上下文，无法访问本机剪贴板".to_string())?;
+        app.clipboard()
+            .write_text(text)
+            .map_err(|e| format!("写入本机剪贴板失败: {e}"))
     }
 
     fn set_monitors(&self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
@@ -722,6 +751,30 @@ impl DesktopSession for RdpSession {
         }
     }
 
+    /// Ctrl+Alt+Del 安全序列（SAS）
+    ///
+    /// 服务端靠「Ctrl 与 Alt 都按住时按下 Delete」识别这个组合，
+    /// 所以顺序固定：Ctrl 按下 → Alt 按下 → Delete 按下/抬起 → Alt 抬起 → Ctrl 抬起。
+    /// Delete 是扩展键（0x53 + EXTENDED），走 `scancode` 表。
+    fn ctrl_alt_del(&self) -> Result<(), String> {
+        const SEQ: [(&str, &str, bool); 6] = [
+            ("ControlLeft", "Control", true),
+            ("AltLeft", "Alt", true),
+            ("Delete", "Delete", true),
+            ("Delete", "Delete", false),
+            ("AltLeft", "Alt", false),
+            ("ControlLeft", "Control", false),
+        ];
+        for (code, key, down) in SEQ {
+            self.send_input(DesktopInput::Key {
+                code: code.to_string(),
+                key: key.to_string(),
+                down,
+            })?;
+        }
+        Ok(())
+    }
+
     /// 请求远端桌面改成指定尺寸（display control 通道）。
     ///
     /// 服务端不支持该通道时静默失败：画面按原尺寸缩放显示。
@@ -757,9 +810,10 @@ mod tests {
     }
 
     #[test]
-    fn 像素转换出_不透明_rgba() {
-        let out = to_rgba(&[0x00ff_0000]);
-        assert_eq!(out, vec![0xff, 0x00, 0x00, 0xff]);
+    fn 线路像素就是_bgra_字节() {
+        // 0x00RRGGBB 的 u32 在小端内存里是 B,G,R,X
+        let out = bgra_bytes(&[0x00ff_0000]);
+        assert_eq!(out, &[0x00, 0x00, 0xff, 0x00]);
     }
 
     #[test]
@@ -785,6 +839,79 @@ mod tests {
         assert_eq!(scancode("ControlRight"), Some((0x1e, true)));
         assert_eq!(scancode("ShiftLeft"), Some((0x2a, false)));
     }
+
+    /// 造一个 2×2 的 YUV 4:2:0 画面：亮度两行都是 [0, 255]，色度取中性灰
+    fn 假画面() -> Yuv420Frame {
+        Yuv420Frame::new(2, 2, vec![0, 255, 0, 255], 2, vec![128], vec![128], 1).unwrap()
+    }
+
+    /// 只交 YUV 平面的假解码器
+    struct 假解码器;
+
+    impl H264Decoder for 假解码器 {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Err(DecoderError::msg("用不上"))
+        }
+
+        fn decode_yuv420(&mut self, _data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            Ok(假画面())
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    fn 包装() -> Avc420Only {
+        Avc420Only {
+            inner: Box::new(假解码器),
+            scratch: Yuv420Frame::default(),
+        }
+    }
+
+    #[test]
+    fn 包装把_yuv420转成_rgba() {
+        let mut decoder = 包装();
+        let frame = decoder.decode(b"").expect("应解出画面");
+        assert_eq!((frame.width(), frame.height()), (2, 2));
+        let px = frame.data();
+        // 色度中性时亮度直通：0 → 黑，255 → 白
+        assert_eq!(&px[0..4], &[0, 0, 0, 0xff]);
+        assert_eq!(&px[4..8], &[255, 255, 255, 0xff]);
+        assert_eq!(&px[8..12], &[0, 0, 0, 0xff]);
+        assert_eq!(&px[12..16], &[255, 255, 255, 0xff]);
+    }
+
+    #[test]
+    fn 包装只宣称支持_avc420() {
+        // 这个标志决定协议栈通告哪些能力集：报 false 才会只通告 V8.1(AVC420)
+        assert!(!包装().supports_yuv420());
+    }
+
+    #[test]
+    fn 色彩变换按_bt709_全范围() {
+        // 纯红：MS-RDPEGFX 3.3.8.3.1 的 BT.709 全范围公式给出 (255, 0, 0)
+        let px = yuv_to_rgba(76, 85, 255);
+        assert_eq!(px[0], 255, "红分量应到顶");
+        assert!(px[1] < 64 && px[2] < 64, "绿蓝分量应接近零：{px:?}");
+    }
+
+    #[test]
+    fn 通道夹在_0_到_255() {
+        assert_eq!(clamp_channel(-5), 0);
+        assert_eq!(clamp_channel(300), 255);
+        assert_eq!(clamp_channel(128), 128);
+    }
+
+    #[test]
+    fn 桌面物理尺寸按_dpi_换算() {
+        // 1280 像素 @ 96 DPI（100%）≈ 339 毫米
+        assert_eq!(physical_size_mm(1280, 100), 339);
+        // 缩放 200% 时同样的像素数对应一半的物理尺寸
+        assert_eq!(physical_size_mm(1280, 200), 169);
+        // 缩放为 0 时不给出尺寸
+        assert_eq!(physical_size_mm(1280, 0), 0);
+    }
 }
 
 /// 会话主循环：建客户端 → 跑协议栈 + 事件循环。
@@ -794,6 +921,7 @@ mod tests {
 /// 而不是把整个会话判死——用户仍能用，只是剪贴板不同步。
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
+    app: Option<tauri::AppHandle>,
     host: &str,
     port: u16,
     username: &str,
@@ -804,10 +932,13 @@ async fn run_session(
     rtt: tokio::sync::mpsc::Sender<Vec<u8>>,
     pointer: tokio::sync::mpsc::Sender<Vec<u8>>,
     input_slot: Arc<std::sync::Mutex<Option<ironrdp_client::rdp::RdpInputSender>>>,
+    notice_tx: crate::desktop::clipboard::NoticeSender,
     result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
     exit_tx: tokio::sync::mpsc::Sender<String>,
 ) {
     let mut degraded = false;
+    // 剪贴板桥（macOS 需要自建）：守护对象在会话结束时自动回主线程拆桥
+    let mut bridge: Option<crate::desktop::clipboard::ClipboardBridge> = None;
     loop {
         let config = match build_config(host, port, username, password, opts) {
             Ok(c) => c,
@@ -824,6 +955,37 @@ async fn run_session(
         if let Ok(mut slot) = input_slot.lock() {
             *slot = Some(input.clone());
         }
+
+        // 剪贴板桥：macOS 上 ironrdp-client 只给空实现（StubClipboard），剪贴板与
+        // 文件传输都不通，必须自己接原生后端；Windows/Linux 由协议栈自己接。
+        let client = if opts.clipboard
+            && bridge.is_none()
+            && crate::desktop::clipboard::NEEDS_NATIVE_BRIDGE
+        {
+            match app.as_ref() {
+                // 没有应用上下文（独立测试）就跳过剪贴板
+                None => client,
+                Some(app) => {
+                    match crate::desktop::clipboard::ClipboardBridge::attach(
+                        app,
+                        input.clone(),
+                        notice_tx.clone(),
+                    ) {
+                        Ok((guard, factory)) => {
+                            bridge = Some(guard);
+                            client.with_cliprdr_backend_factory(factory)
+                        }
+                        Err(e) => {
+                            // 拿不到剪贴板不影响会话本身：照常连，只是不同步剪贴板
+                            log::warn!("RDP 剪贴板桥不可用：{e}（本次会话不与远端共享剪贴板）");
+                            client
+                        }
+                    }
+                }
+            }
+        } else {
+            client
+        };
 
         // 客户端带剪贴板后端时不是 Send：留在当前线程的 block_on 里跑，
         // 事件循环另起任务（只持通道，不持客户端）
@@ -844,6 +1006,10 @@ async fn run_session(
                 degraded = true;
                 opts.clipboard = false;
                 log::warn!("服务端不支持剪贴板通道：关闭剪贴板后重连");
+                // 剪贴板通道都没了，桥留着也没用：拆掉（析构要回主线程）
+                if let Some(guard) = bridge.as_mut() {
+                    guard.close();
+                }
                 continue;
             }
             Some(r) => {
@@ -881,9 +1047,25 @@ fn build_config(
         .with_color_depth(opts.color_depth)
         // 画质：关闭有损压缩 = 画面无损但带宽大；开启 = 带宽省、画质略损
         .with_lossy_compression(opts.lossy_compression)
-        // 远端会话的显示缩放（百分比）：100 = 跟远端默认 DPI，
+        // 远端会话的显示缩放（DPI 百分比）：100 = 跟远端默认 DPI，
         // 匹配显示器时传本机显示器的缩放（Retina 为 200）
-        .with_device_scale_factor(opts.device_scale_factor)
+        //
+        // 写进握手的 `desktopScaleFactor`：服务端据此决定远端界面的大小，
+        // 200 表示远端界面与本机 Retina 屏上的物理大小一致。
+        //
+        // 这里**不能**用 `deviceScaleFactor`：协议栈只接受 100/140/180，
+        // 传 200 会让整条连接直接失败（"invalid device scale factor"）；
+        // 而且它是「显示器物理像素密度」，与 DPI 不是一回事。
+        // 对标 motty（`internal/rdpcore/client.go`）：它同样只发
+        // `DesktopScaleFactor`，设备缩放留 0 由协议栈按 100 填。
+        .with_desktop_scale_factor(opts.desktop_scale_factor)
+        // 桌面的物理尺寸（毫米）：服务端据此把远端界面缩放到与本机一致的
+        // 物理大小（对标 motty `internal/rdpcore/client.go`）。超出 10~10000
+        // 毫米的值服务端会忽略。
+        .with_desktop_physical_size(
+            physical_size_mm(opts.desktop_width, opts.desktop_scale_factor),
+            physical_size_mm(opts.desktop_height, opts.desktop_scale_factor),
+        )
         // 剪贴板共享（CLIPRDR）：走系统剪贴板后端，远端复制即本机可粘
         .with_clipboard(if opts.clipboard {
             ironrdp_client::config::ClipboardType::Enable
@@ -901,13 +1083,26 @@ fn build_config(
     // 而不是位图通道那种一块一块的小更新——「一格一格刷」的根源就在那。
     // 需要对比位图通道时用 RHOST_RDP_AVC=0 关掉。
     let builder = if avc_enabled() {
-        log::info!("RDP 图形通道：AVC/H.264（整片画面下发，无方块更新）");
+        log::info!(
+            "RDP 图形通道：图形通道（RDPEGFX），只通告 AVC420 能力集（V8.1），服务端不会发 AVC444"
+        );
         builder.with_graphics_pipeline(true)
     } else {
         log::info!("RDP 图形通道：位图（逐块更新，画面无损但会一块一块刷）");
         builder.with_graphics_pipeline(false)
     };
     builder.build().map_err(|e| format!("RDP 配置无效: {e}"))
+}
+
+/// 像素数 → 毫米：按缩放档位算出的 DPI 换算
+///
+/// DPI = 96 × 缩放百分比 / 100（Windows 的基准是 96 DPI @ 100%）。
+fn physical_size_mm(pixels: u16, scale_percent: u32) -> u32 {
+    let dpi = 96.0 * f64::from(scale_percent) / 100.0;
+    if dpi <= 0.0 {
+        return 0;
+    }
+    (f64::from(pixels) * 25.4 / dpi).round() as u32
 }
 
 /// 是否启用 AVC（H.264）图形通道
@@ -919,21 +1114,124 @@ fn avc_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// H.264 解码器工厂
+/// H.264 解码器工厂：Windows 用系统自带的 Media Foundation 解码器
 ///
-/// 对标 motty（`internal/desktop/rdp/h264.go`）：Windows 用系统自带的
-/// Media Foundation 解码器，其余平台用 bundled OpenH264——motty 走的也是
-/// 系统解码器（hwmediacodec）。bundled OpenH264 解出来的画面在动态场景下
-/// 更容易出现块状伪影，系统解码器没有这个问题。
+/// 对标 motty（`internal/desktop/rdp/h264.go`）：它走的是系统解码器
+/// （hwmediacodec / VideoToolbox）。
 #[cfg(windows)]
-fn h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
+fn base_h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
     ironrdp_client::h264::H264DecoderFactory::media_foundation()
 }
 
 /// H.264 解码器工厂：bundled OpenH264（macOS / Linux）
 #[cfg(not(windows))]
-fn h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
+fn base_h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
     ironrdp_client::h264::H264DecoderFactory::openh264()
+}
+
+/// H.264 解码器工厂：**只解 AVC420** 的包装
+///
+/// 协议栈按「解码器能不能交出 YUV 平面」决定通告哪些图形通道能力集：
+/// 能交就通告 v10.x——按 MS-RDPEGFX 2.2.3.3，那等于宣告支持
+/// AVC444/AVC444v2；不能交就只通告 v8.1(AVC420) 与 v8。服务端会挑它收到的
+/// **最 capable** 的一档，于是改发 AVC444/AVC444v2。那条解码路径上游自己
+/// 都标着「UNTESTED：对 Windows 服务端没有验证过，色度 V 的位置可能不对」
+/// （`ironrdp-egfx/src/avc444.rs` 的 `v2_view_width`），画面会整片错色——
+/// 远看就是一片方块。
+///
+/// 对标 motty（`internal/rdpcore/protocol/egfx/egfx.go` 的
+/// `SendCapsAdvertise`）：它的解码器只解 AVC420，于是**只**通告
+/// v8.1(AVC420) 与 v8，服务端因此只用最简单、验证得最充分的那条路。
+/// 这里用同一手法：把 `supports_yuv420` 报成 false，让协议栈把 v10.x
+/// 那一整族能力集过滤掉。
+///
+/// 解码本身仍然取 YUV 平面，用 MS-RDPEGFX 3.3.8.3.1 规定的 BT.709 全范围
+/// 公式转成 RGBA——与协议栈图形通道自己转出来的颜色完全一致，画面不会有
+/// 任何色偏。
+fn h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
+    let base = base_h264_factory();
+    ironrdp_client::h264::H264DecoderFactory::new(move || {
+        base.create().map(|inner| {
+            Box::new(Avc420Only {
+                inner,
+                scratch: Yuv420Frame::default(),
+            }) as Box<dyn H264Decoder>
+        })
+    })
+}
+
+/// 只解 AVC420 的解码器包装（见 [`h264_factory`]）
+struct Avc420Only {
+    /// 平台解码器（OpenH264 / Media Foundation）
+    inner: Box<dyn H264Decoder>,
+    /// 复用的 YUV 平面，避免每帧重新分配
+    scratch: Yuv420Frame,
+}
+
+impl H264Decoder for Avc420Only {
+    /// 解一帧：取 YUV 平面，按 MS-RDPEGFX 的色彩变换转成 RGBA
+    ///
+    /// 解出来的尺寸可能比远端 surface 大（宏块 16×16 对齐），由协议栈裁剪。
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.inner.decode_yuv420_into(data, &mut self.scratch)?;
+        let picture = &self.scratch;
+        let (w, h) = (usize::from(picture.width()), usize::from(picture.height()));
+        let Some(bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+            return Err(DecoderError::msg("H.264 画面尺寸过大，无法转成 RGBA"));
+        };
+        let mut rgba = vec![0u8; bytes];
+        for row in 0..h {
+            let (Some(luma), Some(u), Some(v)) =
+                (picture.luma_row(row), picture.u_row(row / 2), picture.v_row(row / 2))
+            else {
+                break;
+            };
+            let base = row * w * 4;
+            for (col, &y) in luma.iter().enumerate() {
+                let px = yuv_to_rgba(y, u[col / 2], v[col / 2]);
+                rgba[base + col * 4..base + col * 4 + 4].copy_from_slice(&px);
+            }
+        }
+        Ok(DecodedFrame::new(rgba, w as u32, h as u32))
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        self.inner.decode_yuv420(data)
+    }
+
+    /// **报 false**：让协议栈只通告 AVC420 的能力集（见 [`h264_factory`]）
+    fn supports_yuv420(&self) -> bool {
+        false
+    }
+
+    /// 解码器起不来就如实说：协议栈据此完全不通告 AVC 能力集
+    fn wait_until_ready(&mut self) -> bool {
+        self.inner.wait_until_ready()
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+/// YUV → RGBA：MS-RDPEGFX 3.3.8.3.1 规定的 BT.709 全范围变换
+///
+/// 与协议栈图形通道自己用的公式一致（`ironrdp_egfx::avc444::yuv_to_rgba`）。
+fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let luma = 256 * i32::from(y);
+    let u = i32::from(u) - 128;
+    let v = i32::from(v) - 128;
+    [
+        clamp_channel((luma + 403 * v) >> 8),
+        clamp_channel((luma - 48 * u - 120 * v) >> 8),
+        clamp_channel((luma + 475 * u) >> 8),
+        0xff,
+    ]
+}
+
+/// 夹到 0..=255
+fn clamp_channel(value: i32) -> u8 {
+    value.clamp(0, 255) as u8
 }
 
 /// 出帧节奏：把一段时间内到达的变化合成一帧
@@ -989,14 +1287,14 @@ async fn event_loop(
                         let w = width.get();
                         let h = height.get();
                         let rect = Rect::new(region.left, region.top, region.width(), region.height());
-                        let pixels = to_rgba(&buffer);
                         stat_events += 1;
                         {
                             let mut f = frame.lock().await;
                             if f.size() != (w, h) {
                                 f.resize(w, h);
                             }
-                            f.put_rect(rect, &pixels);
+                            // 线路像素本身就是 BGRA，直接入帧（不用逐像素换通道）
+                            f.put_rect(rect, bgra_bytes(&buffer));
                         }
                         // 变化先攒进画面缓冲，渲染侧按显示刷新率整幅呈现。
                         // 这里只做节流（最多每 16ms 一帧），**不等画面静默**——
@@ -1012,13 +1310,12 @@ async fn event_loop(
                     } => {
                         // 整帧快照（未开启变化区域投递时的兜底）
                         let (w, h) = (width.get(), height.get());
-                        let pixels = to_rgba(&buffer);
                         {
                             let mut f = frame.lock().await;
                             if f.size() != (w, h) {
                                 f.resize(w, h);
                             }
-                            f.put_rect(Rect::new(0, 0, w, h), &pixels);
+                            f.put_rect(Rect::new(0, 0, w, h), bgra_bytes(&buffer));
                         }
                         if flush_at.is_none() {
                             flush_at = Some(Instant::now() + FRAME_INTERVAL);

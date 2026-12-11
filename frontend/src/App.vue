@@ -16,7 +16,7 @@ import { installGlobalShortcuts } from './lib/shortcuts'
 import { installPageCopy } from './lib/pageCopy'
 import { startExternalLinks } from './lib/externalLinks'
 import { startToolboxSessionBroadcast } from './lib/toolboxWindowSync'
-import { appView, desktopFullscreen, rightPanelMaximized, rightPanelVisible } from './stores/session'
+import { appView, desktopWindowFullscreen, initFullscreenWatcher, rightPanelMaximized, rightPanelVisible } from './stores/session'
 import { loadHosts, showNewConn } from './stores/hosts'
 import { loadJumpRoutes } from './stores/jumps'
 import { savedSettings, showSettings } from './stores/settings'
@@ -24,6 +24,7 @@ import { showGroupModal } from './stores/groups'
 import { showPalette, showToolbox } from './lib/uiBus'
 import { loadAppConfig } from './stores/appConfig'
 import { initGlobalErrorReporting, syncLogConfig } from './stores/applog'
+import { initOverlayWatcher } from './stores/desktop'
 import { appWindow, detectPlatform } from './lib/tauri'
 
 // 大弹窗懒加载：关闭时不挂载（不占 DOM）、代码拆出主包延迟解析；
@@ -79,6 +80,11 @@ onMounted(() => {
   uninstallShortcuts = installGlobalShortcuts()
   uninstallPageCopy = installPageCopy()
   uninstallToolboxSync = startToolboxSessionBroadcast()
+  // 浮层探测：原生渲染视图压在画面上时，网页浮层（菜单、模态框）要让它让位，
+  // 否则浮层被远端画面盖住、也点不到
+  initOverlayWatcher()
+  // 原生窗口全屏状态同步：用户用系统手势退出全屏时，标题栏/标签栏要跟着回来
+  void initFullscreenWatcher()
 })
 onBeforeUnmount(() => {
   uninstallShortcuts?.()
@@ -105,6 +111,7 @@ onMounted(async () => {
   const restBoot = (async () => {
     syncLogConfig()
     await loadHosts()
+
     // 跳板路由表：侧栏徽标与主机表单回填都要用，后台加载不阻塞首屏
     void loadJumpRoutes().catch(e => console.warn('加载跳板路由失败:', e))
     void startExternalLinks()
@@ -123,17 +130,17 @@ onMounted(async () => {
 <template>
   <div class="app" :class="[platformClass, { 'is-fullscreen': isFullscreen }]">
     <TitleBar v-if="appView === 'home'" />
-    <!-- 工作台标题栏：远程桌面「铺满窗口」时也保留（用户要求留出窗口标题栏） -->
-    <WbTitleBar v-else />
+    <!-- 工作台标题栏：整个窗口全屏时也一起隐藏（画面占满整屏，只剩远端桌面） -->
+    <WbTitleBar v-else v-show="!desktopWindowFullscreen" />
     <div class="app-body" :class="{ 'rp-maximized': rightPanelVisible && rightPanelMaximized }">
       <HomeView v-show="appView === 'home'" />
       <Workbench v-if="workbenchMounted" v-show="appView === 'workbench'" />
-      <RightPanel v-show="rightPanelVisible && !desktopFullscreen" />
-      <RightIconRail v-if="!desktopFullscreen" />
+      <RightPanel v-show="rightPanelVisible" />
+      <RightIconRail v-if="rightPanelVisible" />
     </div>
 
     <!-- 状态栏提升到 App 层横贯全窗：右侧栏/图标栏底部对齐状态栏上沿，不再覆盖状态栏高度带 -->
-    <StatusBar v-if="appView === 'workbench' && !desktopFullscreen" />
+    <StatusBar v-if="appView === 'workbench'" />
 
     <NewConnectionModal v-if="showNewConn" />
     <SettingsModal v-if="showSettings" />

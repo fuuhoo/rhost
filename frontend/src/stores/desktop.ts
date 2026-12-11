@@ -5,14 +5,15 @@
  * 渲染器：桌面会话由 `DesktopPane.vue` 的画布渲染，而不是 xterm。
  *
  * 画面帧走既有二进制帧协议（1 字节类型 + 4 字节长度）：
- * - 0x0B Desktop：脏矩形 + BGRA 像素
+ * - 0x0B Desktop：脏矩形 + RGBA 像素（后端在画布路径上已从 BGRA 换好）
  * - 0x0C DesktopInfo：协议/远端名/是否加密/尺寸
  * - 0x0D DesktopClipboard：远端剪贴板文本
  */
 
 import { invoke } from '@tauri-apps/api/core'
-import { reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { report } from './applog'
+import { onConfigLoad, patchUiState } from './appConfig'
 
 /** 后端帧类型（与 src-tauri/src/ssh/frame.rs 对应） */
 export const FRAME_DESKTOP = 0x0b
@@ -20,6 +21,58 @@ export const FRAME_DESKTOP_INFO = 0x0c
 export const FRAME_DESKTOP_CLIPBOARD = 0x0d
 export const FRAME_DESKTOP_RTT = 0x0e
 export const FRAME_DESKTOP_POINTER = 0x0f
+/** 远端发来的剪贴板文件（RDP 共享剪贴板） */
+export const FRAME_DESKTOP_CLIPBOARDFILES = 0x10
+
+/* ============================================================
+ *  画面帧率角标与悬浮工具条偏好
+ *
+ *  帧率来自后端的吐帧节奏（原生渲染与画布渲染共用同一来源，数字含义一致），
+ *  前端每秒读一次，画在画面左上角的角标上。
+ *
+ *  角标开关与工具条钉住状态存在 ui_state 节里：重启后仍是用户上次的选择。
+ * ============================================================ */
+
+/** 会话 id → 画面帧率（帧/秒） */
+export const desktopFps = reactive(new Map<string, number>())
+
+/** 帧率角标开关（默认打开） */
+export const desktopFpsBadge = ref(true)
+
+/** 桌面工具条钉住状态（默认不钉：鼠标靠近画面顶部才显示） */
+export const desktopToolbarPinned = ref(false)
+
+/** 读一次后端统计（画面帧率） */
+export async function refreshDesktopFps(id: string) {
+  const backendId = backendIds.get(id)
+  if (!backendId) return
+  try {
+    const res = await invoke<{ fps: number }>('desktop_stats', { backendId })
+    desktopFps.set(id, res?.fps ?? 0)
+  } catch {
+    // 后端没有这个命令（旧版本）时角标留 0，不影响画面
+    desktopFps.set(id, 0)
+  }
+}
+
+/** 帧率角标开关：切一次就落盘 */
+export function setDesktopFpsBadge(on: boolean) {
+  desktopFpsBadge.value = on
+  patchUiState({ desktopFpsBadge: on })
+}
+
+/** 工具条钉住状态：切一次就落盘 */
+export function setDesktopToolbarPinned(on: boolean) {
+  desktopToolbarPinned.value = on
+  patchUiState({ desktopToolbarPinned: on })
+}
+
+// 从 ui_state 恢复两个开关（老配置里没有这两个键时保持默认）
+onConfigLoad(snap => {
+  const ui = snap.uiState as Record<string, unknown>
+  if (typeof ui.desktopFpsBadge === 'boolean') desktopFpsBadge.value = ui.desktopFpsBadge
+  if (typeof ui.desktopToolbarPinned === 'boolean') desktopToolbarPinned.value = ui.desktopToolbarPinned
+})
 
 /** 会话信息（后端 DesktopInfo） */
 export interface DesktopInfo {
@@ -149,6 +202,13 @@ export const infos = reactive(new Map<string, DesktopInfo>())
 /** 远端剪贴板文本（会话 id → 文本） */
 export const remoteClipboards = reactive(new Map<string, string>())
 
+/**
+ * 远端发来的剪贴板文件（会话 id → 文件名 + 递增序号）
+ *
+ * seq 用来识别「又来了一批」：同名文件重复传输时 names 一样，只看名字不会再次提示。
+ */
+export const remoteClipFiles = reactive(new Map<string, { names: string[]; seq: number }>())
+
 /** 画面帧 sink（会话 id → 回调）：帧解码后交给渲染器 */
 type FrameSink = (info: DesktopInfo | null, surface: DesktopSurface) => void
 const sinks = new Map<string, FrameSink>()
@@ -171,14 +231,16 @@ export function clearDesktop(id: string) {
   backendIds.delete(id)
   infos.delete(id)
   remoteClipboards.delete(id)
+  remoteClipFiles.delete(id)
   nativeViews.delete(id)
+  desktopFps.delete(id)
 }
 
 /**
  * 应用一帧画面更新。
  *
  * payload 布局：`[w:u16][h:u16][rects:u16]` + 每矩形 `(x,y,w,h):u16`
- * + 各矩形像素（BGRA，行紧排）。
+ * + 各矩形像素（RGBA，行紧排）。
  */
 export function applyDesktopFrame(id: string, payload: Uint8Array) {
   if (payload.length < 6) return
@@ -224,7 +286,7 @@ export function applyDesktopFrame(id: string, payload: Uint8Array) {
     const need = r.w * r.h * 4
     if (off + need > payload.length) break
     // 逐行拷贝：矩形宽度与画面宽度不一致时不能整块贴
-    // alpha 由后端保证不透明（RDP/VNC 都在后端转 RGBA 时定死 0xff），
+    // alpha 由后端保证不透明（转 RGBA 时定死 0xff），
     // 这里不再逐像素补 alpha——省掉一整趟对每个像素的额外写入
     for (let row = 0; row < r.h; row++) {
       const src = off + row * r.w * 4
@@ -271,10 +333,29 @@ export function applyDesktopClipboard(id: string, payload: Uint8Array) {
   remoteClipboards.set(id, textDecoder.decode(payload))
 }
 
+/**
+ * 处理远端发来的剪贴板文件帧
+ *
+ * payload 为 JSON `{"names":["a.txt"],"seq":1}`。
+ */
+export function applyDesktopClipboardFiles(id: string, payload: Uint8Array) {
+  try {
+    const data = JSON.parse(textDecoder.decode(payload)) as { names?: string[]; seq?: number }
+    const names = Array.isArray(data.names) ? data.names.filter(n => typeof n === 'string') : []
+    if (!names.length) return
+    remoteClipFiles.set(id, { names, seq: data.seq ?? 0 })
+  } catch {
+    // 单帧解析失败不影响会话
+  }
+}
+
 /** 送输入事件到后端 */
 export async function sendDesktopInput(id: string, ev: DesktopInputEvent) {
   const backendId = backendIds.get(id)
   if (!backendId) return
+  // 让位中（浮层压着画面）：原生视图退场后鼠标事件落到网页上，
+  // 这时不能再往远端发输入，否则远端光标会在浮层底下乱跑
+  if (suspendedViews.get(id)) return
   try {
     await invoke('desktop_input', { backendId, input: ev })
   } catch (e) {
@@ -320,6 +401,83 @@ export interface NativeViewState {
 /** 会话 id → 原生渲染状态 */
 export const nativeViews = reactive(new Map<string, NativeViewState>())
 
+/* ============================================================
+ *  浮层让位：原生视图退场，网页浮层才看得见、点得到
+ *
+ *  原生渲染视图是 webview 之上的兄弟视图，画面矩形内的网页浮层（菜单、
+ *  模态框）会被它盖住，也收不到点击——原生层会吞掉画面矩形内的鼠标事件。
+ *  有浮层时让原生视图退场：后端把画布矩形置零 → 隐藏视图并放行鼠标事件；
+ *  退场前最后一帧送到前端画到画布上，画面位置留一张静止画面，不至于空白。
+ * ============================================================ */
+
+/** 会话 id → 原生视图是否让位中 */
+const suspendedViews = reactive(new Map<string, boolean>())
+
+/** 会话 id → 最近一次上报给后端的画布矩形（复位时用） */
+const lastNativeRects = reactive(
+  new Map<string, { rect: CanvasRect; dpr: number; mode: 'fit' | 'actual' }>(),
+)
+
+/** 原生视图是否让位中 */
+export function isNativeSuspended(id: string): boolean {
+  return suspendedViews.get(id) === true
+}
+
+/** 让位 / 复位某个会话的原生视图 */
+export async function setNativeViewSuspended(id: string, on: boolean) {
+  const backendId = backendIds.get(id)
+  if (!backendId) return
+  suspendedViews.set(id, on)
+  try {
+    if (on) {
+      await invoke('desktop_view_suspend', { backendId, suspended: true })
+      return
+    }
+    const last = lastNativeRects.get(id)
+    if (!last) return
+    await invoke('desktop_view_update', {
+      backendId,
+      payload: { rect: last.rect, dpr: last.dpr, mode: last.mode },
+    })
+  } catch (e) {
+    console.warn('原生视图让位/复位失败:', e)
+  }
+}
+
+/** 是否有浮层压在画面上 */
+export const overlayActive = ref(false)
+
+/**
+ * 浮层探测：看页面上有没有遮罩或菜单
+ *
+ * 全应用的模态框统一用 `.mask show` 遮罩、右键菜单用 `.ctx-menu`，都挂在
+ * body 下。用一个观察器盯着 DOM，浮层出现/消失都能发现——比逐个组件登记更
+ * 可靠：新加的弹窗不用记得登记，也不会出现「关了没销账、原生视图永远退场」。
+ */
+let overlayObserver: MutationObserver | null = null
+
+function refreshOverlayState() {
+  const has = document.querySelector('.mask.show, .ctx-menu') !== null
+  if (has === overlayActive.value) return
+  overlayActive.value = has
+}
+
+/** 安装浮层探测（应用启动时调一次） */
+export function initOverlayWatcher() {
+  if (overlayObserver) return
+  overlayObserver = new MutationObserver(refreshOverlayState)
+  overlayObserver.observe(document.body, { childList: true, subtree: true })
+  refreshOverlayState()
+}
+
+// 浮层出现 / 消失 → 原生视图让位 / 复位
+watch(overlayActive, on => {
+  for (const [id, st] of nativeViews) {
+    if (!st.native) continue
+    void setNativeViewSuspended(id, on)
+  }
+})
+
 /** 画布矩形（CSS 像素，视口坐标） */
 export interface CanvasRect {
   x: number
@@ -350,6 +508,8 @@ export async function attachNativeView(
       payload: { rect, dpr, mode },
     })
     nativeViews.set(id, res)
+    // 记下矩形：让位结束后要按真实矩形把原生视图放回来
+    lastNativeRects.set(id, { rect, dpr, mode })
     return res.native ? 'ok' : 'fail'
   } catch (e) {
     console.warn('挂载原生渲染视图失败，改用画布渲染:', e)
@@ -371,6 +531,8 @@ export async function updateNativeView(
 ) {
   const backendId = backendIds.get(id)
   if (!backendId) return
+  // 记下矩形：让位结束后要按真实矩形把原生视图放回来
+  lastNativeRects.set(id, { rect, dpr, mode })
   try {
     await invoke('desktop_view_update', {
       backendId,
@@ -386,6 +548,8 @@ export async function detachNativeView(id: string) {
   const backendId = backendIds.get(id)
   if (!backendId) return
   nativeViews.delete(id)
+  suspendedViews.delete(id)
+  lastNativeRects.delete(id)
   try {
     await invoke('desktop_view_detach', { backendId })
   } catch (e) {

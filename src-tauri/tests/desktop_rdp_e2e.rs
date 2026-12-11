@@ -45,10 +45,13 @@ fn rdp_password() -> String {
 async fn desktop_rdp_receives_framebuffer() {
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (clip_tx, _clip_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (notice_tx, _notice_rx) =
+        tokio::sync::mpsc::channel::<rhost_lib::desktop::clipboard::ClipboardNotice>(8);
     let (rtt_tx, _rtt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (pointer_tx, _pointer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (exit_tx, _exit_rx) = tokio::sync::mpsc::channel::<String>(8);
     let session = match RdpSession::connect(
+        None,
         &rdp_host(),
         rdp_port(),
         &rdp_user(),
@@ -56,6 +59,7 @@ async fn desktop_rdp_receives_framebuffer() {
         RdpOptions::default(),
         frame_tx,
         clip_tx,
+        notice_tx,
         rtt_tx,
         pointer_tx,
         exit_tx,
@@ -81,6 +85,27 @@ async fn desktop_rdp_receives_framebuffer() {
     let h = u16::from_be_bytes([payload[2], payload[3]]);
     assert!(w > 0 && h > 0, "画面尺寸应为正：{w}x{h}");
     eprintln!("RDP 画面尺寸 {w}x{h}，帧 {} 字节", payload.len());
+
+    // 载荷自洽：矩形表声明的像素总量要与实际字节数一致。
+    // 对不上说明编码与解码对不齐（或载荷被截断），画面只会画出半张。
+    let count = u16::from_be_bytes([payload[4], payload[5]]) as usize;
+    let mut off = 6usize;
+    let mut declared = 0usize;
+    for _ in 0..count {
+        assert!(off + 8 <= payload.len(), "矩形表被截断");
+        let rw = u16::from_be_bytes([payload[off + 4], payload[off + 5]]) as usize;
+        let rh = u16::from_be_bytes([payload[off + 6], payload[off + 7]]) as usize;
+        declared += rw * rh * 4;
+        off += 8;
+    }
+    assert_eq!(
+        payload.len(),
+        off + declared,
+        "画面载荷长度应等于矩形表加像素量：{} != {} + {}",
+        payload.len(),
+        off,
+        declared
+    );
 
     use rhost_lib::desktop::DesktopSession;
     session.close();

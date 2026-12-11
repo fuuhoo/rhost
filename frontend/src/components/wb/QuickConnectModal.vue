@@ -54,6 +54,7 @@ function close() {
   showQuickConnect.value = false
 }
 
+
 function pick(h: Host) {
   if (h.status === 'offline') return
   close()

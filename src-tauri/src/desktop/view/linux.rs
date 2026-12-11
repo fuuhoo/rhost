@@ -272,9 +272,9 @@ impl PlatformView {
             let shared = shared.clone();
             area.connect_scroll_event(move |_, event| {
                 let geom = *shared.geom.lock().unwrap();
-                let (px, py, _, _) = geom.picture();
                 let (x, y) = event.position();
-                let (rx, ry) = geom.to_remote(geom.canvas.x + px + x, geom.canvas.y + py + y);
+                // 绘制区盖住的正是画面矩形：区内坐标直接换算成远端像素
+                let (rx, ry) = geom.picture_to_remote(x, y);
                 let (dx, dy) = match event.direction() {
                     gdk::ScrollDirection::Up => (0, -1),
                     gdk::ScrollDirection::Down => (0, 1),
@@ -312,8 +312,8 @@ impl PlatformView {
 /// 绘制区坐标 → 远端像素，并发一次指针事件
 fn send_pointer(shared: &Arc<Shared>, buttons: &Arc<Mutex<u8>>, x: f64, y: f64) {
     let geom = *shared.geom.lock().unwrap();
-    let (px, py, _, _) = geom.picture();
-    let (rx, ry) = geom.to_remote(geom.canvas.x + px + x, geom.canvas.y + py + y);
+    // 绘制区盖住的正是画面矩形：区内坐标直接换算成远端像素
+    let (rx, ry) = geom.picture_to_remote(x, y);
     let mask = *buttons.lock().unwrap();
     (shared.input)(DesktopInput::Pointer {
         x: rx,

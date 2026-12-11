@@ -51,7 +51,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 5;
 
 /// X.224 Connection Request（TPKT + CR TPDU + RDP 协商请求）
 ///
-/// ```
+/// ```text
 /// 03 00 00 13   TPKT：版本 3，长度 19
 /// 0e            X.224 长度指示（覆盖后面的 14 字节）
 /// e0            X.224 CR（连接请求）

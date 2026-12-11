@@ -167,11 +167,10 @@ async fn handle_event(
 ) -> bool {
     match ev {
         vnc::VncEvent::RawImage(rect, data) => {
-            // 线路格式是 BGRA（RFB 像素格式），转成 RGBA 再入帧：
-            // 前端按 RGBA 贴 ImageData，不换会红蓝颠倒
-            let rgba = bgra_to_rgba(&data);
+            // 线路格式就是 BGRA（RFB 像素格式），和后端缓冲、原生视图同序，
+            // 直接入帧即可，不用逐像素换通道
             let mut f = frame.lock().await;
-            f.put_rect(to_rect(rect), &rgba);
+            f.put_rect(to_rect(rect), &data);
             if let Some(payload) = crate::desktop::encode_update(&mut f) {
                 let _ = frames.send(payload).await;
             }
@@ -210,22 +209,6 @@ async fn handle_event(
     }
     let _ = client;
     true
-}
-
-/// BGRA 字节流 → RGBA（逐像素交换蓝与红，alpha 统一置不透明）
-///
-/// alpha 必须在后端定死：前端贴图前不再逐像素补 alpha，
-/// 省掉一整趟对每个像素的额外写入。
-fn bgra_to_rgba(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; data.len()];
-    for (i, px) in data.chunks_exact(4).enumerate() {
-        let o = i * 4;
-        out[o] = px[2]; // R
-        out[o + 1] = px[1]; // G
-        out[o + 2] = px[0]; // B
-        out[o + 3] = 0xff; // A：RFB 像素是不透明的，服务端给 0 也要顶成不透明
-    }
-    out
 }
 
 fn to_rect(r: vnc::Rect) -> Rect {
@@ -398,19 +381,6 @@ pub const fn button_mask(left: bool, middle: bool, right: bool) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bgra_转_rgba_交换红蓝() {
-        let out = bgra_to_rgba(&[0x00, 0x00, 0xff, 0xff]);
-        assert_eq!(out, vec![0xff, 0x00, 0x00, 0xff]);
-    }
-
-    #[test]
-    fn bgra_转_rgba_强制不透明() {
-        // 服务端把 alpha 给 0 时也要顶成不透明，否则画面会透出系统壁纸
-        let out = bgra_to_rgba(&[0x11, 0x22, 0x33, 0x00]);
-        assert_eq!(out, vec![0x33, 0x22, 0x11, 0xff]);
-    }
 
     #[test]
     fn 按钮掩码按位组合() {

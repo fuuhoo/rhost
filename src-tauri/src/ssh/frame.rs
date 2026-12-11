@@ -55,6 +55,10 @@ pub enum FrameType {
     /// 远端鼠标指针形状（payload 为 `[kind:u8][w:u16][h:u16][hotspot_x:u16]
     /// [hotspot_y:u16]` + RGBA 像素；kind：0=系统默认，1=隐藏，2=位图）
     DesktopPointer = 0x0F,
+    /// 远端发来的剪贴板文件（payload 为 JSON `{"names":["a.txt"],"seq":1}`）。
+    /// RDP 共享剪贴板时，远端复制的文件会落到本机剪贴板（稀疏占位，访达粘贴
+    /// 时才去远端取字节），前端据此提示「文件已就位，可以粘贴保存」。
+    DesktopClipboardFiles = 0x10,
 }
 
 impl FrameType {

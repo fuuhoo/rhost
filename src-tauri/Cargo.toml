@@ -68,8 +68,24 @@ vnc-rs = "0.6"
 # openh264：bundled OpenH264（C++ 编译）——图形通道的 H.264 解码器，
 # Windows 亦可用系统 Media Foundation；macOS/Linux 靠这个 bundled 版本
 ironrdp-client = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12", features = ["rustls", "clipboard", "openh264"] }
+# RDP 剪贴板（CLIPRDR）胶水：ironrdp-client 的 clipboard 特性其实已经带上了这两个
+# crate（Windows 用 WinClipboard、Linux 用 LinuxClipboard、macOS 落到空实现的
+# StubClipboard）。这里显式依赖，是为了在 macOS 上自己接 ironrdp-cliprdr-native 的
+# MacClipboard——它是唯一支持「文件列表」传输的 macOS 后端（远端复制文件 → 本机
+# 剪贴板发布稀疏占位，访达粘贴时才去远端取字节）。
+# 必须与 ironrdp-client 同 rev：不同 rev 的两份 pdu 类型不能通用。
+ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
+# AsAny：实现 CliprdrBackend 必须带上它（上游的 trait 约束）。这里要包一层
+# 原生后端来监听「远端是否接受了我们的格式清单」，所以得自己实现这个 trait。
+# 与 ironrdp-cliprdr 同源同一 rev，否则两份 AsAny 类型不是同一个 trait。
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
+ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
 # 输入事件类型与客户端同源（同一 git rev，否则 crates.io 与 git 两份 pdu 类型不通用）
 ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
+# 图形通道的解码器接口（H264Decoder / Yuv420Frame）：要把能力集限制在
+# AVC420，就得自己包一层解码器。同一个 git rev，特性与 ironrdp-client 统一
+# （它已经打开了 openh264-bundled）
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
 smallvec = "1.15"
 # 本机显示器枚举（全屏时把远端铺到所有显示器：RDPEDISP 显示器布局）
 display-info = "0.5"

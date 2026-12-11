@@ -7,19 +7,24 @@
  * 输入流：画布上的键鼠事件 → stores/desktop.ts → 后端 → 远端
  */
 import { invoke } from '@tauri-apps/api/core'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  attachDesktop, attachNativeView, backendIds, desktopPointers, desktopRtt,
-  desktopScaleMode, detachNativeView, infos, nativeViews, remoteClipboards, sendDesktopInput,
-  setRemoteClipboard, surfaces, unattachDesktop, updateNativeView, type DesktopSurface,
+  attachDesktop, attachNativeView, backendIds, desktopFps, desktopFpsBadge,
+  desktopPointers, desktopRtt, desktopScaleMode, desktopToolbarPinned,
+  detachNativeView, infos, isNativeSuspended, nativeViews, refreshDesktopFps,
+  remoteClipboards, remoteClipFiles, sendDesktopInput, setDesktopFpsBadge, setDesktopToolbarPinned,
+  setRemoteClipboard, surfaces, unattachDesktop, updateNativeView,
+  type DesktopSurface,
 } from '../../stores/desktop'
 import {
-  activeSession, activeSessionId, attachDesktopSession, closeSession, desktopFullscreen,
-  desktopWindowFullscreen, reconnectBackend, sessions, setDesktopFullscreen,
-  setDesktopWindowFullscreen,
+  activeSession, activeSessionId, attachDesktopSession, closeSession,
+  desktopWindowFullscreen, reconnectBackend, sessions, setDesktopWindowFullscreen,
 } from '../../stores/session'
 import { toast } from '../../composables/useToast'
 import { report } from '../../stores/applog'
+import { updateHost } from '../../stores/hosts'
+import DesktopTabStrip from './DesktopTabStrip.vue'
+import type { Host } from '../../types'
 import { detectPlatform } from '../../lib/tauri'
 
 /** 会话 id → 画布元素 */
@@ -41,7 +46,28 @@ const paintPending = new Set<string>()
 const paintStats = new Map<string, { frames: number; rects: number; ms: number; at: number }>()
 
 const wrapEl = ref<HTMLElement | null>(null)
+/** 画面区（.dt-stage）：尺寸变化才是原生视图要跟着动的信号 */
+const stageEl = ref<HTMLElement | null>(null)
 let resizeObs: ResizeObserver | null = null
+
+/* ---- 悬浮工具条（HUD）---- */
+
+/** HUD 元素：量它的高度就知道画面要让出多少 */
+const hudEl = ref<HTMLElement | null>(null)
+/** HUD 实测高度（px）：画面顶部要让出这一条 */
+const hudH = ref(0)
+/** 指针是否在工具条上 */
+const hudHover = ref(false)
+/** 指针靠近顶部唤出的状态（钉住 / 面板展开时不靠它） */
+const hudByPointer = ref(false)
+/** HUD 高度观察器：工具条内容变了要重新量 */
+let hudObs: ResizeObserver | null = null
+/** 收起前的停留时间（ms）：指针离开后还留一会儿，别一碰就走 */
+const HUD_LINGER_MS = 2500
+/** 自动收起的计时器 */
+let hudTimer: number | null = null
+/** 帧率统计轮询定时器 */
+let fpsTimer: number | null = null
 
 /** 桌面会话（connType 为 vnc/rdp） */
 const desktopSessions = computed(() => sessions.value.filter(s => s.host.connType === 'vnc' || s.host.connType === 'rdp'))
@@ -70,6 +96,27 @@ function isNative(id: string | null): boolean {
 
 /** 远端剪贴板文本 */
 const remoteClip = computed(() => (activeId.value ? remoteClipboards.get(activeId.value) ?? '' : ''))
+/** 远端发来的剪贴板文件（共享剪贴板时，远端复制的文件会落到本机剪贴板） */
+const remoteFiles = computed(() => {
+  const id = activeId.value
+  return id ? remoteClipFiles.get(id) ?? null : null
+})
+/** 已经提示过的远端文件批次（会话 id → seq）：换标签页时不重复提示旧批次 */
+const fileNoticeSeq = new Map<string, number>()
+/** 远端发来新文件 → 提示（在访达里 ⌘V 即可保存到本机） */
+watch(() => remoteFiles.value?.seq, seq => {
+  const id = activeId.value
+  const files = remoteFiles.value
+  if (!id || seq == null || !files?.names.length) return
+  if ((fileNoticeSeq.get(id) ?? -1) >= seq) return
+  fileNoticeSeq.set(id, seq)
+  const names = files.names
+  toast(
+    `远端复制了 ${names.length} 个文件到本机剪贴板：${names.join('、')}（在访达中按 ⌘V 即可保存）`,
+    'ok',
+    4500,
+  )
+})
 /** 链路延迟（RDP 服务端自报）；主机没开「显示 RTT」时不显示 */
 const rttText = computed(() => {
   const id = activeId.value
@@ -135,13 +182,26 @@ function computeViewMap(id: string) {
   const size = remoteSize(id)
   if (!size.width || !size.height || rect.width <= 0 || rect.height <= 0) return null
   const dpr = window.devicePixelRatio || 1
+  // 顶部让出 HUD 带（悬浮工具条 + 帧率角标）：
+  // 只有画面矩形之外的网页元素才看得见、点得到（原生视图盖在 webview 之上）
+  const band = hudH.value
+  const availH = Math.max(1, rect.height - band)
   const oneToOne = desktopScaleMode.value !== 'fit'
   // scale：一个远端像素占多少 CSS 像素
-  const scale = oneToOne
+  let scale = oneToOne
     ? 1 / dpr
-    : Math.min(rect.width / size.width, rect.height / size.height, MAX_SCALE)
+    : Math.min(rect.width / size.width, availH / size.height, MAX_SCALE)
+  // 1:1 的画面比画面区大时（远端分辨率高于窗口）退回适应窗口。
+  //
+  // 画面一旦超出画面区，原生视图（webview 之上的兄弟视图）就会盖住工具条与
+  // 工具条面板，前端画布也会溢出画面区——两层都会糊到面板上。后端原生视图按
+  // 前端上报的矩形摆放，两边必须用同一条缩放规则，否则画面与鼠标坐标会错开。
+  if (oneToOne && (size.width * scale > rect.width + 0.5 || size.height * scale > availH + 0.5)) {
+    scale = Math.min(rect.width / size.width, availH / size.height, MAX_SCALE)
+  }
   let dx = (rect.width - size.width * scale) / 2
-  let dy = (rect.height - size.height * scale) / 2
+  // 画面在舞台里的原点：HUD 带下方居中（带的高度算进偏移，鼠标换算才对得上）
+  let dy = band + (availH - size.height * scale) / 2
   if (oneToOne && dpr > 0) {
     // 1:1 时把原点对齐到设备像素网格（motty place() 的 snap）
     dx = Math.round(dx * dpr) / dpr
@@ -207,8 +267,9 @@ function paint(id: string, surface: DesktopSurface) {
   const canvas = canvasEls.get(id)
   if (!canvas || !surface.image) return
   if (!layoutCanvas(id)) return
-  // 原生渲染时画面由平台子视图负责，这里不再画
-  if (isNative(id)) return
+  // 原生渲染时画面由平台子视图负责，这里不再画；
+  // 让位中（浮层压着画面）除外——原生视图退场了，画面要靠画布上那张静止帧撑着
+  if (isNative(id) && !isNativeSuspended(id)) return
 
   // 后备存储 = 远端原生分辨率（固定，不随容器变化）
   const resized = canvas.width !== surface.width || canvas.height !== surface.height
@@ -300,6 +361,7 @@ function toRemote(id: string, ev: { clientX: number; clientY: number }): { x: nu
 function onKeyDown(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   if (!paneVisible()) return
   // 浏览器默认行为会吃掉这些键（Tab 切焦点、F5 刷新、⌘R 刷新等）
   ev.preventDefault()
@@ -312,6 +374,7 @@ function onKeyDown(ev: KeyboardEvent) {
 function onKeyUp(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   if (!paneVisible()) return
   ev.preventDefault()
   if (composing || ev.isComposing || ev.key === 'Process') return
@@ -342,35 +405,16 @@ function isUserTyping(el: EventTarget | null) {
   return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable
 }
 
-/** 全屏时工具条是否浮出（鼠标移到画面顶部时出现，移开即收） */
-const chromeVisible = ref(false)
-
-/**
- * 全屏时把鼠标移到画面顶部 → 浮出工具条（用来退出全屏/断开）
- *
- * Esc 不占用（那是远端最常用的键），所以全屏的退路就靠这里 + F11。
- */
-function onWrapMouseMove(ev: MouseEvent) {
-  if (!desktopFullscreen.value) {
-    chromeVisible.value = false
-    return
-  }
-  const stage = wrapEl.value?.querySelector('.dt-stage')
-  if (!stage) return
-  const top = stage.getBoundingClientRect().top
-  chromeVisible.value = ev.clientY - top < 90
-}
-
 function onWindowKeyDown(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   if (!paneVisible()) return
   // F11 退出系统全屏；Esc 不拦——它是远端最常用的键（关对话框、退出程序），
   // 远端收不到 Esc 比看不见退路更麻烦，退出系统全屏用 F11 或鼠标移到画面顶部唤出工具条
-  if (ev.key === 'F11' && (desktopWindowFullscreen.value || desktopFullscreen.value)) {
+  if (ev.key === 'F11' && desktopWindowFullscreen.value) {
     ev.preventDefault()
-    if (desktopWindowFullscreen.value) void setDesktopWindowFullscreen(false)
-    else setDesktopFullscreen(false)
+    void setDesktopWindowFullscreen(false)
     return
   }
   if (ev.target === imeEl.value) return // IME 框自己有处理，避免重复发
@@ -384,6 +428,7 @@ function onWindowKeyDown(ev: KeyboardEvent) {
 function onWindowKeyUp(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   if (!paneVisible()) return
   if (ev.target === imeEl.value) return
   if (isUserTyping(ev.target)) return
@@ -396,6 +441,7 @@ function onWindowKeyUp(ev: KeyboardEvent) {
 function onMouseMove(ev: MouseEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   const { x, y } = toRemote(id, ev)
   const buttons = buttonMasks.get(id) ?? 0
   void sendDesktopInput(id, { type: 'pointer', x, y, buttons })
@@ -404,6 +450,7 @@ function onMouseMove(ev: MouseEvent) {
 function onMouseDown(ev: MouseEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   ev.preventDefault()
   // 焦点给 IME 输入框：按键与输入法组合都从这里走
   imeEl.value?.focus()
@@ -419,6 +466,7 @@ function onMouseDown(ev: MouseEvent) {
 function onMouseUp(ev: MouseEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   ev.preventDefault()
   const { x, y } = toRemote(id, ev)
   let mask = buttonMasks.get(id) ?? 0
@@ -432,6 +480,7 @@ function onMouseUp(ev: MouseEvent) {
 function onWheel(ev: WheelEvent) {
   const id = activeId.value
   if (!id) return
+  if (inputReleased.value) return
   ev.preventDefault()
   // 原生层已经吃掉滚轮（macOS）时前端不再重复发；
   // Windows 的滚轮只发给焦点窗口，原生子视图收不到，仍由前端补发
@@ -501,21 +550,168 @@ async function pushClipboard() {
   }
 }
 
+/* ============================================================
+ *  工具条菜单（对标 motty 的桌面工具条）
+ * ============================================================ */
+/** 远端 DPI 缩放档位：对标 motty 的 scaleLevels */
+const SCALE_LEVELS = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
+
+/** 常用远端分辨率（display control 通道即时切换） */
+const RESOLUTIONS: [number, number][] = [
+  [1024, 768], [1280, 720], [1280, 800], [1440, 900],
+  [1600, 900], [1920, 1080], [2560, 1440],
+]
+
+/** 当前会话是不是 RDP（VNC 没有 Ctrl+Alt+Del，也没有分辨率通道） */
+const isRdp = computed(() => activeSession.value?.host.connType === 'rdp')
+
 /**
- * 铺满窗口：隐藏应用外壳（页签、侧栏、状态栏、底部文件面板），画面填满窗口。
+ * 主机是否开启了 RDP 共享剪贴板
  *
- * 标题栏**保留**（用户要求留出窗口标题栏）。
- * 注意这不是系统全屏——窗口本身不动，用户随时能还原，也不会「进得去出不来」。
+ * 这是握手参数（建连时决定要不要开 CLIPRDR 通道），改后要重连才生效。
  */
-function toggleFullscreen() {
-  setDesktopFullscreen(!desktopFullscreen.value)
+const rdpClipShared = computed(() => !!activeSession.value?.host.rdpClipboard)
+
+/** 说明 RDP 共享剪贴板的行为（点一下说明，比两个一次性按钮更有用） */
+function explainRdpClipboard() {
+  if (!rdpClipShared.value) {
+    toast('本主机未开启「共享剪贴板」：在主机设置里打开后重连，才能与远端互传文本与文件', 'warn', 3200)
+    return
+  }
+  toast('共享剪贴板已开启：远端复制的文本/文件直接落在本机剪贴板；本机复制的文件可在远端粘贴', 'ok', 3200)
 }
 
 /**
- * 系统全屏：切到原生窗口全屏（接管整块屏幕）。
+ * 1:1 的画面比画面区大时（远端分辨率高于窗口）已退回适应窗口
  *
- * 只有用户显式点击才切；F11 可以退出。退出系统全屏后仍保持「铺满窗口」，
- * 画面不会突然掉回小窗口。
+ * 画面一旦超出画面区，原生视图（webview 之上的兄弟视图）就会盖住工具条与
+ * 工具条面板，工具条上的提示要写清楚，别让人以为还是 1:1。
+ */
+const oneToOneDegraded = computed(() => {
+  const id = activeId.value
+  if (!id || desktopScaleMode.value === 'fit') return false
+  const stage = stageEl.value
+  const size = remoteSize(id)
+  if (!stage || !size.width || !size.height) return false
+  const r = stage.getBoundingClientRect()
+  if (r.width <= 0 || r.height <= 0) return false
+  const dpr = window.devicePixelRatio || 1
+  // 与 computeViewMap 同一把尺：顶部还要让出 HUD 带
+  const availH = Math.max(1, r.height - hudH.value)
+  return size.width / dpr > r.width + 0.5 || size.height / dpr > availH + 0.5
+})
+
+/**
+ * 工具条面板：展开在工具条与画面之间的一行。
+ *
+ * 为什么不用浮层下拉菜单（原来的 ContextMenu）：原生渲染视图是 webview 的
+ * 兄弟视图、盖在 webview 之上，浮在画面矩形上的浮层会被画面盖住、点不到
+ * （原生层还会在画面矩形内吞掉鼠标事件，浮层在画面上时根本收不到点击）。
+ * 面板落在画面矩形之外，永远可见可点；代价是画面区让出这一行的高度
+ * （画面区尺寸变了，原生视图几何会跟着更新）。
+ */
+type PanelKind = 'tabs' | 'quality' | 'resolution' | null
+const panelKind = ref<PanelKind>(null)
+
+/** 点同一个按钮收起，点另一个按钮换面板 */
+function togglePanel(kind: Exclude<PanelKind, null>) {
+  panelKind.value = panelKind.value === kind ? null : kind
+}
+
+/** 当前画质档位（面板上标出当前选中项） */
+const qualityState = computed(() => {
+  const host = activeSession.value?.host
+  return {
+    depth: host?.rdpColorDepth ?? 32,
+    lossy: !!host?.rdpLossy,
+    scale: host?.rdpScale ?? '100',
+  }
+})
+
+/** 当前远端分辨率档位 */
+const resolutionState = computed(() => {
+  const host = activeSession.value?.host
+  return {
+    follow: !!host?.rdpFollowSize,
+    width: host?.rdpWidth,
+    height: host?.rdpHeight,
+  }
+})
+
+// 切到非桌面会话时整个面板被隐藏：回来时别留着一行空的
+watch(activeId, id => { if (!id) panelKind.value = null })
+
+/** 改连接级画质：写回主机配置并重连（色深/压缩/DPI 都是握手参数） */
+async function applyQuality(patch: Partial<Host>) {
+  const s = activeSession.value
+  const host = s?.host
+  if (!s || !host) return
+  panelKind.value = null
+  await updateHost(host.id, patch, host.connType)
+  await reconnectBackend(s.id)
+  toast('画质已更新，正在重连', 'ok', 1500)
+}
+
+/** 改远端分辨率：display control 通道即时生效，同时写回主机配置 */
+async function applyResolution(w?: number, h?: number) {
+  const s = activeSession.value
+  const host = s?.host
+  const backendId = s ? backendIds.get(s.id) : undefined
+  panelKind.value = null
+  if (!host) return
+  // 固定尺寸与「跟随窗口」互斥：选固定尺寸就取消跟随，跟随窗口就清掉固定尺寸
+  const follow = w === undefined && h === undefined
+  await updateHost(
+    host.id,
+    { rdpWidth: w, rdpHeight: h, rdpFollowSize: follow },
+    host.connType,
+  )
+  if (follow) {
+    // 切到「跟随窗口」：立刻让远端改成当前窗口的大小（display control 即时生效）
+    requestFollowSize()
+    toast('远端分辨率改为跟随窗口', 'ok', 1800)
+    return
+  }
+  if (!backendId || !w || !h) return
+  try {
+    await invoke('desktop_resize', { backendId, width: w, height: h, scaleFactor: 100 })
+    toast(`远端分辨率已改为 ${w}×${h}`, 'ok', 1800)
+  } catch {
+    toast('服务端不支持改分辨率', 'err', 2000)
+  }
+}
+
+/** 向远端发 Ctrl+Alt+Del（安全序列） */
+async function sendCtrlAltDel() {
+  const id = activeId.value
+  const backendId = id ? backendIds.get(id) : undefined
+  if (!backendId) return
+  try {
+    await invoke('desktop_ctrl_alt_del', { backendId })
+    toast('已向远端发送 Ctrl+Alt+Del', 'ok', 1500)
+  } catch {
+    toast('发送 Ctrl+Alt+Del 失败', 'err', 2000)
+  }
+}
+
+/** 键鼠是否已释放给本机：释放后键鼠不再发给远端 */
+const inputReleased = ref(false)
+
+/** 释放 / 交还键鼠 */
+function toggleInputRelease() {
+  inputReleased.value = !inputReleased.value
+  if (inputReleased.value) releaseHeldKeys()
+  toast(inputReleased.value ? '键鼠已释放给本机' : '键鼠已交还远端', 'ok', 1500)
+}
+
+/**
+ * 全屏：整个应用窗口全屏（原生窗口全屏，接管整块屏幕）。
+ *
+ * 只有用户显式点击才切；F11 可以退出。
+ *
+ * 之前还有一档「铺满」（窗口不动、但把页签/侧栏/状态栏都藏起来给画面腾地方）。
+ * 它已经去掉：那一档会把标签栏一起藏掉，桌面会话就成了关不掉的死角。
+ * 现在默认就是普通窗口布局，标签栏常驻，多标签随时切；要大画面就点全屏。
  */
 async function toggleWindowFullscreen() {
   await setDesktopWindowFullscreen(!desktopWindowFullscreen.value)
@@ -573,6 +769,146 @@ const canvasCursor = computed(() => {
     }
   }
   return 'crosshair'
+})
+
+/* ============================================================
+ *  悬浮工具条（HUD）
+ *
+ *  工具条不再单独占一行，而是浮在画面区顶部：默认藏着，鼠标靠近顶部唤出，
+ *  也可以钉住常驻。
+ *
+ *  为什么浮层不能压在画面上：原生渲染视图是 webview 的兄弟视图、盖在其上，
+ *  画面矩形里的网页元素既会被画面盖住、也收不到点击（原生层会吞掉画面
+ *  矩形内的鼠标事件）。所以工具条整条都放在画面矩形之外——画面区顶部让出
+ *  一条 HUD 带，工具条与帧率角标都住在这一条里。代价是顶部少 30px 画面，
+ *  换来工具条永远可见可点，实时画面也不用为它让位冻结。
+ * ============================================================ */
+
+/** HUD 是否显示：钉住、面板展开、指针靠近顶部，三者之一即可 */
+const hudVisible = computed(
+  () => desktopToolbarPinned.value || panelKind.value !== null || hudByPointer.value,
+)
+
+/** 指针靠近画面顶部：唤出工具条；离开则收起 */
+function onStageMouseMove(ev: MouseEvent) {
+  const stage = stageEl.value
+  if (!stage) return
+  const r = stage.getBoundingClientRect()
+  if (ev.clientY - r.top <= hudH.value + 8) {
+    showHud()
+    return
+  }
+  if (!hudHover.value && !desktopToolbarPinned.value && !panelKind.value) {
+    hideHud()
+  }
+}
+
+/** 指针整个离开画面区：收起 */
+function onStageMouseLeave() {
+  if (desktopToolbarPinned.value || panelKind.value) return
+  hideHud()
+}
+
+/** 唤出工具条，并安排自动收起 */
+function showHud() {
+  hudByPointer.value = true
+  scheduleHudHide()
+}
+
+/** 收起工具条 */
+function hideHud() {
+  hudByPointer.value = false
+  if (hudTimer != null) {
+    window.clearTimeout(hudTimer)
+    hudTimer = null
+  }
+}
+
+/**
+ * 一段时间没有操作就收起工具条
+ *
+ * 原生渲染时鼠标在画面里，网页收不到 mousemove，「指针离开顶部」这件事
+ * 根本不会通知前端——只能靠这个计时器兜底收起来。
+ */
+function scheduleHudHide() {
+  if (hudTimer != null) window.clearTimeout(hudTimer)
+  hudTimer = window.setTimeout(() => {
+    hudTimer = null
+    if (desktopToolbarPinned.value || panelKind.value) return
+    if (hudHover.value) {
+      scheduleHudHide() // 指针还在工具条上：再等一轮
+      return
+    }
+    hudByPointer.value = false
+  }, HUD_LINGER_MS)
+}
+
+/** 钉住 / 取消钉住工具条 */
+function togglePin() {
+  const on = !desktopToolbarPinned.value
+  setDesktopToolbarPinned(on)
+  if (on) {
+    hudByPointer.value = false
+    if (hudTimer != null) {
+      window.clearTimeout(hudTimer)
+      hudTimer = null
+    }
+  } else {
+    scheduleHudHide()
+  }
+}
+
+/** 帧率角标开关（默认打开） */
+function toggleFpsBadge() {
+  setDesktopFpsBadge(!desktopFpsBadge.value)
+}
+
+/**
+ * 画面帧率角标文字（左上角）
+ *
+ * 口径是「客户端每秒真正上屏多少帧」= 远端每秒重绘多少次：
+ * 远端画面静止时没有新帧，数字就是 0——显示「静止」而不是 0 FPS，
+ * 免得看着像客户端卡住了。30/60 出现在画面持续变化时（滚动、动画、视频）。
+ */
+const fpsText = computed(() => {
+  const id = activeId.value
+  if (!id) return ''
+  const fps = desktopFps.get(id)
+  if (fps == null) return ''
+  // 后端给的是最近三秒的平均帧率：远端不再重绘时它会慢慢归零，
+  // 归零后显示「静止」，免得被误读成渲染故障
+  return fps >= 0.5 ? `${Math.round(fps)} FPS` : '静止'
+})
+
+/**
+ * 量 HUD 高度
+ *
+ * 画面要让出这条带，量错了画面就会压到工具条上（原生视图直接盖住它）。
+ */
+function observeHud() {
+  hudObs?.disconnect()
+  hudObs = null
+  const el = hudEl.value
+  if (!el) {
+    hudH.value = 0
+    return
+  }
+  hudH.value = el.offsetHeight
+  hudObs = new ResizeObserver(() => { hudH.value = el.offsetHeight })
+  hudObs.observe(el)
+}
+
+// 桌面会话出现/切换时重新量 HUD（元素是 v-if 挂上去的）
+watch(activeId, () => { void nextTick(observeHud) }, { immediate: true })
+
+// HUD 高度变了：画面要让出的高度跟着变，重新摆画面与原生视图
+watch(hudH, () => {
+  const id = activeId.value
+  if (!id) return
+  layoutCanvas(id)
+  const surf = surfaces.get(id)
+  if (surf) paint(id, surf)
+  void syncNativeView(id)
 })
 
 /* ============================================================
@@ -708,6 +1044,8 @@ async function syncNativeView(id: string) {
 /** 把焦点交给 IME 输入框（中文组合输入靠它） */
 function focusIme() {
   if (!activeId.value || !paneVisible()) return
+  // 让位中不抢焦点：焦点得留给浮层里的输入框（快速连接弹窗的搜索框）
+  if (isNativeSuspended(activeId.value)) return
   imeEl.value?.focus()
 }
 
@@ -744,7 +1082,11 @@ onMounted(() => {
     attachDesktop(s.id, sink(s.id))
     attachDesktopSession(s.id)
   }
-  // 面板尺寸变化 → 重画（适应窗口模式）+ 同步原生视图的位置
+  // 画面区尺寸变化 → 重画（适应窗口模式）+ 同步原生视图的位置
+  //
+  // 盯的是 .dt-stage 而不是外层容器：工具条出现/消失、页签栏出现/消失、
+  // 窗口缩放，改的都是画面区的高度——外层容器尺寸没变，盯它就收不到通知，
+  // 原生视图会停在旧矩形上（画面挪了位置、工具条被旧矩形盖住）。
   resizeObs = new ResizeObserver(() => {
     for (const s of desktopSessions.value) {
       layoutCanvas(s.id)
@@ -755,7 +1097,12 @@ onMounted(() => {
     if (id) void syncNativeView(id)
     requestFollowSize()
   })
-  if (wrapEl.value) resizeObs.observe(wrapEl.value)
+  if (stageEl.value) resizeObs.observe(stageEl.value)
+  // 帧率角标：每秒读一次后端统计（画面左上角）
+  fpsTimer = window.setInterval(() => {
+    const id = activeId.value
+    if (id) void refreshDesktopFps(id)
+  }, 1000)
 })
 
 onUnmounted(() => {
@@ -765,6 +1112,16 @@ onUnmounted(() => {
   releaseHeldKeys()
   resizeObs?.disconnect()
   resizeObs = null
+  hudObs?.disconnect()
+  hudObs = null
+  if (hudTimer != null) {
+    window.clearTimeout(hudTimer)
+    hudTimer = null
+  }
+  if (fpsTimer != null) {
+    window.clearInterval(fpsTimer)
+    fpsTimer = null
+  }
   for (const s of desktopSessions.value) {
     unattachDesktop(s.id)
     void detachNativeView(s.id)
@@ -845,42 +1202,113 @@ function reconnect() {
     ref="wrapEl"
     class="desktop-wrap"
     :class="{ 'has-sessions': desktopSessions.length > 0 }"
-    @mousemove="onWrapMouseMove"
   >
-    <!-- 工具条：独立一行，不压画面（原生渲染视图盖在画面上，会挡住浮在画面上的控件）
-         全屏时整行收起：用户要的是「连上边的标题栏都没有」，画面直接占满整窗；
-         鼠标移到画面顶部时工具条浮出（可点全屏按钮退出全屏），Esc 留给远端。 -->
-    <div
-      v-if="activeId"
-      class="dt-tools"
-      :class="{ 'dt-tools-float': desktopFullscreen, 'dt-tools-show': chromeVisible }"
-      @mouseenter="chromeVisible = true"
-      @mouseleave="chromeVisible = false"
-    >
-      <span class="dt-proto">{{ activeInfo?.protocol ?? '桌面' }}</span>
-      <span class="dt-size">{{ activeSize.width }}×{{ activeSize.height }}</span>
-      <span v-if="rttText" class="dt-rtt" title="服务端自报的网络往返延迟">{{ rttText }}</span>
-      <span v-if="activeInfo && !activeInfo.encrypted" class="dt-warn" title="该连接未加密，建议改用 SSH 隧道">
-        未加密
-      </span>
-      <button :title="desktopScaleMode === 'fit' ? '切换为 1:1' : '切换为适应窗口'" @click="toggleScale">
-        {{ desktopScaleMode === 'fit' ? '适应' : '1:1' }}
-      </button>
-      <button :title="desktopFullscreen ? '还原窗口布局' : '铺满窗口（隐藏页签与文件面板，保留标题栏）'" @click="toggleFullscreen">
-        {{ desktopFullscreen ? '还原' : '铺满' }}
-      </button>
-      <button :title="desktopWindowFullscreen ? '退出系统全屏（F11）' : '系统全屏'" @click="toggleWindowFullscreen">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-          <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
-        </svg>
-      </button>
-      <button :class="{ on: clipSync }" title="把远端剪贴板复制到本机" @click="toggleClipSync">剪贴板</button>
-      <button title="把本机剪贴板送到远端" @click="pushClipboard">送出</button>
-      <button class="danger" title="断开连接" @click="disconnect(activeId)">断开</button>
+    <!-- 工具条面板：标签页条 / 画质 / 分辨率。
+         摆在画面区上方（画面矩形之外），原生视图盖不住、也点得到。
+         面板展开时画面区让出这一行，画面跟着缩一次。 -->
+    <DesktopTabStrip v-if="activeId && panelKind === 'tabs'" @close="panelKind = null" />
+    <div v-else-if="activeId && panelKind === 'quality'" class="dt-panel">
+      <span class="dt-chip-label">色深（改后需重连）</span>
+      <button v-for="d in [16, 24, 32]" :key="d" class="dt-chip" :class="{ on: qualityState.depth === d }" @click="applyQuality({ rdpColorDepth: d })">{{ d }} 位</button>
+      <span class="dt-chip-sep"></span>
+      <span class="dt-chip-label">压缩（改后需重连）</span>
+      <button class="dt-chip" :class="{ on: !qualityState.lossy }" @click="applyQuality({ rdpLossy: false })">高清(无损)</button>
+      <button class="dt-chip" :class="{ on: qualityState.lossy }" @click="applyQuality({ rdpLossy: true })">均衡(有损)</button>
+      <span class="dt-chip-sep"></span>
+      <span class="dt-chip-label">远端界面缩放（改后需重连）</span>
+      <button v-for="sc in SCALE_LEVELS" :key="sc" class="dt-chip" :class="{ on: qualityState.scale === String(sc) }" @click="applyQuality({ rdpScale: String(sc) })">{{ sc }}%</button>
+    </div>
+    <div v-else-if="activeId && panelKind === 'resolution'" class="dt-panel">
+      <span class="dt-chip-label">远端分辨率</span>
+      <!-- 跟随窗口 = 按本机窗口的实际像素请求远端尺寸；其余为固定尺寸
+           （两端都没选过时后端用默认的 1280×800） -->
+      <button class="dt-chip" :class="{ on: resolutionState.follow }" @click="applyResolution(undefined, undefined)">跟随窗口</button>
+      <button v-for="[w, h] in RESOLUTIONS" :key="w + 'x' + h" class="dt-chip" :class="{ on: !resolutionState.follow && resolutionState.width === w && resolutionState.height === h }" @click="applyResolution(w, h)">{{ w }}×{{ h }}</button>
     </div>
 
-    <!-- 画面：每会话一个画布，v-show 保持实例存活 -->
-    <div class="dt-stage">
+    <!-- 画面区：悬浮工具条（顶部）与画面。
+         工具条整条都在画面矩形之外：原生渲染视图是 webview 的兄弟视图、盖在其上，
+         画面矩形里的网页元素既会被画面盖住、也收不到点击（原生层会吞掉画面
+         矩形内的鼠标事件）。画面区顶部让出一条 HUD 带，工具条与帧率角标住在
+         这一条里，画面从这条带下方开始。 -->
+    <div
+      ref="stageEl"
+      class="dt-stage"
+      @mousemove="onStageMouseMove"
+      @mouseleave="onStageMouseLeave"
+    >
+      <!-- 悬浮工具条：默认藏着，鼠标靠近画面顶部唤出；钉住后常驻 -->
+      <div
+        v-if="activeId"
+        ref="hudEl"
+        class="dt-hud"
+        :class="{ show: hudVisible, 'has-fps': desktopFpsBadge && !!fpsText }"
+        @mouseenter="hudHover = true"
+        @mouseleave="hudHover = false"
+        @mousemove="showHud"
+      >
+        <span class="dt-proto">{{ activeInfo?.protocol ?? '桌面' }}</span>
+        <span class="dt-size">{{ activeSize.width }}×{{ activeSize.height }}</span>
+        <span v-if="rttText" class="dt-rtt" title="服务端自报的网络往返延迟">{{ rttText }}</span>
+        <span v-if="activeInfo && !activeInfo.encrypted" class="dt-warn" title="该连接未加密，建议改用 SSH 隧道">
+          未加密
+        </span>
+        <!-- 安全序列（对标 motty 的 Ctrl+Alt+Del）：VNC 没有 -->
+        <button v-if="isRdp" title="向远端发送 Ctrl+Alt+Del（安全序列）" @click="sendCtrlAltDel">
+          Ctrl+Alt+Del
+        </button>
+        <button
+          :title="desktopScaleMode === 'fit'
+            ? '切换为 1:1'
+            : (oneToOneDegraded ? '切换为适应窗口（远端分辨率比窗口大，1:1 已按适应窗口显示）' : '切换为适应窗口')"
+          @click="toggleScale"
+        >
+          {{ desktopScaleMode === 'fit' ? '适应' : '1:1' }}
+        </button>
+        <!-- 远端分辨率：display control 通道，VNC 没有 -->
+        <button v-if="isRdp" :class="{ on: panelKind === 'resolution' }" title="远端分辨率（display control）" @click="togglePanel('resolution')">分辨率</button>
+        <button :class="{ on: panelKind === 'quality' }" title="画质：色深 / 压缩 / 远端界面缩放（改后需重连）" @click="togglePanel('quality')">画质</button>
+        <!-- 标签页入口：在工具条下补一条同款标签条（切换 / 重命名 / 关闭） -->
+        <button :class="{ on: panelKind === 'tabs' }" title="标签页：切换 / 重命名 / 关闭" @click="togglePanel('tabs')">标签页</button>
+        <!-- 全屏：整个应用窗口全屏（F11 退出） -->
+        <button :title="desktopWindowFullscreen ? '退出全屏（F11）' : '整个应用窗口全屏（F11 退出）'" @click="toggleWindowFullscreen">
+          {{ desktopWindowFullscreen ? '退出全屏' : '全屏' }}
+        </button>
+        <!-- 释放键鼠：交给本机用（本地快捷键、复制粘贴），再点一次交还远端 -->
+        <button
+          :class="{ on: inputReleased }"
+          :title="inputReleased ? '键鼠已释放给本机，点此交还远端' : '把键鼠交给本机（本地快捷键、复制粘贴）'"
+          @click="toggleInputRelease"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 6h16v12H4z M8 10h.01 M12 10h.01 M16 10h.01 M8 14h8" />
+          </svg>
+        </button>
+        <!-- 剪贴板：VNC 是一次性的两个按钮；RDP 是「共享剪贴板」状态。
+             共享后远端复制的内容直接落在本机剪贴板、本机复制的文件自动推给远端，
+             一次性按钮没有意义，换成一个说明状态的按钮。 -->
+        <button
+          v-if="isRdp"
+          :class="{ on: rdpClipShared }"
+          title="RDP 共享剪贴板：远端复制的文本与文件直接落在本机剪贴板，本机复制的文件可在远端粘贴"
+          @click="explainRdpClipboard"
+        >剪贴板共享</button>
+        <button v-else :class="{ on: clipSync }" title="把远端剪贴板复制到本机" @click="toggleClipSync">剪贴板</button>
+        <button v-if="!isRdp" title="把本机剪贴板送到远端" @click="pushClipboard">送出</button>
+        <!-- 帧率角标开关：角标画在画面左上角 -->
+        <button :class="{ on: desktopFpsBadge }" title="画面左上角的实时帧率" @click="toggleFpsBadge">FPS</button>
+        <!-- 钉住：工具条常驻，不再自动隐藏 -->
+        <button :class="{ on: desktopToolbarPinned }" title="钉住工具条（不再自动隐藏）" @click="togglePin">钉住</button>
+        <button class="danger" title="断开连接" @click="disconnect(activeId)">断开</button>
+      </div>
+
+      <!-- 帧率角标：画面左上角（默认打开，工具条里可关）。
+           口径：远端每秒重绘并上屏的帧数；画面静止时显示「静止」。 -->
+      <div
+        v-if="activeId && desktopFpsBadge && fpsText"
+        class="dt-fps"
+        title="画面帧率：远端每秒重绘并上屏的帧数。画面静止时没有新帧，显示「静止」。"
+      >{{ fpsText }}</div>
       <canvas
         v-for="s in desktopSessions"
         :key="s.id"
@@ -930,43 +1358,60 @@ function reconnect() {
   display: flex;
   flex-direction: column;
   width: 100%;
-  height: 100%;
+  /* 与终端面板同位：占工作区里标签栏以下的剩余空间。
+     原来写 height:100%，会比终端面板高出标签栏那一行（36px），
+     底部被工作区的 overflow:hidden 裁掉——画面看着比终端矮一截。 */
+  flex: 1;
   min-height: 0;
   background: #0f1115;
 }
 
-.dt-tools {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(20, 24, 32, 0.82);
-  color: #d8dee9;
-  font-size: 12px;
-}
-
-/* 全屏时工具条浮在画面顶部：默认透明，鼠标移上去才显形
-   （全屏要的是「一点界面都没有」，但必须留一条退路） */
-.dt-tools-float {
+/* 悬浮工具条：浮在画面区顶部（默认藏着，鼠标靠近唤出，可钉住）。
+   整条都在画面矩形之外——原生视图盖在 webview 之上，压在画面上的控件
+   既看不见也点不到。 */
+.dt-hud {
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
-  z-index: 20;
-  border-bottom: none;
-  border-radius: 0 0 8px 8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(20, 24, 32, 0.92);
+  color: #d8dee9;
+  font-size: 12px;
+  /* 收起时不挪画面：只用透明度与位移淡出，位置始终不变 */
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.15s ease;
-}
-.dt-tools-float.dt-tools-show {
-  opacity: 1;
-  pointer-events: auto;
+  transform: translateY(-6px);
+  transition: opacity 0.16s ease, transform 0.16s ease;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
 }
 
-.dt-tools button {
+.dt-hud.show {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+/* 横向滚动条不占高度：工具条高度固定 30px，画面让出的高度才不会变 */
+.dt-hud::-webkit-scrollbar {
+  height: 0;
+  width: 0;
+}
+
+/* 帧率角标在左上角：工具条要给角标让出位置 */
+.dt-hud.has-fps {
+  padding-left: 86px;
+}
+
+.dt-hud button {
   height: 22px;
   padding: 0 8px;
   white-space: nowrap;
@@ -978,18 +1423,96 @@ function reconnect() {
   cursor: pointer;
 }
 
-.dt-tools button:hover {
+.dt-hud button:hover {
   background: rgba(255, 255, 255, 0.14);
 }
 
-.dt-tools button.on {
+.dt-hud button.on {
   border-color: #2f9e6e;
   color: #7ee2ac;
 }
 
-.dt-tools button.danger:hover {
+.dt-hud button.danger:hover {
   border-color: #d9534f;
   color: #ff9d9a;
+}
+
+/* 帧率角标：画面左上角（默认打开，工具条里可关） */
+.dt-fps {
+  position: absolute;
+  top: 3px;
+  left: 8px;
+  z-index: 3;
+  padding: 1px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  background: rgba(15, 17, 21, 0.75);
+  color: #7ee2ac;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  /* 角标只是仪表：不挡鼠标，也不许选中 */
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 工具条面板（画质 / 分辨率）：与标签条同一机制，落在画面矩形之外 */
+.dt-panel {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(20, 24, 32, 0.82);
+  color: #d8dee9;
+  font-size: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.dt-panel::-webkit-scrollbar {
+  height: 0;
+  width: 0;
+}
+
+.dt-chip-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #9aa4b2;
+}
+
+.dt-chip {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.dt-chip:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.dt-chip.on {
+  color: #7ee2ac;
+  border-color: #2f9e6e;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.dt-chip-sep {
+  flex-shrink: 0;
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .dt-proto {
@@ -1012,6 +1535,8 @@ function reconnect() {
   position: relative;
   flex: 1;
   min-height: 0;
+  /* 画面裁剪在画面区内：1:1 下画布可能比画面区大，不能让它溢到工具条上 */
+  overflow: hidden;
 }
 
 .dt-canvas {

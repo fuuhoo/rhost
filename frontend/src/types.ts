@@ -101,8 +101,12 @@ export interface Host {
   rdpColorDepth?: number
   /** RDP 画质：true = 均衡（开启有损压缩），false/undefined = 高清 */
   rdpLossy?: boolean
-  /** RDP 远端缩放：'match' = 匹配本机显示器，'100' = 100%（默认） */
+  /** RDP 远端缩放：'match' = 匹配本机显示器，'100' = 100%（默认），其余为 DPI 档位（125~500） */
   rdpScale?: string
+  /** RDP 远端分辨率（固定尺寸）：留空且未开「跟随窗口」时用默认的 1280×800 */
+  rdpWidth?: number
+  /** RDP 远端分辨率（固定尺寸）：留空且未开「跟随窗口」时用默认的 1280×800 */
+  rdpHeight?: number
   /** RDP 远端分辨率是否跟随面板大小 */
   rdpFollowSize?: boolean
   /** RDP 剪贴板是否与远端共享 */

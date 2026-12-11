@@ -540,10 +540,8 @@ fn client_xy(lparam: LPARAM) -> (i32, i32) {
 fn to_remote(inner: &Arc<Inner>, x: i32, y: i32) -> Option<(u16, u16)> {
     let geom = *inner.shared.geom.lock().unwrap();
     let dpr = if geom.dpr > 0.0 { geom.dpr } else { 1.0 };
-    let (px, py, _, _) = geom.picture();
-    let canvas_x = geom.canvas.x + px + x as f64 / dpr;
-    let canvas_y = geom.canvas.y + py + y as f64 / dpr;
-    Some(geom.to_remote(canvas_x, canvas_y))
+    // 子窗口盖住的正是画面矩形：子窗口内坐标（设备像素）→ 远端像素
+    Some(geom.picture_to_remote(x as f64 / dpr, y as f64 / dpr))
 }
 
 /// 发一次指针事件

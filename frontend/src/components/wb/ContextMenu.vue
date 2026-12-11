@@ -126,6 +126,7 @@ watch(visible, (v) => {
   else removeListeners()
 }, { immediate: true })
 
+
 /* 兜底：组件卸载时强制移除所有监听器。
  * 正常关闭流程中 visible→false 的 watch 回调会异步执行 removeListeners，
  * 但菜单关闭会同时触发父级 v-if 卸载组件，若卸载先于 watch 刷新发生，

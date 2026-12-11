@@ -47,8 +47,6 @@ struct ViewState {
     view: Retained<NSView>,
     /// 鼠标事件监视器
     monitor: Option<Retained<AnyObject>>,
-    /// 画面矩形（contentView 坐标，左下原点）
-    frame: NSRect,
 }
 
 thread_local! {
@@ -80,6 +78,11 @@ impl PlatformView {
         let ns_window: &NSWindow = unsafe { &*(ns_ptr as *const NSWindow) };
         let content = ns_window.contentView().ok_or("窗口缺少 contentView")?;
 
+        // 鼠标移动事件：NSWindow 默认不生成（acceptsMouseMovedEvents=false），
+        // 不开这个，鼠标在远端画面上移动时本机根本收不到 MouseMoved，
+        // 远端指针就不跟着走（只有按住拖动时才有移动事件）。
+        ns_window.setAcceptsMouseMovedEvents(true);
+
         let view = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)),
@@ -95,7 +98,6 @@ impl PlatformView {
                 ViewState {
                     view,
                     monitor: None,
-                    frame: NSRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0)),
                 },
             );
         });
@@ -175,7 +177,6 @@ impl PlatformView {
                 CGPoint::new(left, content_h - top - ph),
                 CGSize::new(pw, ph),
             );
-            st.frame = frame;
             st.view.setFrame(frame);
             if let Some(layer) = st.view.layer() {
                 unsafe {
@@ -322,20 +323,25 @@ impl PlatformView {
 /// 命中画面矩形时返回远端像素坐标，否则 None
 fn hit_remote(shared: &Arc<Shared>, id: u64, ev: &NSEvent) -> Option<(u16, u16)> {
     let geom = *shared.geom.lock().unwrap();
-    let (px, py, pw, ph) = geom.picture();
+    let (_, _, pw, ph) = geom.picture();
     if pw <= 0.0 || ph <= 0.0 {
         return None;
     }
-    let frame = VIEWS.with(|map| map.borrow().get(&id).map(|st| st.frame))?;
+    // 视图本体：窗口坐标 → 视图坐标交给 AppKit 自己换算，
+    // 手算容易漏掉标题栏之类的偏移（overlay 标题栏时两者原点还不同）
+    let view = VIEWS.with(|map| map.borrow().get(&id).map(|st| st.view.clone()))?;
+    // 事件位置：窗口坐标（左下原点）
     let pos = ev.locationInWindow();
-    // 窗口坐标（左下原点）→ 视图内坐标（相对视图左上角）
-    let local_x = pos.x - frame.origin.x;
-    let local_y = frame.origin.y + frame.size.height - pos.y;
-    if local_x < 0.0 || local_y < 0.0 || local_x > frame.size.width || local_y > frame.size.height {
+    // 窗口坐标 → 视图坐标（视图自己的左下原点）
+    let local = view.convertPoint_fromView(pos, None);
+    let local_x = local.x;
+    // 视图坐标换成左上原点，与画面坐标一致
+    let local_y = ph - local.y;
+    if local_x < 0.0 || local_y < 0.0 || local_x > pw || local_y > ph {
         return None;
     }
-    // 视图覆盖的是画面矩形，换算回画布坐标再算远端像素
-    let canvas_x = geom.canvas.x + px + local_x;
-    let canvas_y = geom.canvas.y + py + local_y;
-    Some(geom.to_remote(canvas_x, canvas_y))
+    // 视图盖住的正是画面矩形：视图内坐标就是画面矩形内的局部坐标。
+    // 注意别把画布在视口里的位置也算进去——那是视口坐标，
+    // 混进来会让远端指针整体偏出去（点哪儿都不对）。
+    Some(geom.picture_to_remote(local_x, local_y))
 }

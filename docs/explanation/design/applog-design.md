@@ -229,6 +229,8 @@
 | 钥匙串写入/删除结果 | `ipc.keychain_write` | INFO/WARN | `钥匙串 write …：主机 [id]` kind（ok/fail/deleted/noop）、code、err、secret_len；改名与导入合并会先删旧 id 条目，「密码突然要重输」通常就是这条 |
 | 前端 IPC 错误 | `web.ipc.error` | ERROR | 前端 invoke 失败统一上报：cmd、err |
 | 前端未捕获异常 | `web.unhandled_error` | ERROR | window.onerror / unhandledrejection：err、stack 摘要（截断 500 字符） |
+| 桌面帧接收吞吐 | `web.desktop.recv` | INFO | 桌面画面帧接收侧每 5 秒一条：channel（帧通道是二进制还是 JSON 数字数组）、frames、fps、mbPerSec、avgCopyMs、avgRects、avgApplied、avgCoveredPx；**收帧 fps 与上屏 fps 不一致**说明卡在解码或贴图，avgRects 与 avgApplied 不等说明载荷被截断 |
+| 桌面画面上屏吞吐 | `web.desktop.paint` | INFO | 桌面上屏侧每 5 秒一条：fps、avgMs（每帧上屏耗时）、avgRects（每帧贴的脏块数）；与 `web.desktop.recv` 对照可定位「收帧正常但上屏发涩」 |
 | 堡垒机外部链接入队 | `external.link_open` | INFO | `收到堡垒机外部连接链接` source（cli/second_instance/url_event）、count、rejected、targets（`user@host:port`，sftp 加后缀）；**kv 永不含密码** |
 | 外部链接被拒 | `external.link_rejected` | WARN | `链接无法解析，已忽略` reason（同时送前端 toast）、source |
 

@@ -7,14 +7,17 @@
 //! - 会话：`DesktopSession` trait——后端实现它，前端与传输层不感知协议。
 //!
 //! 画面字节流走既有二进制帧协议（`ssh/frame.rs`），新增帧类型：
-//! `0x0B Desktop`（脏矩形 + 像素）、`0x0C DesktopInfo`、`0x0D DesktopClipboard`。
+//! `0x0B Desktop`（脏矩形 + 像素）、`0x0C DesktopInfo`、`0x0D DesktopClipboard`、
+//! `0x10 DesktopClipboardFiles`（远端发来的剪贴板文件）。
 
+pub mod clipboard;
 pub mod commands;
 pub mod displays;
 pub mod keysym;
 pub mod manager;
 pub mod probe;
 pub mod rdp;
+pub mod stats;
 pub mod transport;
 pub mod vnc;
 pub mod view;
@@ -135,7 +138,10 @@ impl DesktopFrame {
         self.dirty.push(Rect::new(0, 0, width, height));
     }
 
-    /// 写入一块像素（RGBA，行紧排），并把该矩形置脏
+    /// 写入一块像素（**BGRA**，行紧排），并把该矩形置脏
+    ///
+    /// 缓冲与协议后端、原生视图同为 BGRA（见 view/frame.rs 的说明），
+    /// 一路不用换通道。
     pub fn put_rect(&mut self, rect: Rect, data: &[u8]) {
         if rect.is_empty() || rect.x + rect.w > self.width || rect.y + rect.h > self.height {
             return;
@@ -275,10 +281,14 @@ impl DesktopFrame {
 
 /// 编码一帧画面更新（`0x0B Desktop` 的 payload）
 ///
-/// 布局：`[w:u16][h:u16][rects:u16]` + 每矩形 `(x,y,w,h):u16` + 各矩形像素（**RGBA**）
+/// 布局：`[w:u16][h:u16][rects:u16]` + 每矩形 `(x,y,w,h):u16` + 各矩形像素（**BGRA**）
 ///
-/// 像素统一 RGBA：前端的 `ImageData` 就是 RGBA，直接贴即可；VNC 的线路格式是
-/// BGRA、RDP 是 0x00RRGGBB，都由各自后端转成 RGBA 再下发。
+/// 像素统一 BGRA：RDP 的线路像素（0x00RRGGBB）和小端下的 VNC 线路像素本来就是
+/// 这个内存序，后端缓冲与原生视图（CoreGraphics / cairo / GDI）也都是它——
+/// 整条链路一次通道都不用换。
+///
+/// 走 WebView 画布那条路时前端要的是 `ImageData` 的 RGBA，
+/// 由 [`payload_to_rgba`] 在下发前换一次。
 pub fn encode_update(frame: &mut DesktopFrame) -> Option<Vec<u8>> {
     let rects = frame.take_dirty()?;
     let mut out = Vec::with_capacity(8 + rects.len() * 8 + 4096);
@@ -297,7 +307,44 @@ pub fn encode_update(frame: &mut DesktopFrame) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 画面快照：整帧 RGBA 像素
+/// 把一帧画面载荷的像素从 BGRA 转成 RGBA（只给画布渲染路径用）
+///
+/// 原生渲染路径直接吃 BGRA，不用转；只有走 WebView 画布那条路时，前端的
+/// `ImageData` 要的是 RGBA，才在这里换一次再走 IPC。
+///
+/// 载荷布局：`[w:u16][h:u16][rects:u16]` + 每矩形 `(x,y,w,h):u16` + 各矩形像素
+pub fn payload_to_rgba(payload: &[u8]) -> Vec<u8> {
+    let mut out = payload.to_vec();
+    if out.len() < 6 {
+        return out;
+    }
+    let count = u16::from_be_bytes([out[4], out[5]]) as usize;
+    // 矩形表在 6 之后，像素区在矩形表之后
+    let rects_at = 6usize;
+    let mut pixels_at = rects_at + count * 8;
+    for i in 0..count {
+        let head = rects_at + i * 8;
+        if head + 8 > out.len() {
+            break;
+        }
+        let w = u16::from_be_bytes([out[head + 4], out[head + 5]]) as usize;
+        let h = u16::from_be_bytes([out[head + 6], out[head + 7]]) as usize;
+        let need = w * h * 4;
+        if pixels_at + need > out.len() {
+            break;
+        }
+        // BGRA → RGBA：换红蓝；alpha 顶成不透明
+        // （服务端给的 alpha 常是 0，不顶的话画布会透出系统壁纸）
+        for px in out[pixels_at..pixels_at + need].chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 0xff;
+        }
+        pixels_at += need;
+    }
+    out
+}
+
+/// 画面快照：整帧 BGRA 像素
 ///
 /// 原生渲染视图挂上来时用它补齐整幅画面——协议后端平时只发「变化区域」，
 /// 新建的视图手上是空的，不补这一帧就只剩一块黑屏。
@@ -305,7 +352,7 @@ pub fn encode_update(frame: &mut DesktopFrame) -> Option<Vec<u8>> {
 pub struct DesktopSnapshot {
     pub width: u16,
     pub height: u16,
-    /// RGBA 像素，行紧排
+    /// BGRA 像素，行紧排
     pub pixels: Vec<u8>,
 }
 
@@ -355,6 +402,10 @@ pub trait DesktopSession: Send + Sync {
     /// 请求远端桌面改成指定尺寸（display control）：只有 RDP 支持，
     /// 其余协议忽略（画面按原尺寸缩放显示）
     fn resize(&self, _width: u16, _height: u16, _scale_factor: u32) {}
+    /// 发送 Ctrl+Alt+Del 安全序列（SAS）：只有 RDP 支持，其余协议忽略
+    fn ctrl_alt_del(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// 把远端桌面铺到给定的显示器布局（RDPEDISP）：只有 RDP 支持
     fn set_monitors(&self, _layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {}
     /// 当前画面的整帧快照：原生渲染视图挂载时补齐画面用
@@ -415,6 +466,7 @@ pub const FRAME_DESKTOP_INFO: FrameType = FrameType::DesktopInfo;
 pub const FRAME_DESKTOP_CLIPBOARD: FrameType = FrameType::DesktopClipboard;
 pub const FRAME_DESKTOP_RTT: FrameType = FrameType::DesktopRtt;
 pub const FRAME_DESKTOP_POINTER: FrameType = FrameType::DesktopPointer;
+pub const FRAME_DESKTOP_CLIPBOARDFILES: FrameType = FrameType::DesktopClipboardFiles;
 
 /// 会话句柄（前后端共享的会话标识）
 pub type DesktopHandle = Arc<dyn DesktopSession>;
@@ -521,6 +573,23 @@ mod tests {
         let _ = f.take_dirty();
         f.copy_rect(Rect::new(5, 5, 1, 1), Rect::new(0, 0, 1, 1));
         assert_eq!(f.region(&Rect::new(5, 5, 1, 1))[0], 9);
+    }
+
+    #[test]
+    fn 画布载荷转_rgba() {
+        // 画布路径的载荷：1×1 的矩形，像素是 BGRA(0x33,0x22,0x11) 且 alpha 为 0
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes()); // 宽
+        payload.extend_from_slice(&1u16.to_be_bytes()); // 高
+        payload.extend_from_slice(&1u16.to_be_bytes()); // 矩形数
+        payload.extend_from_slice(&0u16.to_be_bytes()); // x
+        payload.extend_from_slice(&0u16.to_be_bytes()); // y
+        payload.extend_from_slice(&1u16.to_be_bytes()); // w
+        payload.extend_from_slice(&1u16.to_be_bytes()); // h
+        payload.extend_from_slice(&[0x33, 0x22, 0x11, 0x00]);
+        let rgba = payload_to_rgba(&payload);
+        // → RGBA(0x11,0x22,0x33)，alpha 顶成不透明
+        assert_eq!(&rgba[14..18], &[0x11, 0x22, 0x33, 0xff]);
     }
 
     #[test]

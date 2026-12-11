@@ -17,12 +17,13 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::mpsc;
 
 use crate::desktop::manager::DesktopManager;
+use crate::desktop::stats::DesktopStats;
 use crate::desktop::transport::{open_stream, SshPeer, TransportPlan};
 use crate::desktop::view::{self, Geometry, ScaleMode, ViewRect, ViewRegistry};
 use crate::desktop::{
     DesktopHandle, DesktopInput, DesktopProtocol, FRAME_DESKTOP,
     FRAME_DESKTOP_POINTER, FRAME_DESKTOP_RTT,
-    FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_INFO,
+    FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_CLIPBOARDFILES, FRAME_DESKTOP_INFO,
 };
 use crate::ssh::frame::{encode_frame, FrameType};
 use crate::ssh::{AuthMethod, HostKeyPolicy, JumpSpec};
@@ -104,9 +105,9 @@ pub struct DesktopConnectPayload {
     /// RDP 画质：开启有损压缩（带宽省、画质略损）
     #[serde(default)]
     pub lossy_compression: Option<bool>,
-    /// RDP 远端缩放（百分比）：100 = 100%，匹配显示器时传本机显示缩放
+    /// RDP 远端缩放（百分比，DPI）：100 = 100%，匹配显示器时传本机显示缩放
     #[serde(default)]
-    pub device_scale_factor: Option<u32>,
+    pub desktop_scale_factor: Option<u32>,
     /// RDP 剪贴板同步（与远端共享剪贴板）
     #[serde(default)]
     pub clipboard: Option<bool>,
@@ -124,6 +125,30 @@ fn default_transport_mode() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+/// 远端 DPI 缩放可用的档位
+///
+/// Windows 只认这几档（对标 motty `internal/desktop/rdp/session.go` 的
+/// scaleLevels）；协议栈同样按这几档校验，传别的值整条连接会直接失败。
+const SCALE_LEVELS: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// 取最接近的缩放档位
+fn nearest_scale_level(percent: u32) -> u32 {
+    let wanted = percent.clamp(100, 500);
+    SCALE_LEVELS
+        .iter()
+        .copied()
+        .min_by_key(|level| level.abs_diff(wanted))
+        .unwrap_or(100)
+}
+
+/// H.264 宏块边长（像素）
+const MACROBLOCK: u16 = 16;
+
+/// 把尺寸对齐到整宏块
+fn align_to_macroblock(size: u16) -> u16 {
+    ((size / MACROBLOCK) * MACROBLOCK).max(MACROBLOCK)
 }
 
 /// 连接结果
@@ -148,6 +173,7 @@ pub async fn connect_desktop(
     app: AppHandle,
     manager: State<'_, DesktopManager>,
     registry: State<'_, ViewRegistry>,
+    stats: State<'_, DesktopStats>,
 ) -> Result<DesktopConnectResult, String> {
     let protocol = match payload.protocol.to_ascii_lowercase().as_str() {
         "vnc" => DesktopProtocol::Vnc,
@@ -166,6 +192,9 @@ pub async fn connect_desktop(
     // 帧与剪贴板通道
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(8);
     let (clip_tx, mut clip_rx) = mpsc::channel::<String>(8);
+    // 剪贴板事件（RDP 专有：远端发来文件）
+    let (notice_tx, mut notice_rx) =
+        mpsc::channel::<crate::desktop::clipboard::ClipboardNotice>(8);
     // 链路延迟与指针形状（RDP 专有）
     let (rtt_tx, mut rtt_rx) = mpsc::channel::<Vec<u8>>(8);
     let (pointer_tx, mut pointer_rx) = mpsc::channel::<Vec<u8>>(8);
@@ -200,8 +229,11 @@ pub async fn connect_desktop(
             if let Some(v) = payload.lossy_compression {
                 opts.lossy_compression = v;
             }
-            if let Some(v) = payload.device_scale_factor {
-                opts.device_scale_factor = v.clamp(100, 500);
+            if let Some(v) = payload.desktop_scale_factor {
+                // 远端 DPI 缩放：只取 Windows 认的那几档（对标 motty 的
+                // scaleLevels）。协议栈对缩放档位查得很严——传不进的值会让
+                // 整条连接直接失败，而不是退回到默认值。
+                opts.desktop_scale_factor = nearest_scale_level(v);
             }
             if let Some(v) = payload.clipboard {
                 opts.clipboard = v;
@@ -210,15 +242,17 @@ pub async fn connect_desktop(
             // 写死 1280×800 会让服务端把 1920×1080 的桌面缩下来再编码：
             // 画面被放大插值（发虚、边缘成格），服务端每帧还要多做一次缩放，
             // 更新频率直接被拖低（表现为「一条一条地刷出来」）。
-            // 尺寸取偶数：H.264 宏块对齐要求宽高为偶数。
+            // 尺寸对齐到 H.264 的宏块（16×16）：不对齐时服务端要把画面补到
+            // 整宏块再解码裁掉，多出来的那圈会让画面边缘错位。
             if let Some(w) = payload.width {
-                opts.desktop_width = (w.clamp(640, 7680) / 2) * 2;
+                opts.desktop_width = align_to_macroblock(w.clamp(640, 7680));
             }
             if let Some(h) = payload.height {
-                opts.desktop_height = (h.clamp(480, 4320) / 2) * 2;
+                opts.desktop_height = align_to_macroblock(h.clamp(480, 4320));
             }
             Arc::new(
                 crate::desktop::rdp::RdpSession::connect(
+                    Some(app.clone()),
                     &payload.host,
                     port,
                     &username,
@@ -226,6 +260,7 @@ pub async fn connect_desktop(
                     opts,
                     frame_tx,
                     clip_tx,
+                    notice_tx,
                     rtt_tx,
                     pointer_tx,
                     exit_tx,
@@ -237,6 +272,8 @@ pub async fn connect_desktop(
 
     let info = session.info();
     manager.insert(sid.clone(), session.clone()).await;
+    // 记下帧通道：让位（浮层压在画面上、原生视图退场）时要把最后一帧送回前端
+    registry.insert_channel(sid.clone(), channel.clone());
 
     // 帧转发：画面帧 + 剪贴板帧 → 前端通道
     let frame_channel = channel.clone();
@@ -244,6 +281,8 @@ pub async fn connect_desktop(
     let view_registry = registry.inner().clone();
     let frame_sid = sid.clone();
     let frame_info = info.clone();
+    // 帧率统计表要搬进异步任务：State 的借用不能跨 'static
+    let fps_table = stats.inner().clone();
     tauri::async_runtime::spawn(async move {
         // 原生渲染视图在位时，画面直接进原生子视图：不再走 IPC，
         // 前端也不必再做整屏 ImageData 拷贝
@@ -254,7 +293,18 @@ pub async fn connect_desktop(
         let mut sent_ms: u64 = 0;
         let mut sent_max_ms: u64 = 0;
         let mut stat_at = std::time::Instant::now();
+        // 帧率统计：统计点在吐帧处，原生渲染与画布渲染两条路径共用同一来源
+        let mut fps_frames: u64 = 0;
+        let mut fps_at = std::time::Instant::now();
         while let Some(payload) = frame_rx.recv().await {
+            fps_frames += 1;
+            let now = std::time::Instant::now();
+            if now.duration_since(fps_at) >= std::time::Duration::from_secs(1) {
+                let secs = now.duration_since(fps_at).as_secs_f64().max(0.001);
+                fps_table.push_fps(&frame_sid, (fps_frames as f64 / secs).round() as u32);
+                fps_frames = 0;
+                fps_at = now;
+            }
             if let Some(view) = view_registry.get(&frame_sid) {
                 if let Some((w, h)) = view.push_frame(&payload) {
                     if (w, h) != sent_size {
@@ -277,7 +327,10 @@ pub async fn connect_desktop(
                 continue;
             }
             let send_start = std::time::Instant::now();
-            let ok = frame_channel.send(raw(encode_frame(FRAME_DESKTOP, &payload))).is_ok();
+            // 画布路径：前端的 ImageData 要 RGBA，这里换一次；
+            // 原生渲染路径不吃这份（画面直接进原生子视图），保持 BGRA 不转换
+            let rgba = crate::desktop::payload_to_rgba(&payload);
+            let ok = frame_channel.send(raw(encode_frame(FRAME_DESKTOP, &rgba))).is_ok();
             let ms = send_start.elapsed().as_millis() as u64;
             sent_frames += 1;
             sent_ms += ms;
@@ -303,6 +356,27 @@ pub async fn connect_desktop(
         while let Some(text) = clip_rx.recv().await {
             if clip_channel
                 .send(raw(encode_frame(FRAME_DESKTOP_CLIPBOARD, text.as_bytes())))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // 剪贴板事件 → 前端（RDP 远端发来文件时，提示「已就位，可粘贴保存」）
+    let notice_channel = channel.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(notice) = notice_rx.recv().await {
+            let payload = match notice {
+                crate::desktop::clipboard::ClipboardNotice::RemoteFiles { names, seq } => {
+                    serde_json::json!({ "names": names, "seq": seq }).to_string()
+                }
+            };
+            if notice_channel
+                .send(raw(encode_frame(
+                    FRAME_DESKTOP_CLIPBOARDFILES,
+                    payload.as_bytes(),
+                )))
                 .is_err()
             {
                 break;
@@ -448,16 +522,53 @@ pub async fn desktop_resize(
     Ok(())
 }
 
+/// 发送 Ctrl+Alt+Del 安全序列（SAS）：只有 RDP 支持
+#[tauri::command]
+pub async fn desktop_ctrl_alt_del(
+    backend_id: String,
+    manager: State<'_, DesktopManager>,
+) -> Result<(), String> {
+    let session = manager
+        .get(&backend_id)
+        .await
+        .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    session.ctrl_alt_del()
+}
+
 /// 关闭桌面会话
 #[tauri::command]
 pub async fn desktop_disconnect(
     backend_id: String,
     manager: State<'_, DesktopManager>,
     registry: State<'_, ViewRegistry>,
+    stats: State<'_, DesktopStats>,
 ) -> Result<(), String> {
     registry.remove(&backend_id);
+    stats.remove(&backend_id);
     manager.remove(&backend_id).await;
     Ok(())
+}
+
+/// 桌面画面帧率（帧/秒）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopStatsResult {
+    /// 最近三秒的平均帧率：远端画面每秒重绘了多少帧
+    ///
+    /// 取平均而不是单秒计数：单秒数字会抖（这秒 1 帧、下秒 2 帧），
+    /// 看着像在跳。远端画面静止时这个值是 0，前端显示「静止」。
+    pub fps: f64,
+}
+
+/// 读取桌面画面帧率
+///
+/// 前端每秒调一次，画左上角角标用。帧率是给人看的仪表，不是需要同步的状态，
+/// 用命令按需读比常驻事件通道省事，也不占 IPC 带宽。
+#[tauri::command]
+pub fn desktop_stats(backend_id: String, stats: State<'_, DesktopStats>) -> DesktopStatsResult {
+    DesktopStatsResult {
+        fps: stats.fps(&backend_id),
+    }
 }
 
 /// 挂载原生渲染视图：画面直接画进平台原生子视图
@@ -550,6 +661,41 @@ pub async fn desktop_view_update(
         g
     };
     view.set_geometry(geom);
+    Ok(())
+}
+
+/// 让位：浮层（菜单、模态框）压在画面上时，原生视图暂时退场
+///
+/// 原生视图是 webview 之上的兄弟视图，画面矩形内的网页浮层会被它盖住，
+/// 也收不到点击（原生层会吞掉画面矩形内的鼠标事件）。让位 = 把画布矩形置零：
+/// 后端据此隐藏原生视图，鼠标事件也随之放行给网页。
+///
+/// 退场前把最后一帧送回前端画到画布上，画面位置不会变成空白。
+/// 复位由前端重新上报真实矩形完成（`desktop_view_update`）。
+#[tauri::command]
+pub async fn desktop_view_suspend(
+    backend_id: String,
+    suspended: bool,
+    registry: State<'_, ViewRegistry>,
+) -> Result<(), String> {
+    let Some(view) = registry.get(&backend_id) else {
+        return Ok(());
+    };
+    if !suspended {
+        return Ok(());
+    }
+    // 先备好最后一帧：退场后画布上要有画面
+    let snapshot = view.snapshot_payload();
+    // 画布矩形置零 → 原生视图隐藏，鼠标事件放行
+    let mut geom = view.geometry();
+    geom.canvas = ViewRect::new(0.0, 0.0, 0.0, 0.0);
+    view.set_geometry(geom);
+    if let Some(payload) = snapshot {
+        if let Some(channel) = registry.channel(&backend_id) {
+            let rgba = crate::desktop::payload_to_rgba(&payload);
+            let _ = channel.send(raw(encode_frame(FRAME_DESKTOP, &rgba)));
+        }
+    }
     Ok(())
 }
 
@@ -684,4 +830,32 @@ fn build_transport(
 #[allow(dead_code)]
 fn skip_host_key() -> HostKeyPolicy {
     HostKeyPolicy::SkipForTests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 缩放取最接近的档位() {
+        assert_eq!(nearest_scale_level(100), 100);
+        assert_eq!(nearest_scale_level(200), 200);
+        // 150 正好是一档
+        assert_eq!(nearest_scale_level(150), 150);
+        // 170 落在 150 与 175 之间，取更近的 175
+        assert_eq!(nearest_scale_level(170), 175);
+        // 越界的一律夹回区间内再取最近档
+        assert_eq!(nearest_scale_level(0), 100);
+        assert_eq!(nearest_scale_level(9999), 500);
+    }
+
+    #[test]
+    fn 尺寸对齐到整宏块() {
+        assert_eq!(align_to_macroblock(1280), 1280);
+        assert_eq!(align_to_macroblock(2546), 2544);
+        assert_eq!(align_to_macroblock(2559), 2544);
+        assert_eq!(align_to_macroblock(16), 16);
+        // 对齐后不会小到空
+        assert_eq!(align_to_macroblock(1), 16);
+    }
 }

@@ -370,6 +370,8 @@ pub fn run() {
         .manage(desktop::manager::DesktopManager::default())
         // 远程桌面的原生渲染视图（画面直接进平台原生子视图）
         .manage(desktop::view::ViewRegistry::default())
+        // 远程桌面画面帧率统计（前端每秒读一次，画左上角角标用）
+        .manage(desktop::stats::DesktopStats::default())
         // AI 对话进行中请求的取消令牌表（按 scope 索引）
         .manage(ai::AiState::default())
         .invoke_handler(tauri::generate_handler![
@@ -380,10 +382,13 @@ pub fn run() {
             desktop::commands::desktop_set_clipboard,
             desktop::commands::desktop_disconnect,
             desktop::commands::desktop_resize,
+            desktop::commands::desktop_ctrl_alt_del,
             desktop::commands::desktop_set_monitors,
             desktop::commands::desktop_view_attach,
             desktop::commands::desktop_view_update,
             desktop::commands::desktop_view_detach,
+            desktop::commands::desktop_view_suspend,
+            desktop::commands::desktop_stats,
             desktop::commands::list_desplays,
             ipc::load_jump_routes,
             ipc::resolve_jump_chain,

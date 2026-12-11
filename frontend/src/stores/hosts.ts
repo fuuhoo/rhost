@@ -128,6 +128,8 @@ function storedToHost(s: StoredHost): Host {
       typeof extra.rdpColorDepth === 'number' ? extra.rdpColorDepth : undefined,
     rdpLossy: typeof extra.rdpLossy === 'boolean' ? extra.rdpLossy : undefined,
     rdpScale: typeof extra.rdpScale === 'string' ? extra.rdpScale : undefined,
+    rdpWidth: typeof extra.rdpWidth === 'number' ? extra.rdpWidth : undefined,
+    rdpHeight: typeof extra.rdpHeight === 'number' ? extra.rdpHeight : undefined,
     rdpFollowSize:
       typeof extra.rdpFollowSize === 'boolean' ? extra.rdpFollowSize : undefined,
     rdpClipboard:
@@ -149,6 +151,8 @@ function hostToStored(h: Host, connType: string): StoredHost {
   if (h.rdpColorDepth !== undefined) extra.rdpColorDepth = h.rdpColorDepth
   if (h.rdpLossy !== undefined) extra.rdpLossy = h.rdpLossy
   if (h.rdpScale !== undefined) extra.rdpScale = h.rdpScale
+  if (h.rdpWidth !== undefined) extra.rdpWidth = h.rdpWidth
+  if (h.rdpHeight !== undefined) extra.rdpHeight = h.rdpHeight
   if (h.rdpFollowSize !== undefined) extra.rdpFollowSize = h.rdpFollowSize
   if (h.rdpClipboard !== undefined) extra.rdpClipboard = h.rdpClipboard
   if (h.rdpRtt !== undefined) extra.rdpRtt = h.rdpRtt

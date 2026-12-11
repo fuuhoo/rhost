@@ -6,7 +6,7 @@ import TerminalPane from '../components/wb/TerminalPane.vue'
 import DesktopPane from '../components/wb/DesktopPane.vue'
 import DockPanel from '../components/wb/DockPanel.vue'
 import QuickConnectModal from '../components/wb/QuickConnectModal.vue'
-import { activeSession, desktopFullscreen, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
+import { activeSession, desktopWindowFullscreen, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
 
 /** 活动会话是远程桌面（VNC / RDP）时切换到画布渲染器 */
 const activeIsDesktop = computed(() => {
@@ -22,7 +22,9 @@ const activeIsDesktop = computed(() => {
       <MonitorPanel v-show="monitorVisible && !activeIsDesktop" />
 
       <main class="workspace" :class="{ 'sftp-fill': sftpFillActive }">
-        <WbTabs v-show="!desktopFullscreen" />
+        <!-- 标签栏常驻：远程桌面会话与终端会话同处这条栏，多标签随时切；
+             整个窗口全屏时隐藏（画面占满整屏，退路用 F11 与悬浮工具条） -->
+        <WbTabs v-show="!desktopWindowFullscreen" />
 
         <!-- sftp:// 外部连接无 PTY：终端让位，由底部面板（SFTP）占满工作区 -->
         <TerminalPane v-show="!sftpFillActive && !activeIsDesktop" />

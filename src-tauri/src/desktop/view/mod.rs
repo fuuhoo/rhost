@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, WebviewWindow};
 
 use crate::desktop::{DesktopInput, Rect};
@@ -39,6 +40,12 @@ use windows as platform;
 
 /// 待上屏的脏矩形上限：超过则并成一片，避免无界增长
 const MAX_PENDING_DIRTY: usize = 64;
+
+/// 适应窗口时的最大放大倍数
+///
+/// 与前端画布的 `MAX_SCALE` 同值：两条渲染路径必须摆在同一位置，
+/// 否则画面与鼠标坐标会错开。
+const MAX_SCALE: f64 = 4.0;
 
 /// 缩放模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -86,10 +93,28 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    /// 画面缩放比：由上报的画布矩形反推
+    ///
+    /// 前端已经把「适应窗口 / 1:1」的决定算进了画布矩形的尺寸里（画布元素
+    /// 就是画面本身），这里直接由矩形反推缩放比，不再按 mode 另算一套：
+    /// 两边共用同一个矩形，缩放比与位置天然一致，不会各画各的。
+    ///
+    /// 1:1 画面比画面区大时前端会退回适应窗口（画面溢出画面区会盖住工具条），
+    /// 这一条也由「跟着矩形走」自动成立。
+    fn scale(&self) -> f64 {
+        let (rw, rh) = self.remote;
+        let cw = self.canvas.width.max(0.0);
+        let ch = self.canvas.height.max(0.0);
+        if rw == 0 || rh == 0 || cw <= 0.0 || ch <= 0.0 {
+            return 0.0;
+        }
+        (cw / rw as f64).min(ch / rh as f64).min(MAX_SCALE)
+    }
+
     /// 画面在画布坐标系里的矩形 `(x, y, w, h)`（CSS 像素）
     ///
-    /// 与前端画布的算法一致：适应窗口按较小边等比缩放并居中；
-    /// 1:1 按设备像素比放大（画布按 dpr 分辨率铺，远端一像素对一设备像素）。
+    /// 上报的矩形本身就是画面矩形（前端按缩放模式算好），所以这里把它摆正、
+    /// 居中即可，缩放比由 `scale()` 反推。
     pub fn picture(&self) -> (f64, f64, f64, f64) {
         let (rw, rh) = self.remote;
         let cw = self.canvas.width.max(0.0);
@@ -97,37 +122,35 @@ impl Geometry {
         if rw == 0 || rh == 0 || cw <= 0.0 || ch <= 0.0 {
             return (0.0, 0.0, 0.0, 0.0);
         }
-        let dpr = if self.dpr > 0.0 { self.dpr } else { 1.0 };
-        let (pw, ph) = match self.mode {
-            ScaleMode::Fit => {
-                let s = (cw / rw as f64).min(ch / rh as f64);
-                (rw as f64 * s, rh as f64 * s)
-            }
-            ScaleMode::Actual => (rw as f64 / dpr, rh as f64 / dpr),
-        };
+        let s = self.scale();
+        let (pw, ph) = (rw as f64 * s, rh as f64 * s);
         ((cw - pw) / 2.0, (ch - ph) / 2.0, pw, ph)
     }
 
+    /// 画面矩形内的局部坐标（左上原点，CSS 像素）→ 远端像素
+    ///
+    /// 入参是**画面矩形自己**的坐标（原生视图/绘制区里的位置），既不是
+    /// 画布坐标、更不是视口坐标——画面矩形在画布里的偏移由本函数自己加上。
+    ///
+    /// 坐标系传错会让远端指针整体偏出去：点远端的按钮、拖窗口都落在
+    /// 别处（偏的量 = 画布在视口里的位置 ÷ 缩放比，通常是上百个远端像素）。
+    pub fn picture_to_remote(&self, x: f64, y: f64) -> (u16, u16) {
+        let (px, py, _, _) = self.picture();
+        self.to_remote(px + x, py + y)
+    }
+
     /// 画布坐标（CSS 像素）→ 远端像素
-    pub fn to_remote(&self, x: f64, y: f64) -> (u16, u16) {
+    fn to_remote(&self, x: f64, y: f64) -> (u16, u16) {
         let (rw, rh) = self.remote;
         if rw == 0 || rh == 0 {
             return (0, 0);
         }
-        let dpr = if self.dpr > 0.0 { self.dpr } else { 1.0 };
         let (px, py, _, _) = self.picture();
-        // scale：一个远端像素占多少 CSS 像素
-        let scale = match self.mode {
-            ScaleMode::Fit => {
-                let s = (self.canvas.width / rw as f64).min(self.canvas.height / rh as f64);
-                if s <= 0.0 {
-                    return (0, 0);
-                }
-                s
-            }
-            // 1:1：画面按设备像素铺，一个远端像素只占 1/dpr 个 CSS 像素
-            ScaleMode::Actual => 1.0 / dpr,
-        };
+        // scale：一个远端像素占多少 CSS 像素（与 picture() 同一个来源）
+        let scale = self.scale();
+        if scale <= 0.0 {
+            return (0, 0);
+        }
         let rx = ((x - px) / scale).round();
         let ry = ((y - py) / scale).round();
         let rx = rx.clamp(0.0, (rw - 1) as f64) as u16;
@@ -236,7 +259,7 @@ impl DesktopView {
     pub fn prime(&self, snap: crate::desktop::DesktopSnapshot) {
         {
             let mut st = self.shared.state.lock().unwrap();
-            if !st.buf.set_rgba(snap.width, snap.height, &snap.pixels) {
+            if !st.buf.set_bgra(snap.width, snap.height, &snap.pixels) {
                 return;
             }
             st.dirty = vec![Rect::new(0, 0, snap.width, snap.height)];
@@ -249,6 +272,27 @@ impl DesktopView {
         self.inner.schedule_present();
     }
 
+    /// 取当前画面，编码成前端帧载荷（整幅 BGRA）
+    ///
+    /// 让位时用：原生视图退场后，画布上得有内容可显示，否则画面位置一片空白。
+    pub fn snapshot_payload(&self) -> Option<Vec<u8>> {
+        let st = self.shared.state.lock().unwrap();
+        let (w, h) = (st.buf.width, st.buf.height);
+        if w == 0 || h == 0 || st.buf.data.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(14 + st.buf.data.len());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // x
+        out.extend_from_slice(&0u16.to_be_bytes()); // y
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&st.buf.data);
+        Some(out)
+    }
+
     /// 关闭并从窗口移除
     pub fn close(&self) {
         self.inner.close();
@@ -259,6 +303,11 @@ impl DesktopView {
 #[derive(Clone, Default)]
 pub struct ViewRegistry {
     views: Arc<Mutex<HashMap<String, Arc<DesktopView>>>>,
+    /// 后端会话 id → 帧通道
+    ///
+    /// 让位（浮层压在画面上，原生视图退场）时要把最后一帧送回前端画到画布上，
+    /// 否则画面位置会变成一片空白。
+    channels: Arc<Mutex<HashMap<String, Channel<InvokeResponseBody>>>>,
 }
 
 impl ViewRegistry {
@@ -275,10 +324,21 @@ impl ViewRegistry {
 
     /// 摘下并关闭
     pub fn remove(&self, id: &str) {
+        self.channels.lock().unwrap().remove(id);
         let view = self.views.lock().unwrap().remove(id);
         if let Some(v) = view {
             v.close();
         }
+    }
+
+    /// 记下帧通道（让位时送回最后一帧用）
+    pub fn insert_channel(&self, id: String, channel: Channel<InvokeResponseBody>) {
+        self.channels.lock().unwrap().insert(id, channel);
+    }
+
+    /// 取帧通道
+    pub fn channel(&self, id: &str) -> Option<Channel<InvokeResponseBody>> {
+        self.channels.lock().unwrap().get(id).cloned()
     }
 
     /// 全部关闭（应用退出）
@@ -343,51 +403,75 @@ impl PresentGate {
 mod tests {
     use super::*;
 
-    fn geom(mode: ScaleMode, dpr: f64) -> Geometry {
+    /// 几何：上报的矩形就是画面矩形（前端已按缩放模式算好）
+    fn geom(canvas: ViewRect, remote: (u16, u16)) -> Geometry {
         Geometry {
-            canvas: ViewRect::new(0.0, 0.0, 800.0, 600.0),
-            remote: (1920, 1080),
-            mode,
-            dpr,
+            canvas,
+            remote,
+            mode: ScaleMode::Fit,
+            dpr: 1.0,
         }
     }
 
     #[test]
-    fn 适应窗口按较小边等比缩放并居中() {
-        let g = geom(ScaleMode::Fit, 1.0);
-        let (x, y, w, h) = g.picture();
-        assert_eq!(w, 800.0);
-        assert_eq!(h, 450.0);
-        assert_eq!(x, 0.0);
-        assert_eq!(y, 75.0);
+    fn 画面矩形就是上报的矩形() {
+        // 前端按适应窗口算好：1920×1080 的远端缩到 800×450 后上报
+        let g = geom(ViewRect::new(0.0, 0.0, 800.0, 450.0), (1920, 1080));
+        assert_eq!(g.picture(), (0.0, 0.0, 800.0, 450.0));
     }
 
     #[test]
-    fn 一比一按设备像素比放大() {
-        let g = geom(ScaleMode::Actual, 2.0);
-        let (_, _, w, h) = g.picture();
-        assert_eq!(w, 960.0);
-        assert_eq!(h, 540.0);
+    fn 缩放比由上报矩形反推() {
+        // 后端不再按 mode 另算一套，缩放比跟着上报的矩形走
+        let g = geom(ViewRect::new(0.0, 0.0, 960.0, 540.0), (1920, 1080));
+        let s = g.scale();
+        assert!((s - 0.5).abs() < 1e-9, "缩放比应为 0.5，实际 {s}");
+    }
+
+    #[test]
+    fn 上报的矩形还是画面区时按较小边取缩放比() {
+        // 布局算完之前的上报（画布元素还是画面区大小）：按较小边缩放并居中，
+        // 与前端的算法一致，画面对齐不会错位
+        let g = geom(ViewRect::new(0.0, 113.0, 1156.0, 620.0), (1280, 800));
+        let (x, y, w, h) = g.picture();
+        assert_eq!(w, 992.0);
+        assert_eq!(h, 620.0);
+        assert_eq!(x, 82.0);
+        assert_eq!(y, 0.0);
     }
 
     #[test]
     fn 画布坐标换算成远端像素() {
-        let g = geom(ScaleMode::Fit, 1.0);
-        // 画面左上角 (0, 75)，宽 800 对应 1920 远端像素
-        assert_eq!(g.to_remote(0.0, 75.0), (0, 0));
-        assert_eq!(g.to_remote(400.0, 300.0), (960, 540));
+        // 画面 800×450 对应 1920×1080 远端像素
+        let g = geom(ViewRect::new(0.0, 0.0, 800.0, 450.0), (1920, 1080));
+        assert_eq!(g.to_remote(0.0, 0.0), (0, 0));
+        assert_eq!(g.to_remote(400.0, 225.0), (960, 540));
         // 越界夹到画面内
-        assert_eq!(g.to_remote(-50.0, 75.0), (0, 0));
+        assert_eq!(g.to_remote(-50.0, 0.0), (0, 0));
     }
 
     #[test]
-    fn 一比一模式换算按设备像素比() {
-        let g = geom(ScaleMode::Actual, 2.0);
-        // 画面 960×540 CSS 像素居中，左上角 (-80, 30)
-        let (x, y, _, _) = g.picture();
-        let (rx, ry) = g.to_remote(x, y);
-        assert_eq!((rx, ry), (0, 0));
-        let (rx, ry) = g.to_remote(x + 480.0, y + 270.0);
-        assert_eq!((rx, ry), (960, 540));
+    fn 一比一按上报的像素比换算() {
+        // 1:1：远端 1920×1080 在 dpr=2 的屏上占 960×540 CSS 像素
+        let g = geom(ViewRect::new(0.0, 0.0, 960.0, 540.0), (1920, 1080));
+        assert_eq!(g.picture(), (0.0, 0.0, 960.0, 540.0));
+        assert_eq!(g.picture_to_remote(480.0, 270.0), (960, 540));
+    }
+
+    #[test]
+    fn 画面内坐标换算成远端像素() {
+        let g = geom(ViewRect::new(0.0, 0.0, 800.0, 450.0), (1920, 1080));
+        assert_eq!(g.picture_to_remote(0.0, 0.0), (0, 0));
+        // 画面右下角 → 远端最后一个像素（越界夹住）
+        assert_eq!(g.picture_to_remote(800.0, 450.0), (1919, 1079));
+    }
+
+    #[test]
+    fn 画布在视口里的位置不影响远端坐标() {
+        // 真实布局里画布不在视口原点（它在工具条下方）
+        let g = geom(ViewRect::new(300.0, 113.0, 800.0, 450.0), (1920, 1080));
+        // 远端坐标只按画面矩形自身算：把视口偏移混进来就整体偏出去
+        assert_eq!(g.picture_to_remote(0.0, 0.0), (0, 0));
+        assert_eq!(g.picture_to_remote(400.0, 225.0), (960, 540));
     }
 }
