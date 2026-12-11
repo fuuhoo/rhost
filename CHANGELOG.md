@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.18.0] - 2026-12-11
+
+### Added
+
+- **RDP now transfers files** (it did not work at all on macOS before): copy a file on the remote and it lands in the local system clipboard, where ⌘V in Finder saves it; copy a file locally and pasting on the remote fetches it - the same behaviour as Windows RDP. On macOS the clipboard and file support used to land on an upstream stub (Windows ships its own backend, Linux uses `LinuxClipboard`, only macOS was empty), so rhost now attaches the native bridge itself: `NSPasteboard` may only be used from the main thread and the bridge is not `Send`, so the main thread owns it and the protocol stack drives it through `run_on_main_thread`. Files travel through the system clipboard rather than a purpose-built download UI, which means the user picks where they are saved in Finder
+- **The RDP clipboard now shows its state**: the toolbar's two one-shot buttons ("clipboard" and "send") are merged into a single "clipboard sharing" toggle that makes it obvious whether sharing is on; when the remote sends files the frontend reports "the remote sent N files (they are in your clipboard)" so there is no need to dig through Finder
+- **Remote desktop sessions now have their own tab strip**: a matching tab strip in the desktop toolbar puts switching, renaming and closing within reach of the desktop view, instead of at the top of the window
+- **The frame rate of the remote picture is now shown live** in the corner: the number of picture updates per second is settled once a second, which makes it obvious whether a stuttering picture is slow to arrive or slow to present
+
+### Fixed
+
+- **The RDP picture came out wrong across the whole screen, looking like blocks**: the graphics channel used to advertise the default capability set v10.7, which tells the server that AVC444v2 is supported - so the server prefers to send it. That decode path is marked "not verified against a Windows server" upstream (the chroma V placement may be wrong), and the picture was therefore garbled. Only the AVC420 capability set is advertised now (matching motty), leaving the server no AVC444 to choose from (the negotiated capability set went from v10.7 to v8.1 in practice)
+- **The "match display" scaling option failed the whole connection**: that option used to be filled with the device pixel ratio (`deviceScaleFactor`, which the stack only accepts as 100/140/180, so a Retina value of 200 made the connection report "invalid configuration"). It is now filled with the DPI scale of the remote session (`desktopScaleFactor`, 100 to 500)
+- **The requested remote resolution was not aligned to the H.264 macroblock**: it is now aligned to 16x16 instead of only to an even number
+- **The RDP clipboard went dead in both directions when the local clipboard happened to hold a file**: upstream only accepts a file announcement once the channel is ready, and the channel only becomes ready after we have sent a format list - so a first announcement that takes the file path deadlocks: local files cannot be pushed out and remote files cannot be pulled in. A format list is now sent first to bring the channel up, and the upstream response to that list is observed to confirm the remote really accepted it, instead of blindly resending on a fixed schedule
+- **A remote desktop session occupied its tab and the picture did not come back once an overlay moved aside**: the picture now returns after the overlay yields, and the toolbar is summoned by a real pointer hover instead of staying on screen and covering the picture
+- The desktop frame-rate statistics now come with throughput logging (one receive and one present metric every five seconds) so a stuttering picture can be traced
+
 ## [2.17.0] - 2026-12-11
 
 ### Added
