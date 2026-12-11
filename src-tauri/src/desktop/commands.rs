@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tokio::sync::mpsc;
 
 use crate::desktop::manager::DesktopManager;
 use crate::desktop::transport::{open_stream, SshPeer, TransportPlan};
+use crate::desktop::view::{self, Geometry, ScaleMode, ViewRect, ViewRegistry};
 use crate::desktop::{
     DesktopHandle, DesktopInput, DesktopProtocol, FRAME_DESKTOP,
     FRAME_DESKTOP_POINTER, FRAME_DESKTOP_RTT,
@@ -19,6 +20,37 @@ use crate::desktop::{
 };
 use crate::ssh::frame::{encode_frame, FrameType};
 use crate::ssh::{AuthMethod, HostKeyPolicy, JumpSpec};
+
+/// 主窗口标签（原生渲染视图挂在它上面）
+const MAIN_WINDOW: &str = "main";
+
+/// 原生渲染视图的挂载参数
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewAttachPayload {
+    /// 画布在视口里的位置与大小（CSS 像素）
+    pub rect: ViewRect,
+    /// 设备像素比
+    #[serde(default = "default_dpr")]
+    pub dpr: f64,
+    /// 缩放模式
+    #[serde(default)]
+    pub mode: ScaleMode,
+}
+
+fn default_dpr() -> f64 {
+    1.0
+}
+
+/// 挂载结果
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewAttachResult {
+    /// 是否真的用上了原生渲染（false 表示回退到画布渲染）
+    pub native: bool,
+    /// 滚轮是否由原生层处理（Windows 的滚轮走焦点窗口，只能由前端补发）
+    pub native_wheel: bool,
+}
 
 /// 连接载荷
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +130,7 @@ pub async fn connect_desktop(
     channel: Channel<Vec<u8>>,
     app: AppHandle,
     manager: State<'_, DesktopManager>,
+    registry: State<'_, ViewRegistry>,
 ) -> Result<DesktopConnectResult, String> {
     let protocol = match payload.protocol.to_ascii_lowercase().as_str() {
         "vnc" => DesktopProtocol::Vnc,
@@ -179,8 +212,36 @@ pub async fn connect_desktop(
     // 帧转发：画面帧 + 剪贴板帧 → 前端通道
     let frame_channel = channel.clone();
     let clip_channel = channel.clone();
+    let view_registry = registry.inner().clone();
+    let frame_sid = sid.clone();
+    let frame_info = info.clone();
     tauri::async_runtime::spawn(async move {
+        // 原生渲染视图在位时，画面直接进原生子视图：不再走 IPC，
+        // 前端也不必再做整屏 ImageData 拷贝
+        let mut cur = frame_info;
+        let mut sent_size = (cur.width, cur.height);
         while let Some(payload) = frame_rx.recv().await {
+            if let Some(view) = view_registry.get(&frame_sid) {
+                if let Some((w, h)) = view.push_frame(&payload) {
+                    if (w, h) != sent_size {
+                        sent_size = (w, h);
+                        cur.width = w;
+                        cur.height = h;
+                        let json = serde_json::json!({
+                            "protocol": cur.protocol,
+                            "name": cur.name,
+                            "encrypted": cur.encrypted,
+                            "width": cur.width,
+                            "height": cur.height,
+                        });
+                        let _ = frame_channel.send(encode_frame(
+                            FRAME_DESKTOP_INFO,
+                            json.to_string().as_bytes(),
+                        ));
+                    }
+                }
+                continue;
+            }
             if frame_channel.send(encode_frame(FRAME_DESKTOP, &payload)).is_err() {
                 break;
             }
@@ -326,8 +387,85 @@ pub async fn desktop_resize(
 pub async fn desktop_disconnect(
     backend_id: String,
     manager: State<'_, DesktopManager>,
+    registry: State<'_, ViewRegistry>,
 ) -> Result<(), String> {
+    registry.remove(&backend_id);
     manager.remove(&backend_id).await;
+    Ok(())
+}
+
+/// 挂载原生渲染视图：画面直接画进平台原生子视图
+///
+/// 挂不上时前端回退到画布渲染（`native: false`）。
+#[tauri::command]
+pub async fn desktop_view_attach(
+    backend_id: String,
+    payload: ViewAttachPayload,
+    app: AppHandle,
+    manager: State<'_, DesktopManager>,
+    registry: State<'_, ViewRegistry>,
+) -> Result<ViewAttachResult, String> {
+    let session = manager
+        .get(&backend_id)
+        .await
+        .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    let window = app
+        .get_webview_window(MAIN_WINDOW)
+        .ok_or_else(|| "找不到主窗口".to_string())?;
+    let geom = Geometry {
+        canvas: payload.rect,
+        remote: session.size(),
+        mode: payload.mode,
+        dpr: payload.dpr,
+    };
+    // 输入直接送给会话，不经 IPC：鼠标移动的延迟全在渲染这一侧
+    let input_session = session.clone();
+    let input: Box<dyn Fn(DesktopInput) + Send + Sync> = Box::new(move |ev| {
+        let _ = input_session.send_input(ev);
+    });
+    let app2 = app.clone();
+    let view = view::on_main_thread(&app, move || {
+        view::DesktopView::create(&app2, &window, geom, input)
+    })??;
+    // 协议后端平时只发变化区域，新挂上的视图要先用整帧快照打底
+    if let Some(snap) = session.snapshot().await {
+        view.prime(snap);
+    }
+    registry.insert(backend_id, Arc::new(view));
+    Ok(ViewAttachResult {
+        native: true,
+        native_wheel: view::native_wheel(),
+    })
+}
+
+/// 更新原生渲染视图的几何（画布移动、窗口缩放、切换缩放模式）
+#[tauri::command]
+pub async fn desktop_view_update(
+    backend_id: String,
+    payload: ViewAttachPayload,
+    registry: State<'_, ViewRegistry>,
+) -> Result<(), String> {
+    let Some(view) = registry.get(&backend_id) else {
+        return Ok(());
+    };
+    let geom = {
+        let mut g = view.geometry();
+        g.canvas = payload.rect;
+        g.mode = payload.mode;
+        g.dpr = payload.dpr;
+        g
+    };
+    view.set_geometry(geom);
+    Ok(())
+}
+
+/// 摘下原生渲染视图（切走会话、断开连接）
+#[tauri::command]
+pub async fn desktop_view_detach(
+    backend_id: String,
+    registry: State<'_, ViewRegistry>,
+) -> Result<(), String> {
+    registry.remove(&backend_id);
     Ok(())
 }
 

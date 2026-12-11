@@ -16,7 +16,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-use crate::desktop::{keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, Rect};
+use crate::desktop::{
+    keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, DesktopSnapshot, Rect,
+};
 use crate::ssh::session::BoxedStream;
 
 /// RFB 鼠标按钮位掩码（RFC 6143 §7.5.5）
@@ -309,8 +311,7 @@ impl DesktopSession for VncSession {
             .map_err(|_| "VNC 会话已结束或输入队列已满".to_string())
     }
 
-    fn set_clipboard(&self, text: &str) -> Result<(), String> {
-        // RFB 的 ServerCutText 是单向的（服务端 → 客户端）；本地剪贴板 → 远端
+    fn set_clipboard(&self, text: &str) -> Result<(), String> {        // RFB 的 ServerCutText 是单向的（服务端 → 客户端）；本地剪贴板 → 远端
         // 只能靠「模拟粘贴」：把文本逐字符打进远端。
         let tx = self.input_tx.clone();
         let text = text.to_string();
@@ -334,6 +335,25 @@ impl DesktopSession for VncSession {
             }
         });
         Ok(())
+    }
+
+    fn snapshot(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<DesktopSnapshot>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let f = self.frame.lock().await;
+            let (w, h) = f.size();
+            if w == 0 || h == 0 {
+                return None;
+            }
+            Some(DesktopSnapshot {
+                width: w,
+                height: h,
+                pixels: f.region(&Rect::new(0, 0, w, h)),
+            })
+        })
     }
 
     fn close(&self) {

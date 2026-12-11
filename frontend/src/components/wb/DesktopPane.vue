@@ -9,9 +9,9 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  attachDesktop, backendIds, desktopPointers, desktopRtt,
-  desktopScaleMode, infos, remoteClipboards, sendDesktopInput, setRemoteClipboard,
-  surfaces, unattachDesktop, type DesktopSurface,
+  attachDesktop, attachNativeView, backendIds, desktopPointers, desktopRtt,
+  desktopScaleMode, detachNativeView, infos, nativeViews, remoteClipboards, sendDesktopInput,
+  setRemoteClipboard, surfaces, unattachDesktop, updateNativeView, type DesktopSurface,
 } from '../../stores/desktop'
 import {
   activeSession, activeSessionId, attachDesktopSession, closeSession, reconnectBackend, sessions,
@@ -22,7 +22,8 @@ import { toast } from '../../composables/useToast'
 const canvasEls = new Map<string, HTMLCanvasElement>()
 /** 会话 id → 离屏画布（远端原生分辨率） */
 const offCanvases = new Map<string, HTMLCanvasElement>()
-/** 会话 id → 上屏后的缩放与偏移（鼠标坐标反算用） */
+/** 会话 id → 画面映射（CSS 像素：scale = 一个远端像素占多少 CSS 像素，
+ *  dx/dy = 画面在画布里的居中偏移） */
 const viewMaps = new Map<string, { scale: number; dx: number; dy: number }>()
 /** 会话 id → 当前按下的鼠标键位掩码 */
 const buttonMasks = new Map<string, number>()
@@ -41,12 +42,21 @@ const activeId = computed(() => {
 
 /** 当前会话的信息与画面尺寸 */
 const activeInfo = computed(() => (activeId.value ? infos.get(activeId.value) ?? null : null))
-const activeSize = computed(() => {
-  const id = activeId.value
-  if (!id) return { width: 0, height: 0 }
+const activeSize = computed(() => (activeId.value ? remoteSize(activeId.value) : { width: 0, height: 0 }))
+
+/** 远端分辨率：原生渲染时画面帧不再进前端，尺寸从会话信息里取 */
+function remoteSize(id: string): { width: number; height: number } {
+  const info = infos.get(id)
+  if (info && info.width > 0) return { width: info.width, height: info.height }
   const s = surfaces.get(id)
   return { width: s?.width ?? 0, height: s?.height ?? 0 }
-})
+}
+
+/** 该会话是否走原生渲染（画面直接画进平台原生子视图） */
+function isNative(id: string | null): boolean {
+  if (!id) return false
+  return nativeViews.get(id)?.native === true
+}
 
 /** 远端剪贴板文本 */
 const remoteClip = computed(() => (activeId.value ? remoteClipboards.get(activeId.value) ?? '' : ''))
@@ -102,6 +112,38 @@ function offCanvas(id: string, w: number, h: number): HTMLCanvasElement | null {
 }
 
 /**
+ * 计算画面映射：CSS 像素下的缩放与居中偏移。
+ *
+ * 与后端原生渲染用的是同一套算法（适应窗口等比缩放并居中；1:1 时一个远端
+ * 像素占 1/dpr 个 CSS 像素），两边的鼠标坐标才对得上。
+ */
+function computeViewMap(id: string) {
+  const canvas = canvasEls.get(id)
+  if (!canvas) return null
+  const rect = canvas.getBoundingClientRect()
+  const size = remoteSize(id)
+  if (!size.width || !size.height || rect.width <= 0 || rect.height <= 0) return null
+  const dpr = window.devicePixelRatio || 1
+  // scale：一个远端像素占多少 CSS 像素
+  const scale = desktopScaleMode.value === 'fit'
+    ? Math.min(rect.width / size.width, rect.height / size.height)
+    : 1 / dpr
+  return {
+    scale,
+    dx: (rect.width - size.width * scale) / 2,
+    dy: (rect.height - size.height * scale) / 2,
+  }
+}
+
+/** 更新并缓存画面映射 */
+function updateViewMap(id: string) {
+  const map = computeViewMap(id)
+  if (map) viewMaps.set(id, map)
+  else viewMaps.delete(id)
+  return map
+}
+
+/**
  * 重画某个会话的画面。
  *
  * 一次动画帧只画一次（见 schedulePaint），但每次都是整幅贴：脏矩形上屏要把
@@ -112,6 +154,8 @@ function offCanvas(id: string, w: number, h: number): HTMLCanvasElement | null {
 function paint(id: string, surface: DesktopSurface) {
   const canvas = canvasEls.get(id)
   if (!canvas || !surface.image) return
+  // 原生渲染时画面由平台子视图负责，这里不再画
+  if (isNative(id)) return
   const off = offCanvas(id, surface.width, surface.height)
   if (!off) return
   const octx = off.getContext('2d')
@@ -120,6 +164,8 @@ function paint(id: string, surface: DesktopSurface) {
   // 上语义不一致（有的忽略 dirtyX/dirtyY 而从原点取），会出现局部错位。
   octx.putImageData(surface.image, 0, 0)
 
+  const map = updateViewMap(id)
+  if (!map) return
   const dpr = window.devicePixelRatio || 1
   const rect = canvas.getBoundingClientRect()
   const cw = Math.max(1, Math.round(rect.width * dpr))
@@ -131,15 +177,10 @@ function paint(id: string, surface: DesktopSurface) {
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   ctx.imageSmoothingEnabled = desktopScaleMode.value === 'fit'
-  // 适应窗口：等比缩放并居中；1:1：原始像素
-  const scale = desktopScaleMode.value === 'fit'
-    ? Math.min(cw / surface.width, ch / surface.height)
-    : dpr
-  const dw = surface.width * scale
-  const dh = surface.height * scale
-  const dx = (cw - dw) / 2
-  const dy = (ch - dh) / 2
-  viewMaps.set(id, { scale, dx, dy })
+  const dw = surface.width * map.scale * dpr
+  const dh = surface.height * map.scale * dpr
+  const dx = map.dx * dpr
+  const dy = map.dy * dpr
   ctx.clearRect(0, 0, cw, ch)
   ctx.drawImage(off, 0, 0, surface.width, surface.height, dx, dy, dw, dh)
 }
@@ -170,15 +211,17 @@ function sink(id: string) {
 /** 客户端坐标 → 远端像素 */
 function toRemote(id: string, ev: { clientX: number; clientY: number }): { x: number; y: number } {
   const canvas = canvasEls.get(id)
-  const map = viewMaps.get(id)
+  const map = viewMaps.get(id) ?? updateViewMap(id)
   if (!canvas || !map || map.scale <= 0) return { x: 0, y: 0 }
   const rect = canvas.getBoundingClientRect()
-  const dpr = window.devicePixelRatio || 1
-  const px = (ev.clientX - rect.left) * dpr
-  const py = (ev.clientY - rect.top) * dpr
+  const size = remoteSize(id)
+  const cx = ev.clientX - rect.left
+  const cy = ev.clientY - rect.top
+  const maxX = Math.max(0, size.width - 1)
+  const maxY = Math.max(0, size.height - 1)
   return {
-    x: Math.max(0, Math.min(65535, Math.round((px - map.dx) / map.scale))),
-    y: Math.max(0, Math.min(65535, Math.round((py - map.dy) / map.scale))),
+    x: Math.max(0, Math.min(maxX, Math.round((cx - map.dx) / map.scale))),
+    y: Math.max(0, Math.min(maxY, Math.round((cy - map.dy) / map.scale))),
   }
 }
 
@@ -188,6 +231,7 @@ function toRemote(id: string, ev: { clientX: number; clientY: number }): { x: nu
 function onKeyDown(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
+  if (!paneVisible()) return
   // 浏览器默认行为会吃掉这些键（Tab 切焦点、F5 刷新、⌘R 刷新等）
   ev.preventDefault()
   // 输入法组合中：字符由 compositionend 统一发，这里不重发按键
@@ -199,7 +243,55 @@ function onKeyDown(ev: KeyboardEvent) {
 function onKeyUp(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
+  if (!paneVisible()) return
   ev.preventDefault()
+  if (composing || ev.isComposing || ev.key === 'Process') return
+  heldKeys.delete(ev.code)
+  void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
+}
+
+/* ============================================================
+ *  原生渲染下的键盘兜底
+ *
+ *  原生视图铺在画布上，鼠标事件被平台层吃掉，画布收不到 mousedown，
+ *  IME 输入框因此永远拿不到焦点，按键就无处可去。窗口层面再兜一层：
+ *  焦点不在 IME 框、也不在别的输入框时，把按键照常转发给远端。
+ * ============================================================ */
+/** 面板当前是否可见（切到别的页签时 v-show 隐藏，此时不该往远端发键） */
+function paneVisible() {
+  const el = wrapEl.value
+  if (!el) return false
+  const probe = el as HTMLElement & { checkVisibility?: () => boolean }
+  if (typeof probe.checkVisibility === 'function') return probe.checkVisibility()
+  return el.offsetParent !== null
+}
+
+/** 事件目标是否是用户正在输入的控件（这些按键不能发给远端） */
+function isUserTyping(el: EventTarget | null) {
+  if (!(el instanceof HTMLElement)) return false
+  const tag = el.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable
+}
+
+function onWindowKeyDown(ev: KeyboardEvent) {
+  const id = activeId.value
+  if (!id) return
+  if (!paneVisible()) return
+  if (ev.target === imeEl.value) return // IME 框自己有处理，避免重复发
+  if (isUserTyping(ev.target)) return // 用户在别的输入框里打字
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return // 留给应用快捷键
+  if (composing || ev.isComposing || ev.key === 'Process') return
+  heldKeys.set(ev.code, ev.key)
+  void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: true })
+}
+
+function onWindowKeyUp(ev: KeyboardEvent) {
+  const id = activeId.value
+  if (!id) return
+  if (!paneVisible()) return
+  if (ev.target === imeEl.value) return
+  if (isUserTyping(ev.target)) return
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return
   if (composing || ev.isComposing || ev.key === 'Process') return
   heldKeys.delete(ev.code)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
@@ -245,6 +337,10 @@ function onWheel(ev: WheelEvent) {
   const id = activeId.value
   if (!id) return
   ev.preventDefault()
+  // 原生层已经吃掉滚轮（macOS）时前端不再重复发；
+  // Windows 的滚轮只发给焦点窗口，原生子视图收不到，仍由前端补发
+  const native = nativeViews.get(id)
+  if (native?.native && native.nativeWheel) return
   const { x, y } = toRemote(id, ev)
   void sendDesktopInput(id, {
     type: 'wheel',
@@ -271,6 +367,8 @@ function toggleScale() {
   desktopScaleMode.value = desktopScaleMode.value === 'fit' ? 'actual' : 'fit'
   const id = activeId.value
   if (!id) return
+  updateViewMap(id)
+  void syncNativeView(id)
   const s = surfaces.get(id)
   if (s) paint(id, s)
 }
@@ -440,21 +538,93 @@ function requestFollowSize() {
 }
 
 /* ============================================================
+ *  原生渲染视图：画面直接画进平台原生子视图
+ * ============================================================ */
+/** 原生渲染挂载失败过的会话：不再重试，走画布渲染 */
+const nativeFailed = new Set<string>()
+
+/** 画布在视口里的矩形（CSS 像素） */
+function canvasRect(id: string) {
+  const canvas = canvasEls.get(id)
+  if (!canvas) return null
+  const r = canvas.getBoundingClientRect()
+  return { x: r.left, y: r.top, width: r.width, height: r.height }
+}
+
+/** 挂上或更新原生渲染视图 */
+async function syncNativeView(id: string) {
+  if (nativeFailed.has(id)) return
+  const rect = canvasRect(id)
+  if (!rect || rect.width <= 0 || rect.height <= 0) return
+  const dpr = window.devicePixelRatio || 1
+  const mode = desktopScaleMode.value === 'actual' ? 'actual' : 'fit'
+  if (isNative(id)) {
+    await updateNativeView(id, rect, dpr, mode)
+    // 原生视图吃掉了画布上的鼠标，IME 框自己拿不到焦点：显式给一次
+    if (id === activeId.value) {
+      focusIme()
+    }
+    return
+  }
+  const ok = await attachNativeView(id, rect, dpr, mode)
+  if (!ok) {
+    nativeFailed.add(id)
+    return
+  }
+  // 原生视图吃掉了画布上的鼠标，IME 框自己拿不到焦点：显式给一次
+  if (id === activeId.value) {
+    focusIme()
+  }
+}
+
+/** 把焦点交给 IME 输入框（中文组合输入靠它） */
+function focusIme() {
+  if (!activeId.value || !paneVisible()) return
+  imeEl.value?.focus()
+}
+
+/**
+ * IME 框失焦时把焦点要回来。
+ *
+ * 原生渲染下点画面拿不回焦点，点工具条按钮也会把焦点带走，中文输入就废了。
+ * 面板可见且会话还在时，焦点回到 IME 框；用户切去别的输入框则不抢。
+ */
+function onImeFocusOut(ev: FocusEvent) {
+  if (!paneVisible()) return
+  if (!activeId.value) return
+  if (isUserTyping(ev.relatedTarget)) return
+  requestAnimationFrame(() => {
+    if (paneVisible() && activeId.value) imeEl.value?.focus()
+  })
+}
+
+/** 摘下某会话的原生渲染视图 */
+async function dropNativeView(id: string) {
+  nativeFailed.delete(id)
+  if (nativeViews.get(id)) await detachNativeView(id)
+}
+
+/* ============================================================
  *  生命周期
  * ============================================================ */
 onMounted(() => {
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('keydown', onWindowKeyDown)
+  window.addEventListener('keyup', onWindowKeyUp)
   // 面板为每个桌面会话登记 sink，并发起连接（与 TerminalPane 同职责）
   for (const s of desktopSessions.value) {
     attachDesktop(s.id, sink(s.id))
     attachDesktopSession(s.id)
   }
-  // 面板尺寸变化 → 重画（适应窗口模式）
+  // 面板尺寸变化 → 重画（适应窗口模式）+ 同步原生视图的位置
   resizeObs = new ResizeObserver(() => {
     for (const s of desktopSessions.value) {
+      updateViewMap(s.id)
       const surf = surfaces.get(s.id)
       if (surf) paint(s.id, surf)
     }
+    const id = activeId.value
+    if (id) void syncNativeView(id)
     requestFollowSize()
   })
   if (wrapEl.value) resizeObs.observe(wrapEl.value)
@@ -462,10 +632,15 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('keydown', onWindowKeyDown)
+  window.removeEventListener('keyup', onWindowKeyUp)
   releaseHeldKeys()
   resizeObs?.disconnect()
   resizeObs = null
-  for (const s of desktopSessions.value) unattachDesktop(s.id)
+  for (const s of desktopSessions.value) {
+    unattachDesktop(s.id)
+    void detachNativeView(s.id)
+  }
 })
 
 // 新出现的桌面会话（后打开的主机）补登记 sink 并发起连接
@@ -478,14 +653,30 @@ watch(desktopSessions, list => {
 
 // 切换会话后，把当前画面补画一次（画布此前是隐藏的，尺寸为 0）
 watch(activeId, id => {
+  // 切走的会话摘下原生视图（原生视图挂在窗口上，不能留着盖住别的页面）
+  for (const s of desktopSessions.value) {
+    if (s.id !== id) void dropNativeView(s.id)
+  }
   if (!id) return
   requestAnimationFrame(() => {
+    updateViewMap(id)
     const s = surfaces.get(id)
     if (s) paint(id, s)
     canvasEls.get(id)?.focus()
+    void syncNativeView(id)
     requestFollowSize()
   })
 })
+
+// 后端会话就绪（拿到 backendId）后挂原生视图
+watch(
+  () => (activeId.value ? backendIds.get(activeId.value) : undefined),
+  backendId => {
+    const id = activeId.value
+    if (!id || !backendId) return
+    void syncNativeView(id)
+  },
+)
 
 /**
  * 断开连接：断开后端并把这一页（标签）关掉。
@@ -507,7 +698,7 @@ function reconnect() {
 
 <template>
   <div ref="wrapEl" class="desktop-wrap" :class="{ 'has-sessions': desktopSessions.length > 0 }">
-    <!-- 工具条：浮在画面上方，不遮挡远端自身面板（贴顶排布） -->
+    <!-- 工具条：独立一行，不压画面（原生渲染视图盖在画面上，会挡住浮在画面上的控件） -->
     <div v-if="activeId" class="dt-tools">
       <span class="dt-proto">{{ activeInfo?.protocol ?? '桌面' }}</span>
       <span class="dt-size">{{ activeSize.width }}×{{ activeSize.height }}</span>
@@ -556,6 +747,7 @@ function reconnect() {
         spellcheck="false"
         @keydown="onKeyDown"
         @keyup="onKeyUp"
+        @focusout="onImeFocusOut"
         @compositionstart="onCompositionStart"
         @compositionend="onCompositionEnd"
       >
@@ -584,18 +776,13 @@ function reconnect() {
 }
 
 .dt-tools {
-  position: absolute;
-  top: 8px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 3;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
-  border-radius: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(20, 24, 32, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.12);
   color: #d8dee9;
   font-size: 12px;
 }

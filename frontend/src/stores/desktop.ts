@@ -81,6 +81,7 @@ export function clearDesktop(id: string) {
   backendIds.delete(id)
   infos.delete(id)
   remoteClipboards.delete(id)
+  nativeViews.delete(id)
 }
 
 /**
@@ -195,6 +196,83 @@ export async function closeDesktop(id: string) {
     await invoke('desktop_disconnect', { backendId })
   } catch (e) {
     console.warn('关闭桌面会话失败:', e)
+  }
+}
+
+/* ============================================================
+ *  原生渲染视图：画面直接画进平台原生子视图，绕开 WebView 画布
+ * ============================================================ */
+
+/** 原生渲染视图状态 */
+export interface NativeViewState {
+  /** 是否真的用上了原生渲染（false 表示回退到画布渲染） */
+  native: boolean
+  /** 滚轮是否由原生层处理（Windows 的滚轮走焦点窗口，只能由前端补发） */
+  nativeWheel: boolean
+}
+
+/** 会话 id → 原生渲染状态 */
+export const nativeViews = reactive(new Map<string, NativeViewState>())
+
+/** 画布矩形（CSS 像素，视口坐标） */
+export interface CanvasRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/** 挂载原生渲染视图 */
+export async function attachNativeView(
+  id: string,
+  rect: CanvasRect,
+  dpr: number,
+  mode: 'fit' | 'actual',
+): Promise<boolean> {
+  const backendId = backendIds.get(id)
+  if (!backendId) return false
+  try {
+    const res = await invoke<NativeViewState>('desktop_view_attach', {
+      backendId,
+      payload: { rect, dpr, mode },
+    })
+    nativeViews.set(id, res)
+    return res.native
+  } catch (e) {
+    console.warn('挂载原生渲染视图失败，改用画布渲染:', e)
+    nativeViews.set(id, { native: false, nativeWheel: false })
+    return false
+  }
+}
+
+/** 更新原生渲染视图的几何 */
+export async function updateNativeView(
+  id: string,
+  rect: CanvasRect,
+  dpr: number,
+  mode: 'fit' | 'actual',
+) {
+  const backendId = backendIds.get(id)
+  if (!backendId) return
+  try {
+    await invoke('desktop_view_update', {
+      backendId,
+      payload: { rect, dpr, mode },
+    })
+  } catch (e) {
+    console.warn('更新原生渲染视图失败:', e)
+  }
+}
+
+/** 摘下原生渲染视图 */
+export async function detachNativeView(id: string) {
+  const backendId = backendIds.get(id)
+  if (!backendId) return
+  nativeViews.delete(id)
+  try {
+    await invoke('desktop_view_detach', { backendId })
+  } catch (e) {
+    console.warn('摘下原生渲染视图失败:', e)
   }
 }
 

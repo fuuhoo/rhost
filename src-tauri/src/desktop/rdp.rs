@@ -21,7 +21,9 @@ use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
 use smallvec::SmallVec;
 use tokio::sync::Mutex;
 
-use crate::desktop::{keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, Rect};
+use crate::desktop::{
+    keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, DesktopSnapshot, Rect,
+};
 
 /// RDP 连接选项（对标 motty 的「画质与带宽」类设置）
 #[derive(Debug, Clone, Copy)]
@@ -684,6 +686,25 @@ impl DesktopSession for RdpSession {
         {
             let _ = tx.try_send(RdpInputEvent::MonitorLayout(layout));
         }
+    }
+
+    fn snapshot(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<DesktopSnapshot>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let f = self.frame.lock().await;
+            let (w, h) = f.size();
+            if w == 0 || h == 0 {
+                return None;
+            }
+            Some(DesktopSnapshot {
+                width: w,
+                height: h,
+                pixels: f.region(&Rect::new(0, 0, w, h)),
+            })
+        })
     }
 
     fn close(&self) {

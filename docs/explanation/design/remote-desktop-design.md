@@ -1,16 +1,16 @@
 # 远程桌面（VNC / RDP）设计方案
 
-> description: 目标主机以图形桌面方式连接的会话模型、传输复用（直连 / SSH 跳板链）、VNC 与 RDP 后端选型、前端画布渲染与输入回传
+> description: 目标主机以图形桌面方式连接的会话模型、传输复用（直连 / SSH 跳板链）、VNC 与 RDP 后端选型、原生渲染与输入回传
 >
 > created: 2026-12-09 17:40:00
 >
-> updated: 2026-12-09 17:40:00
+> updated: 2026-12-10 22:30:00
 >
 > author: [fubin](https://github.com/fubin)
 
 ---
 
-章节目录：1. 设计目标与硬约束 · 2. 对标产品与差距 · 3. 会话模型 · 4. 传输层 · 5. VNC 后端 · 6. RDP 后端 · 7. 前端渲染与输入 · 8. 主机模型与凭据 · 9. IPC 协议 · 10. 安全考量 · 11. 测试与验证 · 12. 分期与未覆盖
+章节目录：1. 设计目标与硬约束 · 2. 对标产品与差距 · 3. 会话模型 · 4. 传输层 · 5. VNC 后端 · 6. RDP 后端 · 7. 前端渲染与输入（含 7.4 原生渲染） · 8. 主机模型与凭据 · 9. IPC 协议 · 10. 安全考量 · 11. 测试与验证 · 12. 分期与未覆盖
 
 ## 1. 设计目标与硬约束
 
@@ -34,7 +34,7 @@ motty 的远程桌面是一整套子系统：协议无关的 `internal/desktop`�
 
 Rhost 的取舍：**借它的分层，不搬它的体量**。Go 生态里没有可用的 RDP 客户端库（motty 只能 fork），Rust 生态反而有现成的纯 Rust 实现，因此后端从「自研协议栈」改为「协议栈用成熟 crate，Rhost 只写会话模型与渲染」。
 
-明确不做的（motty 有、Rhost 不做）：多显示器布局、RDP 音频与麦克风、剪贴板文件传输、RDP RTT 显示、H.264 图形通道（首版）、RA2/RA256 加密、Apple Remote Desktop 认证、RDP 网关与 Entra 登录。
+明确不做的（motty 有、Rhost 不做）：多显示器布局、RDP 音频与麦克风、剪贴板文件传输、RDP RTT 显示、H.264 图形通道（首版）、RA2/RA256 加密、RDP 网关与 Entra 登录、Apple Remote Desktop 认证。
 
 ## 3. 会话模型
 
@@ -174,6 +174,46 @@ pub trait DesktopSession: Send + Sync {
 `mousedown` 里 `preventDefault()` 拦不住这种选区（与 `WbTabs.vue` 里标签右键的
 同一坑）。两层处理：画布 `user-select: none`（压根不允许选中），`contextmenu`
 里再 `removeAllRanges()` 兜底。
+
+### 7.4 原生渲染：画面直接画进平台原生子视图
+
+画布渲染（7.1、7.3）解决了「追不上」的问题，但没解决「显示效果不好看」：
+画面仍然要穿过 WebView——后端编码 → IPC → JS 解码成 `ImageData` → 整幅
+`putImageData` → 画布缩放贴图。每帧的代价是：整屏 RGBA 走一次 IPC、JS 侧再
+整屏拷一次、缩放全在软件里做；鼠标每动一下还要一次 `invoke` 往返。
+
+原生渲染把「上屏」这一段整个搬到平台原生子视图：**后端帧直接进原生绘制**，
+不进 WebView。视图挂在主窗口的 webview 之上（macOS 是 contentView 的兄弟
+NSView，Windows 是 webview 容器之上的子窗口，Linux 是 GtkOverlay 的覆盖层），
+画面矩形由前端上报（画布在视口里的位置），键盘仍走前端。
+
+| | 画布渲染 | 原生渲染 |
+|---|---|---|
+| 画面链路 | 后端 → IPC → JS `ImageData` → 画布 | 后端 → 原生视图（不过 IPC） |
+| 每帧代价 | 整屏拷贝 ×2 + 软件缩放 | 平台绘制一次（macOS 走 GPU 合成） |
+| 鼠标 | 每事件一次 `invoke` 往返 | 平台事件直送会话句柄（不过 IPC） |
+| 键盘 | 前端 → IPC | 前端 → IPC（不变：原生层不抢焦点，输入法组合照旧） |
+| 缩放 | 画布 `drawImage`（软件） | 平台缩放（macOS 由 CoreAnimation 缩放） |
+
+三平台各自一份实现，接口一致（建视图 → 改几何 → 提交帧 → 关闭）：
+
+- **macOS**：`NSView` + `CALayer`，画面转成 `CGImage`（BGRA + `ByteOrder32Little`）
+  贴进 layer，缩放交给 CoreAnimation；鼠标用 `NSEvent` 本地监视器拦下画面区域内的
+  事件并吞掉（画面之外照旧放给 webview）；
+- **Windows**：自绘子窗口（`WS_EX_NOACTIVATE`，不抢焦点），画面进 DIB section，
+  上屏用 `StretchDIBits`（`HALFTONE` 平滑缩放）；滚轮按 Windows 的规矩只发给
+  焦点窗口（webview），因此那一档滚轮仍由前端补发；
+- **Linux**：把 webview 挪进 `GtkOverlay`，绘制区作为覆盖层用 cairo 贴画面
+  （`FORMAT_RGB24` 与本地缓冲的字节序一致，不用转通道）。
+
+配套改动与取舍：
+
+- 协议后端平时只发「变化区域」，新挂上来的视图手上是空的——挂载时用会话里的
+  **整帧快照**打底（`DesktopSession::snapshot()`），否则只剩一块黑屏；
+- 工具条从「浮在画面上方」改成**独立一行**：原生视图盖在画面上，会挡住浮在
+  画面上的控件；
+- 挂不上原生视图时（`desktop_view_attach` 报错）自动回退到画布渲染，两条路并存；
+- 本机光标仍是系统光标（未做隐藏），远端自绘的指针形状照旧叠在画面上。
 
 ## 8. 主机模型与凭据
 

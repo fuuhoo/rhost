@@ -16,6 +16,7 @@ pub mod manager;
 pub mod rdp;
 pub mod transport;
 pub mod vnc;
+pub mod view;
 
 use std::sync::Arc;
 
@@ -206,11 +207,22 @@ pub fn encode_update(frame: &mut DesktopFrame) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 画面快照：整帧 RGBA 像素
+///
+/// 原生渲染视图挂上来时用它补齐整幅画面——协议后端平时只发「变化区域」，
+/// 新建的视图手上是空的，不补这一帧就只剩一块黑屏。
+#[derive(Debug, Clone)]
+pub struct DesktopSnapshot {
+    pub width: u16,
+    pub height: u16,
+    /// RGBA 像素，行紧排
+    pub pixels: Vec<u8>,
+}
+
 /// 会话信息（连接建立时发给前端一次）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DesktopInfo {
-    /// 协议名（VNC / RDP）
+pub struct DesktopInfo {    /// 协议名（VNC / RDP）
     pub protocol: String,
     /// 远端机名（服务端自报，仅作展示）
     pub name: String,
@@ -255,6 +267,17 @@ pub trait DesktopSession: Send + Sync {
     fn resize(&self, _width: u16, _height: u16, _scale_factor: u32) {}
     /// 把远端桌面铺到给定的显示器布局（RDPEDISP）：只有 RDP 支持
     fn set_monitors(&self, _layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {}
+    /// 当前画面的整帧快照：原生渲染视图挂载时补齐画面用
+    ///
+    /// 异步取：协议后端正在往画面里写时锁会被占住，这时候拿到的快照是半张。
+    /// 返回装箱的 future，trait 仍可做成 `dyn`。
+    fn snapshot(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<DesktopSnapshot>> + Send + '_>,
+    > {
+        Box::pin(async { None })
+    }
     /// 关闭会话
     fn close(&self);
 }

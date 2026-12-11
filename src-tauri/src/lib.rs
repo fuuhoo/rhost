@@ -368,6 +368,8 @@ pub fn run() {
         // 会话池注入全局状态，供命令按 session_id 查找
         .manage(SessionManager::new())
         .manage(desktop::manager::DesktopManager::default())
+        // 远程桌面的原生渲染视图（画面直接进平台原生子视图）
+        .manage(desktop::view::ViewRegistry::default())
         // AI 对话进行中请求的取消令牌表（按 scope 索引）
         .manage(ai::AiState::default())
         .invoke_handler(tauri::generate_handler![
@@ -378,6 +380,9 @@ pub fn run() {
             desktop::commands::desktop_disconnect,
             desktop::commands::desktop_resize,
             desktop::commands::desktop_set_monitors,
+            desktop::commands::desktop_view_attach,
+            desktop::commands::desktop_view_update,
+            desktop::commands::desktop_view_detach,
             desktop::commands::list_desplays,
             ipc::load_jump_routes,
             ipc::resolve_jump_chain,

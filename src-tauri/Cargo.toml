@@ -77,3 +77,45 @@ display-info = "0.5"
 ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-single-instance = "2.5.5"
+
+# 远程桌面的原生渲染：画面直接画进平台原生子视图（不再走 WebView 画布）
+# macOS：NSView + CALayer + CGImage
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+    "NSEvent",
+    "NSView",
+    "NSWindow",
+    "block2",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSData",
+    "NSEnumerator",
+    "NSThread",
+] }
+objc2-core-foundation = "0.3.2"
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "CALayer",
+] }
+core-graphics = "0.25"
+foreign-types-shared = "0.3"
+block2 = "0.6"
+
+# Windows：自绘子窗口 + DIB
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Linux：GtkOverlay + cairo 绘制
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", features = ["v3_24"] }
+webkit2gtk = { version = "2", features = ["v2_40"] }
+cairo-rs = "0.18"
+

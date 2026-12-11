@@ -10,11 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The host list now has a **connection-type filter** (All / SSH / VNC / RDP): until now you could only filter by group or keyword, so RDP and VNC hosts sat mixed in with the SSH ones. The tabs live at the right of the host-count line and work in both the flat and the grouped view (in the grouped view, groups without a matching host are hidden); the filter uses the same rules as the protocol badge on each row
+- **Remote desktop now renders natively**: the picture no longer goes through a WebView canvas, it is drawn straight into a platform-native child view inside the main window (an NSView on macOS, a child window on Windows, a GtkOverlay layer on Linux). Every frame used to travel over IPC as a full-screen RGBA buffer, be copied once more on the JS side, and then be scaled in software; now the frame goes directly to the native surface, scaling is left to the platform (on macOS the GPU composites it), and mouse events reach the session without an IPC round trip per move. The keyboard still goes through the frontend, so IME composition keeps working; when the native view cannot be created the app falls back to canvas rendering
 
 ### Fixed
 
-- An RDP connection failure only reported the useless string "[CredSSP] CredSSP": the stack surfaced the outermost error type and dropped the real cause (credentials rejected, account locked, clock skew with the server, ...) that lives one level down in the error chain. The chain is now expanded and translated into plain language, e.g. "the server rejected the credentials: the account or password is wrong, or the account may not log in remotely"
+- **Keyboard events were lost under native rendering**: with the native view covering the canvas, the platform layer takes the mouse events, the canvas never sees a mousedown, and the invisible input next to it that collects IME compositions therefore never gets focus - so no key reached the session. The IME field is now focused explicitly when the native view is attached, and key events are forwarded at the window level as a fallback (only when the focus is in neither the IME field nor another input; Cmd/Ctrl combinations still belong to the app), and nothing is sent while the panel is hidden
 
 ## [2.16.1] - 2026-12-10
 
