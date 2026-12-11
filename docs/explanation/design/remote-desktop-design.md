@@ -34,7 +34,9 @@ motty 的远程桌面是一整套子系统：协议无关的 `internal/desktop`�
 
 Rhost 的取舍：**借它的分层，不搬它的体量**。Go 生态里没有可用的 RDP 客户端库（motty 只能 fork），Rust 生态反而有现成的纯 Rust 实现，因此后端从「自研协议栈」改为「协议栈用成熟 crate，Rhost 只写会话模型与渲染」。
 
-明确不做的（motty 有、Rhost 不做）：多显示器布局、RDP 音频与麦克风、剪贴板文件传输、RDP RTT 显示、H.264 图形通道（首版）、RA2/RA256 加密、RDP 网关与 Entra 登录、Apple Remote Desktop 认证。
+明确不做的（motty 有、Rhost 不做）：多显示器布局、RDP 音频与麦克风、剪贴板文件传输、RDP RTT 显示、H.264 图形通道（首版）、RA2/RA256 加密、RDP 网关与 Entra 登录。
+
+Apple Remote Desktop 认证（§5）一开始也列在「不做」里：它要自己实现 DH + AES 凭据加密。后来发现 Rust 生态的 `vnc-rs` 已内置同一套流程，且线格式与 motty 的 Go 实现逐字节一致，于是直接接上——这是「用成熟 crate 换掉自研工作量」的又一处例子。
 
 ## 3. 会话模型
 
@@ -92,6 +94,7 @@ pub trait DesktopSession: Send + Sync {
 
 - 形态是「协议引擎」：`poll_event()` 出 `VncEvent`（`RawImage` / `Copy` / `SetResolution` / `Text` / `Bell` / `SetCursor`），`input(X11Event)` 进指针、按键、剪贴板——正合「后端解码、前端渲染」的分工；
 - 认证：None 与 VNC Authentication（DES，密码 ≤8 字符）；不支持 RA2/RA256/VeNCrypt；
+- **Apple Remote Desktop（安全类型 30）**：macOS 屏幕共享/远程管理用的账号+口令认证。服务端版本串是非标准的 `RFB 003.889`，握手走 3.8 的安全类型协商，服务端给出 DH 参数，客户端用 MD5(共享密钥) 派生 AES-128 密钥，把「账号、口令各 64 字节、NUL 结尾」的明文块 AES-128-ECB 加密后发出，再附上自己的公钥。`vnc-rs` 的实现与 motty 的 Go 版线格式逐字节一致。账号取连接里的用户名——macOS 允许用**账号全名**登录（本机记录名 `cw`、全名 `fhb`，屏幕共享用全名即可），所以连本机屏幕共享不需要另开 VNC 密码。服务端不提供该类型时自动回退 None/VNC 认证，普通 VNC 服务器不受影响；
 - 编码：Tight、ZRLE、Raw、CopyRect；TRLE 未验证，Hextile/RRE 不实现（RFC 已标为过时）；
 - 事件映射：`RawImage` → 帧缓冲对应矩形置脏；`Copy` → 帧缓冲内搬移并把目标矩形置脏；`SetResolution` → 重建帧缓冲并整帧置脏；`Text` → 远端剪贴板，回传前端。
 
@@ -411,4 +414,4 @@ Rhost 的分层与之对应：协议栈用 `ironrdp-client`（Rust 生态里同�
 | 三 | 证书固定、H.264 图形通道、平台解码器 | 后续 |
 | 四 | 剪贴板双向、远程分辨率调整、质量档位、导入导出 | 后续 |
 
-未覆盖（首版不做）：音频、多显示器、文件传输、网关/Entra、RA2、Apple Remote Desktop。
+未覆盖（首版不做）：音频、多显示器、文件传输、网关/Entra、RA2。

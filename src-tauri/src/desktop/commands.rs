@@ -159,6 +159,7 @@ pub async fn connect_desktop(
         DesktopProtocol::Vnc => Arc::new(
             crate::desktop::vnc::VncSession::connect(
                 opened.stream,
+                payload.username.clone(),
                 payload.password.clone(),
                 frame_tx,
                 clip_tx,

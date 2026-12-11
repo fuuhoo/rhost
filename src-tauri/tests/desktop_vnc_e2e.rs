@@ -34,6 +34,11 @@ fn vnc_password() -> Option<String> {
     std::env::var("RHOST_E2E_VNC_PASSWORD").ok()
 }
 
+/// ARD 认证用的账号（macOS 屏幕共享可用账号全名）；不设则走 None/VNC 认证
+fn vnc_username() -> Option<String> {
+    std::env::var("RHOST_E2E_VNC_USERNAME").ok()
+}
+
 /// 建立会话并返回首帧画面更新（宽高从帧头解析）
 async fn connect_and_first_frame(password: Option<String>) -> Option<(u16, u16, usize)> {
     let plan = TransportPlan {
@@ -52,7 +57,16 @@ async fn connect_and_first_frame(password: Option<String>) -> Option<(u16, u16, 
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(8);
     let (clip_tx, _clip_rx) = mpsc::channel::<String>(8);
     let (exit_tx, _exit_rx) = mpsc::channel::<String>(8);
-    let session = match VncSession::connect(opened.stream, password, frame_tx, clip_tx, exit_tx).await {
+    let session = match VncSession::connect(
+        opened.stream,
+        vnc_username(),
+        password,
+        frame_tx,
+        clip_tx,
+        exit_tx,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("跳过：VNC 握手失败（{e}）");

@@ -4,6 +4,7 @@
 //! 键鼠事件从另一头灌进去。分工正好对上 Rhost 的结构——后端解码，前端渲染。
 //!
 //! 覆盖：RFB 3.3/3.7/3.8、None 与 VNC Authentication（DES）认证、
+//! Apple Remote Desktop（安全类型 30，macOS 屏幕共享的账号+口令）、
 //! Tight / ZRLE / Raw / CopyRect 编码。不支持 RA2/RA256、VeNCrypt/TLS、
 //! Hextile/RRE（RFC 已标为过时）。
 //!
@@ -45,20 +46,32 @@ impl VncSession {
     /// 建立 VNC 会话：`stream` 是到 VNC 服务端的字节流（直连 TCP 或 SSH 通道）
     pub async fn connect(
         stream: BoxedStream,
+        username: Option<String>,
         password: Option<String>,
         frames: mpsc::Sender<Vec<u8>>,
         clipboard_tx: mpsc::Sender<String>,
         exit_tx: mpsc::Sender<String>,
     ) -> Result<Self, String> {
         let pw = password.unwrap_or_default();
-        let client = vnc::VncConnector::new(stream)
-            .set_auth_method(async move { Ok(pw) })
+        let user = username.unwrap_or_default();
+        let mut connector = vnc::VncConnector::new(stream)
+            .set_auth_method({
+                let pw = pw.clone();
+                async move { Ok(pw) }
+            })
             .add_encoding(vnc::VncEncoding::Zrle)
             .add_encoding(vnc::VncEncoding::Tight)
             .add_encoding(vnc::VncEncoding::CopyRect)
             .add_encoding(vnc::VncEncoding::Raw)
             .allow_shared(true)
-            .set_pixel_format(vnc::PixelFormat::bgra())
+            .set_pixel_format(vnc::PixelFormat::bgra());
+        // Apple Remote Desktop（安全类型 30）：macOS 屏幕共享/远程管理用「账号+口令」
+        // 认证，服务端版本串是 RFB 003.889。服务端不提供该类型时自动回退到
+        // None / VNC 认证，所以普通 VNC 服务器不受影响。
+        if !user.is_empty() {
+            connector = connector.set_ard_credentials(user, pw);
+        }
+        let client = connector
             .build()
             .map_err(|e| format!("VNC 参数无效: {e}"))?
             .try_start()
