@@ -37,6 +37,9 @@ use macos as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
+/// 待上屏的脏矩形上限：超过则并成一片，避免无界增长
+const MAX_PENDING_DIRTY: usize = 64;
+
 /// 缩放模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -138,7 +141,9 @@ impl Geometry {
 pub struct FrameState {
     /// 画面缓冲（远端原生分辨率）
     pub buf: frame::FrameBuffer,
-    /// 最近一帧写入的矩形（平台可据此只更新局部）
+    /// 最近几帧写入的矩形（平台可据此只更新局部）
+    ///
+    /// 累加而非覆盖：上屏前陆续到达的帧都要画，只留最后一批会漏刷。
     pub dirty: Vec<Rect>,
 }
 
@@ -200,7 +205,17 @@ impl DesktopView {
         let (resized, size) = {
             let mut st = self.shared.state.lock().unwrap();
             let dirty = st.buf.apply(payload)?;
-            st.dirty = dirty;
+            // 变化区域累加：上屏前陆续到达的帧都要画，别只留最后一批
+            st.dirty.extend(dirty);
+            if st.dirty.len() > MAX_PENDING_DIRTY {
+                // 兜底：堆太多时并成一片，避免无界增长
+                let mut union = st.dirty[0];
+                for r in &st.dirty[1..] {
+                    union = union.union(r);
+                }
+                st.dirty.clear();
+                st.dirty.push(union);
+            }
             let size = (st.buf.width, st.buf.height);
             let mut g = self.shared.geom.lock().unwrap();
             let resized = g.remote != size;

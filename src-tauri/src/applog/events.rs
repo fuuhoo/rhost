@@ -111,6 +111,10 @@ pub const IPC_KEYCHAIN_READ: &str = "ipc.keychain_read";
 pub const IPC_KEYCHAIN_WRITE: &str = "ipc.keychain_write";
 pub const WEB_IPC_ERROR: &str = "web.ipc.error";
 pub const WEB_UNHANDLED_ERROR: &str = "web.unhandled_error";
+/// 桌面帧接收吞吐（前端每 5 秒一条）：通道载荷类型 / 帧率 / 码率 / 贴图耗时
+pub const WEB_DESKTOP_RECV: &str = "web.desktop.recv";
+/// 桌面画面上屏吞吐（前端每 5 秒一条）：上屏帧率 / 每帧耗时 / 平均脏块数
+pub const WEB_DESKTOP_PAINT: &str = "web.desktop.paint";
 /// 第三方 crate 日志统一事件：原始 target 放 kv.crate_target
 pub const EXTERNAL_RAW_LOG: &str = "external.raw_log";
 /// 堡垒机拉起：解析出 ssh:// / sftp:// 链接并入队交给前端（kv 只含地址，绝不含密码）

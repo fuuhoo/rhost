@@ -11,6 +11,7 @@
 //! 键盘事件（不需要扫描码表），功能键走扫描码。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ironrdp_client::config::{ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
@@ -36,6 +37,10 @@ pub struct RdpOptions {
     pub device_scale_factor: u32,
     /// 剪贴板同步：与远端共享剪贴板（CLIPRDR 通道）
     pub clipboard: bool,
+    /// 远端桌面宽度（物理像素）：按本机窗口实际尺寸请求，服务端 1:1 输出，不缩放
+    pub desktop_width: u16,
+    /// 远端桌面高度（物理像素）
+    pub desktop_height: u16,
 }
 
 impl Default for RdpOptions {
@@ -45,6 +50,8 @@ impl Default for RdpOptions {
             lossy_compression: false,
             device_scale_factor: 100,
             clipboard: false,
+            desktop_width: 1280,
+            desktop_height: 800,
         }
     }
 }
@@ -861,8 +868,8 @@ fn build_config(
         .with_destination(Destination::from_parts(host, port))
         .with_username(username)
         .with_password(password)
-        .with_desktop_width(1280)
-        .with_desktop_height(800)
+        .with_desktop_width(opts.desktop_width)
+        .with_desktop_height(opts.desktop_height)
         // 客户端身份（协议栈要求必填）：版本号与名字只用于握手通告
         .with_client_build(0x000c_0004)
         .with_client_dir("C=US")
@@ -888,23 +895,60 @@ fn build_config(
         // Alpha 通道下发窗口——Windows 的 Mica 窗口就带着 alpha 下来，
         // 客户端合成后看着是半透明的（背景透出来）。这里自建工厂并记录结果。
         .with_h264_decoder(Some(h264_factory()));
+    // 图形通道（RDPEGFX / AVC）：**默认开启**，与 motty 一致。
+    //
+    // 服务端用 H.264 把桌面压成视频流下发：一次变化就是**整片画面**，
+    // 而不是位图通道那种一块一块的小更新——「一格一格刷」的根源就在那。
+    // 需要对比位图通道时用 RHOST_RDP_AVC=0 关掉。
+    let builder = if avc_enabled() {
+        log::info!("RDP 图形通道：AVC/H.264（整片画面下发，无方块更新）");
+        builder.with_graphics_pipeline(true)
+    } else {
+        log::info!("RDP 图形通道：位图（逐块更新，画面无损但会一块一块刷）");
+        builder.with_graphics_pipeline(false)
+    };
     builder.build().map_err(|e| format!("RDP 配置无效: {e}"))
 }
 
-/// H.264 解码器工厂：bundled OpenH264（随 crate 编译，三平台通用）。
+/// 是否启用 AVC（H.264）图形通道
 ///
-/// 协议栈会把它放到后台线程里创建，因此起不来时只有日志能看出来；
-/// 这里把结果打出来，便于判断「窗口半透明」是不是解码器没起来导致的。
-fn h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
-    ironrdp_client::h264::H264DecoderFactory::new(|| {
-        let decoder = ironrdp_client::h264::H264DecoderFactory::openh264().create();
-        match decoder {
-            Some(_) => log::info!("H.264 解码器就绪（bundled OpenH264）：服务端将用图形通道下发合成后的画面"),
-            None => log::warn!("H.264 解码器不可用：退回位图通道，远端窗口可能显示为半透明"),
-        }
-        decoder
-    })
+/// 默认开启（与 motty 一致）；设 `RHOST_RDP_AVC=0` 可临时关掉对比位图通道。
+fn avc_enabled() -> bool {
+    std::env::var("RHOST_RDP_AVC")
+        .map(|v| v != "0" && !v.is_empty())
+        .unwrap_or(true)
 }
+
+/// H.264 解码器工厂
+///
+/// 对标 motty（`internal/desktop/rdp/h264.go`）：Windows 用系统自带的
+/// Media Foundation 解码器，其余平台用 bundled OpenH264——motty 走的也是
+/// 系统解码器（hwmediacodec）。bundled OpenH264 解出来的画面在动态场景下
+/// 更容易出现块状伪影，系统解码器没有这个问题。
+#[cfg(windows)]
+fn h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
+    ironrdp_client::h264::H264DecoderFactory::media_foundation()
+}
+
+/// H.264 解码器工厂：bundled OpenH264（macOS / Linux）
+#[cfg(not(windows))]
+fn h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
+    ironrdp_client::h264::H264DecoderFactory::openh264()
+}
+
+/// 出帧节奏：把一段时间内到达的变化合成一帧
+///
+/// 协议栈把画面切成小块逐个送来（AVC 通道是 64×64 的方块，位图通道是 128 行的
+/// 横条）；每来一块就编码一帧、传一帧，渲染侧就得跟着重画一次——画面于是
+/// 「一格一格」地变。
+///
+/// 这里改成事件驱动（对标 motty 的「脏矩形合并 + 按显示刷新率呈现」）：
+/// 收到变化先攒进画面缓冲（相邻的块会合并成一片），最多每 16ms ≈ 一帧
+/// 合成一帧发出去。空闲时不会排任何定时器，也就不会有轮询。
+///
+/// 注意这里**不做「等画面静默再呈现」**：那样会把帧率压到几帧每秒，拖动窗口
+/// 明显发木（motty 也没有这么做——它按显示刷新率呈现整幅画面）。
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// 输出事件循环：把协议事件翻译成画面帧 / RTT / 指针形状。
 ///
@@ -917,90 +961,166 @@ async fn event_loop(
     pointer: tokio::sync::mpsc::Sender<Vec<u8>>,
     result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
 ) -> Option<String> {
-    while let Some(event) = out_rx.recv().await {
-        match event {
-            RdpOutputEvent::DesktopUpdate(update) => {
-                let (buffer, width, height, region) = update.into_parts();
-                let w = width.get();
-                let h = height.get();
-                let rect = Rect::new(region.left, region.top, region.width(), region.height());
-                let pixels = to_rgba(&buffer);
-                let mut f = frame.lock().await;
-                if f.size() != (w, h) {
-                    f.resize(w, h);
+    // 待发帧：通道满时先扣着，下一拍再送。画面帧不能丢，丢了就留下旧画面。
+    let mut pending: Option<Vec<u8>> = None;
+    // 下一帧的发出时刻：收到第一块变化时排上，之后每来一块只更新内容
+    let mut flush_at: Option<Instant> = None;
+    // 流量统计：每 5 秒打一条，用来判断「慢」是带宽不够还是渲染跟不上
+    let mut stat_events: u64 = 0;
+    let mut stat_frames: u64 = 0;
+    let mut stat_bytes: u64 = 0;
+    let mut stat_at = Instant::now();
+    loop {
+        // 唤醒点：下一帧的发出时刻，或统计周期（5s）到点——两者取早
+        let stat_deadline = stat_at + Duration::from_secs(5);
+        let next = match flush_at {
+            Some(at) if at < stat_deadline => at,
+            _ => stat_deadline,
+        };
+        let timer = async move {
+            tokio::time::sleep_until(next.into()).await
+        };
+        tokio::select! {
+            event = out_rx.recv() => {
+                let Some(event) = event else { break };
+                match event {
+                    RdpOutputEvent::DesktopUpdate(update) => {
+                        let (buffer, width, height, region) = update.into_parts();
+                        let w = width.get();
+                        let h = height.get();
+                        let rect = Rect::new(region.left, region.top, region.width(), region.height());
+                        let pixels = to_rgba(&buffer);
+                        stat_events += 1;
+                        {
+                            let mut f = frame.lock().await;
+                            if f.size() != (w, h) {
+                                f.resize(w, h);
+                            }
+                            f.put_rect(rect, &pixels);
+                        }
+                        // 变化先攒进画面缓冲，渲染侧按显示刷新率整幅呈现。
+                        // 这里只做节流（最多每 16ms 一帧），**不等画面静默**——
+                        // 等静默会把帧率压到几帧每秒，拖动窗口明显发木。
+                        if flush_at.is_none() {
+                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
+                        }
+                    }
+                    RdpOutputEvent::Image {
+                        buffer,
+                        width,
+                        height,
+                    } => {
+                        // 整帧快照（未开启变化区域投递时的兜底）
+                        let (w, h) = (width.get(), height.get());
+                        let pixels = to_rgba(&buffer);
+                        {
+                            let mut f = frame.lock().await;
+                            if f.size() != (w, h) {
+                                f.resize(w, h);
+                            }
+                            f.put_rect(Rect::new(0, 0, w, h), &pixels);
+                        }
+                        if flush_at.is_none() {
+                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
+                        }
+                    }
+                    RdpOutputEvent::DesktopSize(size) => {
+                        {
+                            let mut f = frame.lock().await;
+                            f.resize(size.width, size.height);
+                        }
+                        // 远端换了分辨率：紧接着会重刷整屏，按同样的节奏呈现
+                        if flush_at.is_none() {
+                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
+                        }
+                    }
+                    RdpOutputEvent::Connected => {
+                        let _ = result_tx.send(Ok(())).await;
+                    }
+                    RdpOutputEvent::NetworkCharacteristics {
+                        average_rtt_ms,
+                        base_rtt_ms,
+                        ..
+                    } => {
+                        // 服务端自报的网络特征（RDPBCGR）：给前端显示链路延迟
+                        let _ = base_rtt_ms;
+                        let json = serde_json::json!({ "ms": average_rtt_ms }).to_string();
+                        let _ = rtt.send(json.into_bytes()).await;
+                    }
+                    RdpOutputEvent::PointerDefault => {
+                        let _ = pointer.send(pointer_payload_default()).await;
+                    }
+                    RdpOutputEvent::PointerHidden => {
+                        let _ = pointer.send(pointer_payload_header(1, 0, 0, 0, 0)).await;
+                    }
+                    RdpOutputEvent::PointerBitmap(pointer_shape) => {
+                        let mut payload = pointer_payload_header(
+                            2,
+                            pointer_shape.width,
+                            pointer_shape.height,
+                            pointer_shape.hotspot_x,
+                            pointer_shape.hotspot_y,
+                        );
+                        payload.extend_from_slice(&pointer_shape.bitmap_data);
+                        let _ = pointer.send(payload).await;
+                    }
+                    RdpOutputEvent::ConnectionFailure(err) => {
+                        let detail = error_chain(&err);
+                        log::warn!("RDP 连接失败（错误链）：{detail}");
+                        let msg = friendly_connect_error(&detail);
+                        let _ = result_tx.send(Err(msg.clone())).await;
+                        return Some(msg);
+                    }
+                    RdpOutputEvent::Terminated(reason) => {
+                        let text = friendly_reason(&format!("{reason:?}"));
+                        let _ = result_tx.send(Err(text.clone())).await;
+                        return Some(text);
+                    }
+                    _ => {}
                 }
-                f.put_rect(rect, &pixels);
-                if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                    let _ = frames.send(payload).await;
+            }
+            _ = timer => {
+                // 统计周期到了：有变化才打一条（空闲时刷屏没意义）
+                if Instant::now() >= stat_at + Duration::from_secs(5) {
+                    let secs = stat_at.elapsed().as_secs_f64().max(0.001);
+                    if stat_events > 0 {
+                        log::info!(
+                            "RDP 画面流量：{:.1}s 内 {} 次画面更新 → 合成画面 {} 帧 / {:.1} 帧每秒，IPC 载荷 {:.1} KB/s",
+                            secs,
+                            stat_events,
+                            stat_frames,
+                            stat_frames as f64 / secs,
+                            stat_bytes as f64 / secs / 1024.0,
+                        );
+                    }
+                    stat_events = 0;
+                    stat_frames = 0;
+                    stat_bytes = 0;
+                    stat_at = Instant::now();
+                }
+                // 不是统计周期：合成一帧
+                flush_at = None;
+                // 合成一帧：上一帧没送出去就先送它，避免丢画面
+                if pending.is_none() {
+                    let mut f = frame.lock().await;
+                    pending = crate::desktop::encode_update(&mut f);
+                }
+                if let Some(payload) = pending.take() {
+                    stat_frames += 1;
+                    stat_bytes += payload.len() as u64;
+                    match frames.try_send(payload) {
+                        Ok(()) => {}
+                        // 通道满：扣着，下一拍再送（画面帧不能丢）
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(p)) => {
+                            pending = Some(p);
+                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            return Some("画面通道已关闭".to_string());
+                        }
+                    }
                 }
             }
-            RdpOutputEvent::Image {
-                buffer,
-                width,
-                height,
-            } => {
-                // 整帧快照（未开启变化区域投递时的兜底）
-                let (w, h) = (width.get(), height.get());
-                let pixels = to_rgba(&buffer);
-                let mut f = frame.lock().await;
-                if f.size() != (w, h) {
-                    f.resize(w, h);
-                }
-                f.put_rect(Rect::new(0, 0, w, h), &pixels);
-                if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                    let _ = frames.send(payload).await;
-                }
-            }
-            RdpOutputEvent::DesktopSize(size) => {
-                let mut f = frame.lock().await;
-                f.resize(size.width, size.height);
-                if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                    let _ = frames.send(payload).await;
-                }
-            }
-            RdpOutputEvent::Connected => {
-                let _ = result_tx.send(Ok(())).await;
-            }
-            RdpOutputEvent::NetworkCharacteristics {
-                average_rtt_ms,
-                base_rtt_ms,
-                ..
-            } => {
-                // 服务端自报的网络特征（RDPBCGR）：给前端显示链路延迟
-                let _ = base_rtt_ms;
-                let json = serde_json::json!({ "ms": average_rtt_ms }).to_string();
-                let _ = rtt.send(json.into_bytes()).await;
-            }
-            RdpOutputEvent::PointerDefault => {
-                let _ = pointer.send(pointer_payload_default()).await;
-            }
-            RdpOutputEvent::PointerHidden => {
-                let _ = pointer.send(pointer_payload_header(1, 0, 0, 0, 0)).await;
-            }
-            RdpOutputEvent::PointerBitmap(pointer_shape) => {
-                let mut payload = pointer_payload_header(
-                    2,
-                    pointer_shape.width,
-                    pointer_shape.height,
-                    pointer_shape.hotspot_x,
-                    pointer_shape.hotspot_y,
-                );
-                payload.extend_from_slice(&pointer_shape.bitmap_data);
-                let _ = pointer.send(payload).await;
-            }
-            RdpOutputEvent::ConnectionFailure(err) => {
-                let detail = error_chain(&err);
-                log::warn!("RDP 连接失败（错误链）：{detail}");
-                let msg = friendly_connect_error(&detail);
-                let _ = result_tx.send(Err(msg.clone())).await;
-                return Some(msg);
-            }
-            RdpOutputEvent::Terminated(reason) => {
-                let text = friendly_reason(&format!("{reason:?}"));
-                let _ = result_tx.send(Err(text.clone())).await;
-                return Some(text);
-            }
-            _ => {}
         }
     }
     None

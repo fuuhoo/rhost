@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::State;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 
 use crate::applog;
 use crate::applog::events as ev;
@@ -1576,7 +1576,7 @@ pub async fn toolbox_docker_terminal_open(
     cols: u32,
     rows: u32,
     sudo_password: Option<String>,
-    channel: Channel<Vec<u8>>,
+    channel: Channel<InvokeResponseBody>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     let started = Instant::now();
@@ -1647,7 +1647,7 @@ pub async fn toolbox_docker_terminal_open(
 
     tauri::async_runtime::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
-            if channel.send(frame).is_err() {
+            if channel.send(InvokeResponseBody::Raw(frame)).is_err() {
                 break;
             }
         }

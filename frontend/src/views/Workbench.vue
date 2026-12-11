@@ -6,7 +6,7 @@ import TerminalPane from '../components/wb/TerminalPane.vue'
 import DesktopPane from '../components/wb/DesktopPane.vue'
 import DockPanel from '../components/wb/DockPanel.vue'
 import QuickConnectModal from '../components/wb/QuickConnectModal.vue'
-import { activeSession, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
+import { activeSession, desktopFullscreen, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
 
 /** 活动会话是远程桌面（VNC / RDP）时切换到画布渲染器 */
 const activeIsDesktop = computed(() => {
@@ -22,7 +22,7 @@ const activeIsDesktop = computed(() => {
       <MonitorPanel v-show="monitorVisible && !activeIsDesktop" />
 
       <main class="workspace" :class="{ 'sftp-fill': sftpFillActive }">
-        <WbTabs />
+        <WbTabs v-show="!desktopFullscreen" />
 
         <!-- sftp:// 外部连接无 PTY：终端让位，由底部面板（SFTP）占满工作区 -->
         <TerminalPane v-show="!sftpFillActive && !activeIsDesktop" />
@@ -30,7 +30,8 @@ const activeIsDesktop = computed(() => {
         <!-- 远程桌面（VNC / RDP）：画布渲染器，与终端互斥 -->
         <DesktopPane v-show="!sftpFillActive && activeIsDesktop" />
 
-        <DockPanel v-show="dockVisible || sftpFillActive" />
+        <!-- 远程桌面会话不需要底部的文件管理面板：整块屏幕留给画面 -->
+        <DockPanel v-show="(dockVisible || sftpFillActive) && !activeIsDesktop" />
       </main>
     </div>
 

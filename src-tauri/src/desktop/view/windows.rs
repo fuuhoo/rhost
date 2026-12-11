@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tauri::{AppHandle, WebviewWindow};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateDIBSection, DIB_RGB_COLORS, EndPaint,
     GetDC, HALFTONE, HBITMAP, HDC, InvalidateRect, PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY,
@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::desktop::DesktopInput;
+use crate::desktop::{DesktopInput, Rect};
 
 use super::{PresentGate, Shared};
 
@@ -122,6 +122,8 @@ struct Inner {
     app: AppHandle,
     /// 视图在窗口客户区里的位置（物理像素）
     rect: Mutex<(i32, i32, i32, i32)>,
+    /// 上屏次数（诊断用：前几次会打日志）
+    presents: std::sync::atomic::AtomicUsize,
 }
 
 /// HWND → 状态
@@ -155,6 +157,7 @@ impl PlatformView {
             gate: PresentGate::new(),
             app: app.clone(),
             rect: Mutex::new((0, 0, 0, 0)),
+            presents: std::sync::atomic::AtomicUsize::new(0),
         });
         let hwnd = unsafe {
             CreateWindowExW(
@@ -168,7 +171,9 @@ impl PlatformView {
                 1,
                 Some(parent),
                 None,
-                None,
+                // 必须带上注册窗口类的模块句柄：否则系统去「系统模块」里找类，
+                // 自定义类找不到，建窗直接失败（原生视图挂不上，画面只能走画布兜底）
+                Some(module_instance()),
                 None,
             )
             .map_err(|e| e.to_string())?
@@ -254,63 +259,175 @@ impl PlatformView {
         };
     }
 
-    /// 把最新一帧搬进 DIB 并请求重画（UI 线程）
+    /// 把最新一帧搬进 DIB，并把变化的那几块直接画到窗口上（UI 线程）
+    ///
+    /// 之前是「整幅失效 + 整幅 StretchDIBits」：每来一小块变化就把整张画面
+    /// 重新缩放一遍，几十块变化就是几十次全屏拉伸——画面于是「一格一格」地刷。
+    /// 现在只重画变化的那几块（对标 motty 的「一次呈现」）。
     fn present(&self) {
-        let st = self.shared.state.lock().unwrap();
+        let mut st = self.shared.state.lock().unwrap();
         let w = st.buf.width;
         let h = st.buf.height;
         if w == 0 || h == 0 {
             return;
         }
-        let dirty = st.dirty.clone();
-        let data = &st.buf.data;
-        {
-            let mut guard = self.inner.dib.lock().unwrap();
-            let need_new = guard
-                .as_ref()
-                .map(|d| d.width != w as i32 || d.height != h as i32)
-                .unwrap_or(true);
-            if need_new {
-                let hdc = unsafe { GetDC(Some(self.hwnd.0)) };
-                let created = Dib::create(hdc, w, h);
-                if !hdc.is_invalid() {
-                    unsafe {
-                        ReleaseDC(Some(self.hwnd.0), hdc);
-                    }
-                }
-                let Some(new_dib) = created else {
-                    return;
-                };
-                *guard = Some(new_dib);
-            }
-            let dib = guard.as_mut().unwrap();
-            if dirty.is_empty() {
-                // 整幅重画（DIB 刚建好或远端换了分辨率）
-                let need = (w as usize) * (h as usize) * 4;
+        let mut guard = self.inner.dib.lock().unwrap();
+        let need_new = guard
+            .as_ref()
+            .map(|d| d.width != w as i32 || d.height != h as i32)
+            .unwrap_or(true);
+        // DIB 刚建好（远端换了分辨率）：整幅重画
+        let mut full = false;
+        if need_new {
+            let hdc = unsafe { GetDC(Some(self.hwnd.0)) };
+            let created = Dib::create(hdc, w, h);
+            if !hdc.is_invalid() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), dib.bits.0, need.min(data.len()));
+                    ReleaseDC(Some(self.hwnd.0), hdc);
                 }
-            } else {
-                // DIB 与源缓冲同尺寸同布局：按同样的偏移逐行拷
-                for r in &dirty {
-                    if r.is_empty() || (r.x + r.w) > w || (r.y + r.h) > h {
-                        continue;
-                    }
-                    for row in 0..r.h as usize {
-                        let off = ((r.y as usize + row) * w as usize + r.x as usize) * 4;
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                data.as_ptr().add(off),
-                                dib.bits.0.add(off),
-                                r.w as usize * 4,
-                            );
-                        }
+            }
+            let Some(new_dib) = created else {
+                return;
+            };
+            *guard = Some(new_dib);
+            full = true;
+        }
+        let dib = guard.as_mut().unwrap();
+        // 出队这一批变化区域（已并进 DIB）：出队后不再重复画
+        let dirty = std::mem::take(&mut st.dirty);
+        let data = &st.buf.data;
+        if full {
+            let need = (w as usize) * (h as usize) * 4;
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dib.bits.0, need.min(data.len()));
+            }
+        } else if !dirty.is_empty() {
+            // DIB 与源缓冲同尺寸同布局：按同样的偏移逐行拷
+            for r in &dirty {
+                if r.is_empty() || (r.x + r.w) > w || (r.y + r.h) > h {
+                    continue;
+                }
+                for row in 0..r.h as usize {
+                    let off = ((r.y as usize + row) * w as usize + r.x as usize) * 4;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(off),
+                            dib.bits.0.add(off),
+                            r.w as usize * 4,
+                        );
                     }
                 }
             }
         }
-        drop(st);
-        let _ = unsafe { InvalidateRect(Some(self.hwnd.0), None, false) };
+        if full || !dirty.is_empty() {
+            self.blit(dib, &dirty, full);
+        }
+        // 前几次上屏打一条日志：画面多大、脏块几个、客户区多大
+        let n = self
+            .inner
+            .presents
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 5 {
+            log::info!(
+                "原生视图上屏 #{n}：画面 {}x{} 脏块 {} 块 整幅={}",
+                w,
+                h,
+                dirty.len(),
+                full
+            );
+        }
+    }
+
+    /// 把变化的那几块从 DIB 缩放贴到窗口客户区
+    ///
+    /// 只画变化的区域：整幅 StretchDIBits 每来一小块就要把整张画面重新缩放
+    /// 一遍，那是「一格一格刷」的根源。缩放交给 GDI 的 HALFTONE（与整幅重画
+    /// 同一套抖动图案，局部贴图与整幅不会出现色差）。
+    fn blit(&self, dib: &Dib, dirty: &[Rect], full: bool) {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd.0, &mut rect);
+        }
+        let cw = (rect.right - rect.left).max(0) as i32;
+        let ch = (rect.bottom - rect.top).max(0) as i32;
+        if cw <= 0 || ch <= 0 || dib.width <= 0 || dib.height <= 0 {
+            return;
+        }
+        let hdc = unsafe { GetDC(Some(self.hwnd.0)) };
+        if hdc.is_invalid() {
+            // 拿不到窗口 DC（窗口正在销毁等）：退回整幅重画，让 WM_PAINT 处理
+            let _ = unsafe { InvalidateRect(Some(self.hwnd.0), None, false) };
+            return;
+        }
+        unsafe {
+            SetStretchBltMode(hdc, HALFTONE);
+            if full {
+                let _ = StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                    0,
+                    0,
+                    dib.width,
+                    dib.height,
+                    Some(dib.bits.0 as *const core::ffi::c_void),
+                    &dib.info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            } else {
+                for r in dirty {
+                    if r.is_empty() {
+                        continue;
+                    }
+                    // 远端像素 → 客户区像素（目标尺寸向上取整，别丢掉右/下边缘）
+                    let dx =
+                        ((r.x as i64 * cw as i64) / dib.width as i64).clamp(0, (cw - 1) as i64) as i32;
+                    let dy =
+                        ((r.y as i64 * ch as i64) / dib.height as i64).clamp(0, (ch - 1) as i64) as i32;
+                    let dw = (((r.w as i64 * cw as i64) + dib.width as i64 - 1) / dib.width as i64)
+                        .clamp(1, (cw - dx) as i64) as i32;
+                    let dh = (((r.h as i64 * ch as i64) + dib.height as i64 - 1) / dib.height as i64)
+                        .clamp(1, (ch - dy) as i64) as i32;
+                    if dw <= 0 || dh <= 0 {
+                        continue;
+                    }
+                    let _ = StretchDIBits(
+                        hdc,
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        r.x as i32,
+                        r.y as i32,
+                        r.w as i32,
+                        r.h as i32,
+                        Some(dib.bits.0 as *const core::ffi::c_void),
+                        &dib.info,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
+            }
+            let _ = ReleaseDC(Some(self.hwnd.0), hdc);
+        }
+    }
+}
+
+/// 窗口类所属的模块句柄
+///
+/// `CreateWindowExW` 要按「类名 + 模块」找窗口类；模块传空时系统只去系统模块里找，
+/// 自定义类根本找不到（建窗失败，原生渲染视图挂不上，画面只能退回画布兜底）。
+///
+/// `HINSTANCE` 内部是裸指针，不是 `Sync`，不能塞进静态变量——每次现取即可
+/// （GetModuleHandleW 只是一次查表，开销可忽略）。
+fn module_instance() -> HINSTANCE {
+    unsafe {
+        windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
+            .map(|h| h.into())
+            .unwrap_or_default()
     }
 }
 
@@ -325,11 +442,7 @@ fn register_class() {
             lpfnWndProc: Some(window_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
-            hInstance: unsafe {
-                windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
-                    .map(|h| h.into())
-                    .unwrap_or_default()
-            },
+            hInstance: module_instance().into(),
             hIcon: Default::default(),
             hCursor: Default::default(),
             hbrBackground: Default::default(),
@@ -448,8 +561,7 @@ fn send_pointer(inner: &Arc<Inner>, lparam: LPARAM) {
 }
 
 /// 把 DIB 缩放贴到窗口上
-fn paint(hwnd: HWND, inner: &Arc<Inner>) {
-    let mut ps = PAINTSTRUCT::default();
+fn paint(hwnd: HWND, inner: &Arc<Inner>) {    let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
     let mut rect = RECT::default();
     unsafe {

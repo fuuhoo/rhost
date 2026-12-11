@@ -375,6 +375,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ipc::connect_ssh,
             desktop::commands::connect_desktop,
+            desktop::commands::test_desktop_connection,
             desktop::commands::desktop_input,
             desktop::commands::desktop_set_clipboard,
             desktop::commands::desktop_disconnect,

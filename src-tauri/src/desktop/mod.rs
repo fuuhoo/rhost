@@ -13,6 +13,7 @@ pub mod commands;
 pub mod displays;
 pub mod keysym;
 pub mod manager;
+pub mod probe;
 pub mod rdp;
 pub mod transport;
 pub mod vnc;
@@ -50,6 +51,40 @@ impl Rect {
         let right = (self.x + self.w).max(other.x + other.w);
         let bottom = (self.y + self.h).max(other.y + other.h);
         Rect::new(left, top, right - left, bottom - top)
+    }
+
+    /// 面积（像素数）
+    pub fn area(&self) -> u32 {
+        self.w as u32 * self.h as u32
+    }
+
+    /// 两个矩形是否相交或相邻（边挨着边也算连成一片）
+    pub fn touches(&self, other: &Rect) -> bool {
+        let l = self.x as u32;
+        let r = l + self.w as u32;
+        let t = self.y as u32;
+        let b = t + self.h as u32;
+        let ol = other.x as u32;
+        let orr = ol + other.w as u32;
+        let ot = other.y as u32;
+        let ob = ot + other.h as u32;
+        l <= orr && ol <= r && t <= ob && ot <= b
+    }
+
+    /// 本矩形是否完全包含另一个（对标 motty 的 Rect.Contains）
+    pub fn contains(&self, other: &Rect) -> bool {
+        if other.is_empty() {
+            return true;
+        }
+        let l = self.x as u32;
+        let r = l + self.w as u32;
+        let t = self.y as u32;
+        let b = t + self.h as u32;
+        let ol = other.x as u32;
+        let orr = ol + other.w as u32;
+        let ot = other.y as u32;
+        let ob = ot + other.h as u32;
+        l <= ol && orr <= r && t <= ot && ob <= b
     }
 }
 
@@ -145,21 +180,76 @@ impl DesktopFrame {
         self.mark_dirty(dst);
     }
 
-    /// 记录一块变化区域（超出上限则合并为包围盒）
+    /// 记录一块变化区域
+    ///
+    /// 碎更新（几百个小矩形）会把列表撑爆，合并成一个大矩形只多传一点像素，
+    /// 但帧的大小从此有界。
+    ///
+    /// 合并策略（对标 motty `internal/desktop/rdp/session.go` 的 markDirty）：
+    /// 1. **已被覆盖的不再记**：整屏来一次，就把之前那些零散的小块吃掉；
+    /// 2. **能覆盖别人的就替换掉**：新的整屏更新只留一条；
+    /// 3. 相交或相邻的矩形直接并掉——那才是真正「连成一片」的变化；
+    /// 4. 仍然超限才合并代价最小的一对（多覆盖面积最小），
+    ///    而不是直接并成一个包围盒——包围盒会把角落的变化变成整屏重传。
     fn mark_dirty(&mut self, rect: Rect) {
         if rect.is_empty() {
             return;
         }
+        // ① 已经被某条覆盖 → 这条不带来新东西
+        if self.dirty.iter().any(|r| r.contains(&rect)) {
+            return;
+        }
+        // ② 这条能覆盖别人 → 把被覆盖的丢掉，只留这条
+        self.dirty.retain(|r| !rect.contains(r));
+        // ③ 与已有矩形连成一片：直接并进去
+        let hit = self.dirty.iter().position(|r| r.touches(&rect));
+        if let Some(i) = hit {
+            let merged = self.dirty[i].union(&rect);
+            self.dirty[i] = merged;
+            self.absorb_touching(i);
+            return;
+        }
         if self.dirty.len() >= MAX_DIRTY {
-            let mut union = rect;
-            for other in &self.dirty {
-                union = union.union(other);
+            // ④ 超限：合并代价最小的一对（多覆盖面积最小）
+            let mut best = (0usize, 1usize);
+            let mut best_cost = u64::MAX;
+            for i in 0..self.dirty.len() {
+                for j in (i + 1)..self.dirty.len() {
+                    let merged = self.dirty[i].union(&self.dirty[j]);
+                    let cost = merged.area() as u64
+                        - self.dirty[i].area() as u64
+                        - self.dirty[j].area() as u64;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best = (i, j);
+                    }
+                }
             }
-            self.dirty.clear();
-            self.dirty.push(union);
+            let merged = self.dirty[best.0].union(&self.dirty[best.1]);
+            self.dirty.remove(best.1);
+            self.dirty[best.0] = merged;
+            self.absorb_touching(best.0);
             return;
         }
         self.dirty.push(rect);
+    }
+
+    /// 把与第 i 个矩形连成一片的矩形都并进来
+    fn absorb_touching(&mut self, i: usize) {
+        loop {
+            let target = self.dirty[i];
+            let hit = self
+                .dirty
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, r)| r.touches(&target))
+                .map(|(k, _)| k);
+            let Some(k) = hit else { return };
+            let merged = target.union(&self.dirty[k]);
+            self.dirty.remove(k);
+            self.dirty[i] = merged;
+        }
     }
 
     /// 取出待发送的变化：无变化返回 None
@@ -355,6 +445,31 @@ mod tests {
     }
 
     #[test]
+    fn 整屏更新吃掉之前的小块() {
+        // 对标 motty 的 markDirty：整屏更新把零散小块一并覆盖，
+        // 只留一条，避免同一片地方被反复重传
+        let mut f = DesktopFrame::new();
+        f.resize(200, 200);
+        let _ = f.take_dirty();
+        f.put_rect(Rect::new(10, 10, 8, 8), &[0u8; 8 * 8 * 4]);
+        f.put_rect(Rect::new(100, 100, 8, 8), &[0u8; 8 * 8 * 4]);
+        f.put_rect(Rect::new(0, 0, 200, 200), &[0u8; 200 * 200 * 4]);
+        let dirty = f.take_dirty().expect("应有脏矩形");
+        assert_eq!(dirty, vec![Rect::new(0, 0, 200, 200)]);
+    }
+
+    #[test]
+    fn 被整屏覆盖的小块不再重复记录() {
+        let mut f = DesktopFrame::new();
+        f.resize(200, 200);
+        let _ = f.take_dirty();
+        f.put_rect(Rect::new(0, 0, 200, 200), &[0u8; 200 * 200 * 4]);
+        f.put_rect(Rect::new(10, 10, 8, 8), &[0u8; 8 * 8 * 4]);
+        let dirty = f.take_dirty().expect("应有脏矩形");
+        assert_eq!(dirty, vec![Rect::new(0, 0, 200, 200)]);
+    }
+
+    #[test]
     fn 脏矩形超限合并为包围盒() {
         let mut f = DesktopFrame::new();
         f.resize(200, 200);
@@ -373,8 +488,31 @@ mod tests {
     }
 
     #[test]
-    fn 画面内搬移像素() {
+    fn 相邻变化合并成一片() {
         let mut f = DesktopFrame::new();
+        f.resize(100, 100);
+        let _ = f.take_dirty();
+        f.put_rect(Rect::new(10, 10, 5, 5), &[0u8; 100]);
+        f.put_rect(Rect::new(15, 10, 5, 5), &[0u8; 100]);
+        let dirty = f.take_dirty().expect("应有脏矩形");
+        assert_eq!(dirty, vec![Rect::new(10, 10, 10, 5)]);
+    }
+
+    #[test]
+    fn 零散变化不被并成整屏() {
+        let mut f = DesktopFrame::new();
+        f.resize(1920, 1080);
+        let _ = f.take_dirty();
+        // 四角各来一小块：合并策略不该把它们并成整幅画面
+        for (x, y) in [(0u16, 0u16), (1916, 0), (0, 1076), (1916, 1076)] {
+            f.put_rect(Rect::new(x, y, 4, 4), &[0u8; 64]);
+        }
+        let dirty = f.take_dirty().expect("应有脏矩形");
+        assert_eq!(dirty.len(), 4, "四角的变化应各自保留：{dirty:?}");
+    }
+
+    #[test]
+    fn 画面内搬移像素() {        let mut f = DesktopFrame::new();
         f.resize(10, 10);
         let _ = f.take_dirty();
         let mut src = vec![0u8; 4];

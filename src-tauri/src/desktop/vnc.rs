@@ -212,7 +212,10 @@ async fn handle_event(
     true
 }
 
-/// BGRA 字节流 → RGBA（逐像素交换蓝与红）
+/// BGRA 字节流 → RGBA（逐像素交换蓝与红，alpha 统一置不透明）
+///
+/// alpha 必须在后端定死：前端贴图前不再逐像素补 alpha，
+/// 省掉一整趟对每个像素的额外写入。
 fn bgra_to_rgba(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; data.len()];
     for (i, px) in data.chunks_exact(4).enumerate() {
@@ -220,7 +223,7 @@ fn bgra_to_rgba(data: &[u8]) -> Vec<u8> {
         out[o] = px[2]; // R
         out[o + 1] = px[1]; // G
         out[o + 2] = px[0]; // B
-        out[o + 3] = px[3]; // A
+        out[o + 3] = 0xff; // A：RFB 像素是不透明的，服务端给 0 也要顶成不透明
     }
     out
 }
@@ -400,6 +403,13 @@ mod tests {
     fn bgra_转_rgba_交换红蓝() {
         let out = bgra_to_rgba(&[0x00, 0x00, 0xff, 0xff]);
         assert_eq!(out, vec![0xff, 0x00, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn bgra_转_rgba_强制不透明() {
+        // 服务端把 alpha 给 0 时也要顶成不透明，否则画面会透出系统壁纸
+        let out = bgra_to_rgba(&[0x11, 0x22, 0x33, 0x00]);
+        assert_eq!(out, vec![0x33, 0x22, 0x11, 0xff]);
     }
 
     #[test]

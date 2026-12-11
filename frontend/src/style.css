@@ -1090,9 +1090,14 @@ html:not([data-platform="macos"]) *{
 .test-status{
     display:flex;align-items:center;gap:6px;
     font-size:11px;color:var(--muted);
-    min-width:0;max-width:300px;
-    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    /* 状态区是页脚里唯一可压缩的部分：文案过长时省略号截断，
+       完整内容看 title。按钮组因此始终留在同一行。 */
+    flex:0 1 auto;min-width:0;max-width:320px;
     letter-spacing:.2px;
+}
+.test-status-text{
+    min-width:0;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 .test-status.ok{color:var(--green)}
 .test-status.err{color:var(--red)}
@@ -1405,9 +1410,13 @@ html:not([data-platform="macos"]) *{
     border-top:1px solid var(--border);
     background:var(--veil-weak);
     flex-shrink:0;
-    flex-wrap:wrap;
+    /* 不换行：长错误文案曾把「保存修改」挤到第二行。
+       文案过长时压缩 .test-status（省略号截断），按钮组原地不动。 */
+    flex-wrap:nowrap;
 }
-.modal-foot .spacer{flex:1}
+.modal-foot .spacer{flex:1 1 auto;min-width:0}
+/* 按钮与快捷键提示不参与收缩，保证「保存修改」永远在同一行 */
+.modal-foot .btn,.modal-foot .kbd{flex-shrink:0}
 /* 会话属性弹窗 */
 .sp-modal{width:460px;height:auto;max-height:calc(100vh - 60px)}
 .sp-body{padding:18px 20px;overflow-y:auto}

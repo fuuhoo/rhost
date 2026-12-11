@@ -18,6 +18,7 @@ import { promptPassword } from '../composables/usePasswordPrompt'
 import { confirmHostKey, parseHostKeyError } from '../composables/useHostKeyPrompt'
 import { toast } from '../composables/useToast'
 import { forgetSudo } from '../lib/toolboxSudo'
+import { report } from './applog'
 
 export type SessionState = 'idle' | 'connecting' | 'online' | 'reconnecting' | 'offline'
 export type AppView = 'home' | 'workbench'
@@ -277,6 +278,97 @@ export function toggleDock() {
 export function closeDock() {
   dockVisible.value = false
 }
+
+/* ---- 远程桌面：铺满窗口 / 系统全屏 ---- */
+
+/**
+ * 远程桌面「铺满窗口」：连上 RDP 后自动进入。
+ *
+ * 进入后应用外壳（页签、右栏、图标栏、状态栏、底部文件面板）全部让位
+ * 给画面，**窗口本身不动**——不抢整块屏幕，也就没有「进得去出不来」的问题。
+ *
+ * **标题栏保留**：用户明确要求「铺满程序窗口，但留出窗口标题栏」，
+ * 所以顶栏常驻（拖动窗口、找最小化按钮都还在）。
+ *
+ * 与「系统全屏」是两件事：
+ * - 铺满窗口（本状态）：只是隐藏应用外壳，画面填满窗口客户区，随时可还原；
+ * - 系统全屏（`desktopWindowFullscreen`）：Tauri 原生窗口全屏，只由用户显式点击触发。
+ */
+export const desktopFullscreen = ref(false)
+
+/** 系统全屏（原生窗口全屏）：只有用户点按钮或按 F11 才切，不会自动进 */
+export const desktopWindowFullscreen = ref(false)
+
+/** 切换「铺满窗口」（隐藏应用外壳，让画面填满窗口） */
+export function setDesktopFullscreen(on: boolean) {
+  if (desktopFullscreen.value === on) return
+  desktopFullscreen.value = on
+  report('info', 'web.desktop.fullscreen', '远程桌面铺满窗口切换', { on })
+}
+
+/** 切换系统全屏（原生窗口全屏） */
+export async function setDesktopWindowFullscreen(on: boolean) {
+  if (desktopWindowFullscreen.value === on) return
+  if (!isTauri) {
+    desktopWindowFullscreen.value = on
+    return
+  }
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window')
+    await getCurrentWindow().setFullscreen(on)
+    // 原生切换成功后才改界面状态：否则窗口没全屏、界面却按全屏布局，
+    // 会出现「标题栏没了但窗口还是窗口大小」的错位
+    desktopWindowFullscreen.value = on
+    report('info', 'web.desktop.window_fullscreen', '远程桌面系统全屏切换', { on })
+  } catch (e) {
+    // 控制台看不到：上报到应用日志，便于排查「全屏没生效」
+    report('warn', 'web.desktop.window_fullscreen_failed', '切换系统全屏失败', { error: String(e) })
+  }
+}
+
+/**
+ * 桌面会话不再是活动会话（或已断开）时退出铺满/全屏。
+ *
+ * 否则用户会困在一块空画面里：页签、状态栏都被藏起来了，没有退路。
+ */
+watch(
+  () => {
+    const s = activeSession.value
+    return s ? `${s.id}|${s.state}` : ''
+  },
+  () => {
+    const s = activeSession.value
+    const gone = !s || !isDesktopSession(s) || s.state === 'offline' || s.state === 'idle'
+    if (gone) {
+      if (desktopFullscreen.value) setDesktopFullscreen(false)
+      if (desktopWindowFullscreen.value) void setDesktopWindowFullscreen(false)
+    }
+  },
+)
+
+/**
+ * RDP 连上后自动「铺满窗口」（用户要求：画面铺满程序窗口、不要底部文件面板，
+ * 但要保留窗口标题栏）。
+ *
+ * 以「活动会话 + 已连上」为准，而不是只在连接成功那一刻触发一次：
+ * 连接成功时若该会话还不是活动会话（自动连接、切标签等），那次触发会落空，
+ * 画面就一直是窗口模式。
+ */
+watch(
+  () => {
+    const s = activeSession.value
+    return s ? `${s.id}|${s.state}|${s.host.connType}` : ''
+  },
+  () => {
+    const s = activeSession.value
+    const want =
+      !!s && isDesktopSession(s) && s.host.connType === 'rdp' && s.state === 'online'
+    if (want && !desktopFullscreen.value) {
+      setDesktopFullscreen(true)
+    }
+  },
+  { immediate: true },
+)
 
 /** TerminalPane 监听此计数触发重连 */
 export const reconnectTick = ref(0)
@@ -754,6 +846,56 @@ function handleFrame(id: string, frame: Uint8Array) {
   }
 }
 
+/**
+ * 标题栏高度（物理像素）。
+ *
+ * 远程桌面「铺满窗口」时标题栏**保留**（用户要求留出窗口标题栏），
+ * 画面区的高度 = 窗口高度 − 标题栏高度，请求远端分辨率时要把这条扣掉，
+ * 否则远端画面比画布高，只能被缩放/裁掉一截（看着就是「格子」和发虚）。
+ */
+function titleBarPixels(): number {
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  if (typeof document === 'undefined') return Math.round(42 * dpr)
+  // 优先量真实元素（CSS 高度 × dpr = 物理像素）；元素还没挂上就用默认 42px
+  const el = document.querySelector<HTMLElement>('header.titlebar.wb')
+  const cssH = el && el.offsetHeight > 0 ? el.offsetHeight : 42
+  return Math.round(cssH * dpr)
+}
+
+/**
+ * 当前窗口客户区的物理像素尺寸（画面区大小）。
+ *
+ * 用来按「窗口实际大小」向服务端请求远端桌面：1:1 时画面不缩放、不发虚，
+ * 服务端也省掉一次缩放（更新频率会明显更跟手）。
+ * 取不到就退回浏览器视口尺寸，最后兜底 1280×800。
+ */
+async function currentWindowPixels(): Promise<{ width: number; height: number }> {
+  const fallback = { width: 1280, height: 800 }
+  // 标题栏常驻，高度要从画面区里扣掉
+  const chrome = titleBarPixels()
+  if (!isTauri || typeof window === 'undefined') {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+    return {
+      width: Math.round((window?.innerWidth || fallback.width) * dpr),
+      height: Math.max(320, Math.round((window?.innerHeight || fallback.height) * dpr) - chrome),
+    }
+  }
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window')
+    const size = await getCurrentWindow().innerSize()
+    if (size.width > 0 && size.height > 0) {
+      return { width: size.width, height: Math.max(320, size.height - chrome) }
+    }
+  } catch {
+    // 拿不到就退回浏览器视口
+  }
+  const dpr = window.devicePixelRatio || 1
+  return {
+    width: Math.round(window.innerWidth * dpr),
+    height: Math.max(320, Math.round(window.innerHeight * dpr) - chrome),
+  }
+}
+
 /** 解析登录密码：优先从系统钥匙串读取，缺失时弹专用密码框询问，
  *  用户输入后回写钥匙串（下次免询问）。Tauri 下 window.prompt 不可用。 */
 async function resolvePassword(host: Host): Promise<string> {
@@ -1138,6 +1280,9 @@ async function connectDesktopBackend(s: Session) {
     // RDP 画质与缩放：远端缩放「匹配显示器」时传本机显示缩放（Retina 为 200）
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
     const scalePercent = s.host.rdpScale === 'match' ? Math.round(dpr * 100) : 100
+    // 远端桌面尺寸按本机窗口的实际像素请求：
+    // 写死尺寸会让服务端缩放远端桌面，画面发虚、更新变慢（一条一条刷出来）
+    const desktopSize = await currentWindowPixels()
     const res = await invoke<{ backendId: string; protocol: string; encrypted: boolean; name: string }>(
       'connect_desktop',
       {
@@ -1155,6 +1300,9 @@ async function connectDesktopBackend(s: Session) {
           deviceScaleFactor: scalePercent,
           // 剪贴板共享（CLIPRDR）
           clipboard: !!s.host.rdpClipboard,
+          // 远端桌面尺寸（物理像素）：与窗口 1:1，服务端不必缩放
+          width: desktopSize.width,
+          height: desktopSize.height,
         },
         channel,
       },
@@ -1171,6 +1319,11 @@ async function connectDesktopBackend(s: Session) {
     s.retryAt = null
     setSessionState(s.id, 'online')
     addRecentConnection(s)
+    // RDP 连上后自动「铺满窗口」：隐藏应用外壳，画面填满窗口。
+    // 不动窗口本身（不切成系统全屏）——用户要的是铺满，不是接管整块屏幕
+    if (s.host.connType === 'rdp' && activeSessionId.value === s.id) {
+      setDesktopFullscreen(true)
+    }
   } catch (e) {
     if (gen !== connectGen.get(s.id)) return
     const msg = String(e)

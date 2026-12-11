@@ -1,10 +1,14 @@
 //! IPC 适配层：仅做参数校验与转发，不含 SSH 业务逻辑。
 //!
-//! 终端二进制流经 `Channel<Vec<u8>>` 直推前端（不走 Emitter/JSON）；
+//! 终端二进制流经 `Channel<InvokeResponseBody>` 直推前端（不走 Emitter/JSON）；
 //! 低频控制消息（连接结果、错误文本）走 invoke 返回值。
+//!
+//! 注意：通道必须是 `InvokeResponseBody` + `Raw` 投递。`Channel<Vec<u8>>` 会把字节
+//! 序列化成 JSON 数字数组（Tauri 官方文档明确说明），一屏输出就会变成几 MB 的
+//! JSON 文本，前端 `JSON.parse` 再分配海量数组元素——`cat` 大文件直接卡死。
 
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 
 use crate::ssh::session::connect_via_jumps;
@@ -336,7 +340,7 @@ pub struct ConnectResult {
 #[tauri::command]
 pub async fn connect_ssh(
     payload: ConnectPayload,
-    channel: Channel<Vec<u8>>,
+    channel: Channel<InvokeResponseBody>,
     app: AppHandle,
     manager: State<'_, SessionManager>,
 ) -> Result<ConnectResult, String> {
@@ -382,7 +386,7 @@ pub async fn connect_ssh(
 
     tauri::async_runtime::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
-            if channel.send(frame).is_err() {
+            if channel.send(InvokeResponseBody::Raw(frame)).is_err() {
                 // 前端通道已释放，结束转发（会话本体由 disconnect_session 关闭）
                 break;
             }

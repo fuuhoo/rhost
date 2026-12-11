@@ -1238,6 +1238,72 @@ function validate(): boolean {
 /* =========================================================
    测试连接
    ========================================================= */
+
+/**
+ * 去掉后端错误里自带的「连接失败」前缀。
+ *
+ * 后端 `SshError::Connect` 的文案已经带「连接失败: 」，前端再拼一次就成了
+ * 「连接失败：连接失败: …」的叠字。
+ */
+function cleanErrMsg(e: unknown): string {
+  const msg = String(e)
+  const m = msg.match(/^\s*连接失败\s*[:：]\s*/)
+  return m ? msg.slice(m[0].length) : msg
+}
+
+/**
+ * 远程桌面（VNC / RDP）连接测试：走后端真实探测。
+ *
+ * 后端会真的建一次 TCP 连接并做协议握手确认（RDP 走 X.224 连接请求，
+ * VNC 读 RFB 版本横幅），因此：
+ * - 端口没开 → 报「拒绝连接」；
+ * - 端口开着但不是该协议的服务端 → 报「不是 RDP/VNC 服务端」。
+ *
+ * 端口写错绝不能报「连接成功」——这正是之前 mock 兜底的毛病。
+ */
+async function testDesktopConnection(v: Values) {
+  const protocol = currentType.value
+  const port = parseInt(v.port, 10) || defaultPortFor(protocol)
+  const target = `${v.host}:${port}`
+  if (!isTauri) {
+    testResult.value = { kind: 'err', text: '远程桌面连接测试仅桌面版可用' }
+    toast('远程桌面连接测试仅桌面版可用', 'warn', 2800)
+    testing.value = false
+    return
+  }
+  // 经跳板机连接时没有直连路径可测：直说，不给假成功
+  if ((v.jumpHost || '').trim()) {
+    testResult.value = { kind: 'err', text: '该主机经跳板机连接，无法做直连测试，请直接连接验证' }
+    toast('经跳板机的主机暂不支持连接测试', 'warn', 3200)
+    testing.value = false
+    return
+  }
+  try {
+    const res = await invoke<{ ok: boolean; latencyMs: number; detail: string }>(
+      'test_desktop_connection',
+      {
+        payload: {
+          protocol,
+          host: v.host.trim(),
+          port,
+          timeoutSecs: Math.max(1, parseInt(v.testTimeout, 10) || 5),
+        },
+      },
+    )
+    testResult.value = {
+      kind: 'ok',
+      text: `连接成功 · ${target} · ${res.latencyMs}ms · ${res.detail}`,
+    }
+    toast(`测试成功 · ${target} · ${res.latencyMs}ms`, 'ok', 2200)
+  } catch (e) {
+    const msg = cleanErrMsg(e)
+    testResult.value = { kind: 'err', text: `连接失败：${msg}` }
+    toast(`连接失败：${msg}`, 'err', 3200)
+  } finally {
+    testing.value = false
+  }
+}
+
 async function testConnection() {
   if (testing.value) return
   if (!validate()) {
@@ -1247,6 +1313,7 @@ async function testConnection() {
 
   const v = values.value
   const isSshType = currentType.value === 'ssh' || currentType.value === 'sftp'
+  const isDesktopType = currentType.value === 'vnc' || currentType.value === 'rdp'
   // SSH/SFTP 的密码与公钥认证走真实后端测试；SSH Agent 后端暂不支持认证
   const canRealTest =
     isTauri &&
@@ -1262,6 +1329,12 @@ async function testConnection() {
 
   testing.value = true
   testResult.value = { kind: 'loading', text: '正在连接…' }
+
+  // 远程桌面：真实探测（端口不通 / 协议不对都如实报错），不走 mock
+  if (isDesktopType) {
+    await testDesktopConnection(v)
+    return
+  }
 
   if (canRealTest) {
     const port = parseInt(v.port, 10) || 22
@@ -1332,8 +1405,9 @@ async function testConnection() {
         }
       }
     } catch (e) {
-      testResult.value = { kind: 'err', text: `连接失败：${String(e)}` }
-      toast(`连接失败：${String(e)}`, 'err', 2800)
+      const msg = cleanErrMsg(e)
+      testResult.value = { kind: 'err', text: `连接失败：${msg}` }
+      toast(`连接失败：${msg}`, 'err', 2800)
     } finally {
       testing.value = false
     }
@@ -1871,7 +1945,7 @@ async function save() {
           {{ testing ? '测试中…' : '测试连接' }}
         </button>
 
-        <span v-if="testResult" class="test-status" :class="testResult.kind">
+        <span v-if="testResult" class="test-status" :class="testResult.kind" :title="testResult.text">
           <span v-if="testResult.kind === 'loading'" class="spin"></span>
           <svg v-else-if="testResult.kind === 'ok'" viewBox="0 0 24 24" fill="none"
                stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -1883,9 +1957,8 @@ async function save() {
             <line x1="12" y1="8" x2="12" y2="13"></line>
             <line x1="12" y1="16" x2="12.01" y2="16"></line>
           </svg>
-          {{ testResult.text }}
+          <span class="test-status-text">{{ testResult.text }}</span>
         </span>
-
         <div class="spacer"></div>
 
         <span class="kbd">

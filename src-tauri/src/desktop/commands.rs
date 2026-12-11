@@ -1,12 +1,18 @@
 //! 远程桌面的 IPC 命令。
 //!
-//! 帧经 Tauri `Channel<Vec<u8>>` 推给前端（与终端同一套二进制帧协议，
+//! 帧经 Tauri `Channel<InvokeResponseBody>` 推给前端（与终端同一套二进制帧协议，
 //! 新增帧类型见 `ssh/frame.rs`）；输入事件、剪贴板、断开走普通 invoke。
+//!
+//! 注意：通道类型必须是 `InvokeResponseBody` 且用 `Raw` 投递。
+//! `Channel<Vec<u8>>` 会把字节序列化成 JSON 数字数组（Tauri 官方文档明确说明），
+//! 一帧 2.6MB 像素会变成约 10MB 的 JSON 文本，前端 `JSON.parse` 再分配几百万个
+//! 数组元素——远程桌面直接被拖到十几帧每秒。`Raw` 走 fetch 通道，JS 侧拿到
+//! `ArrayBuffer`，没有序列化损耗。
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::mpsc;
 
@@ -23,6 +29,11 @@ use crate::ssh::{AuthMethod, HostKeyPolicy, JumpSpec};
 
 /// 主窗口标签（原生渲染视图挂在它上面）
 const MAIN_WINDOW: &str = "main";
+
+/// 二进制帧按原始字节投递：绕开 JSON 数字数组，前端收到 `ArrayBuffer`
+fn raw(payload: Vec<u8>) -> InvokeResponseBody {
+    InvokeResponseBody::Raw(payload)
+}
 
 /// 原生渲染视图的挂载参数
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +110,12 @@ pub struct DesktopConnectPayload {
     /// RDP 剪贴板同步（与远端共享剪贴板）
     #[serde(default)]
     pub clipboard: Option<bool>,
+    /// 远端桌面宽度（物理像素）：按本机窗口实际尺寸请求，画质 1:1 且服务端不必缩放
+    #[serde(default)]
+    pub width: Option<u16>,
+    /// 远端桌面高度（物理像素）
+    #[serde(default)]
+    pub height: Option<u16>,
 }
 
 fn default_transport_mode() -> String {
@@ -127,7 +144,7 @@ pub struct DesktopConnectResult {
 #[tauri::command]
 pub async fn connect_desktop(
     payload: DesktopConnectPayload,
-    channel: Channel<Vec<u8>>,
+    channel: Channel<InvokeResponseBody>,
     app: AppHandle,
     manager: State<'_, DesktopManager>,
     registry: State<'_, ViewRegistry>,
@@ -189,6 +206,17 @@ pub async fn connect_desktop(
             if let Some(v) = payload.clipboard {
                 opts.clipboard = v;
             }
+            // 远端桌面尺寸：按本机窗口的实际像素请求。
+            // 写死 1280×800 会让服务端把 1920×1080 的桌面缩下来再编码：
+            // 画面被放大插值（发虚、边缘成格），服务端每帧还要多做一次缩放，
+            // 更新频率直接被拖低（表现为「一条一条地刷出来」）。
+            // 尺寸取偶数：H.264 宏块对齐要求宽高为偶数。
+            if let Some(w) = payload.width {
+                opts.desktop_width = (w.clamp(640, 7680) / 2) * 2;
+            }
+            if let Some(h) = payload.height {
+                opts.desktop_height = (h.clamp(480, 4320) / 2) * 2;
+            }
             Arc::new(
                 crate::desktop::rdp::RdpSession::connect(
                     &payload.host,
@@ -221,6 +249,11 @@ pub async fn connect_desktop(
         // 前端也不必再做整屏 ImageData 拷贝
         let mut cur = frame_info;
         let mut sent_size = (cur.width, cur.height);
+        // 诊断：投递耗时（Channel 每次消息都要一次 eval + 一次 fetch 往返）
+        let mut sent_frames: u64 = 0;
+        let mut sent_ms: u64 = 0;
+        let mut sent_max_ms: u64 = 0;
+        let mut stat_at = std::time::Instant::now();
         while let Some(payload) = frame_rx.recv().await {
             if let Some(view) = view_registry.get(&frame_sid) {
                 if let Some((w, h)) = view.push_frame(&payload) {
@@ -235,15 +268,33 @@ pub async fn connect_desktop(
                             "width": cur.width,
                             "height": cur.height,
                         });
-                        let _ = frame_channel.send(encode_frame(
+                        let _ = frame_channel.send(raw(encode_frame(
                             FRAME_DESKTOP_INFO,
                             json.to_string().as_bytes(),
-                        ));
+                        )));
                     }
                 }
                 continue;
             }
-            if frame_channel.send(encode_frame(FRAME_DESKTOP, &payload)).is_err() {
+            let send_start = std::time::Instant::now();
+            let ok = frame_channel.send(raw(encode_frame(FRAME_DESKTOP, &payload))).is_ok();
+            let ms = send_start.elapsed().as_millis() as u64;
+            sent_frames += 1;
+            sent_ms += ms;
+            sent_max_ms = sent_max_ms.max(ms);
+            if stat_at.elapsed() >= std::time::Duration::from_secs(5) {
+                log::info!(
+                    "桌面帧投递：5.0s 内投递 {} 帧，平均 {:.1}ms，最慢 {}ms",
+                    sent_frames,
+                    sent_ms as f64 / sent_frames.max(1) as f64,
+                    sent_max_ms
+                );
+                sent_frames = 0;
+                sent_ms = 0;
+                sent_max_ms = 0;
+                stat_at = std::time::Instant::now();
+            }
+            if !ok {
                 break;
             }
         }
@@ -251,7 +302,7 @@ pub async fn connect_desktop(
     tauri::async_runtime::spawn(async move {
         while let Some(text) = clip_rx.recv().await {
             if clip_channel
-                .send(encode_frame(FRAME_DESKTOP_CLIPBOARD, text.as_bytes()))
+                .send(raw(encode_frame(FRAME_DESKTOP_CLIPBOARD, text.as_bytes())))
                 .is_err()
             {
                 break;
@@ -265,7 +316,7 @@ pub async fn connect_desktop(
         while let Some(reason) = exit_rx.recv().await {
             let payload = serde_json::json!({ "reason": reason, "lost": true }).to_string();
             if exit_channel
-                .send(encode_frame(FrameType::Exit, payload.as_bytes()))
+                .send(raw(encode_frame(FrameType::Exit, payload.as_bytes())))
                 .is_err()
             {
                 break;
@@ -278,7 +329,7 @@ pub async fn connect_desktop(
     tauri::async_runtime::spawn(async move {
         while let Some(payload) = rtt_rx.recv().await {
             if rtt_channel
-                .send(encode_frame(FRAME_DESKTOP_RTT, &payload))
+                .send(raw(encode_frame(FRAME_DESKTOP_RTT, &payload)))
                 .is_err()
             {
                 break;
@@ -289,7 +340,7 @@ pub async fn connect_desktop(
     tauri::async_runtime::spawn(async move {
         while let Some(payload) = pointer_rx.recv().await {
             if pointer_channel
-                .send(encode_frame(FRAME_DESKTOP_POINTER, &payload))
+                .send(raw(encode_frame(FRAME_DESKTOP_POINTER, &payload)))
                 .is_err()
             {
                 break;
@@ -305,7 +356,10 @@ pub async fn connect_desktop(
         "width": info.width,
         "height": info.height,
     });
-    let _ = channel.send(encode_frame(FRAME_DESKTOP_INFO, &info_json.to_string().as_bytes()));
+    let _ = channel.send(raw(encode_frame(
+        FRAME_DESKTOP_INFO,
+        &info_json.to_string().as_bytes(),
+    )));
 
     Ok(DesktopConnectResult {
         backend_id: sid,
@@ -313,6 +367,17 @@ pub async fn connect_desktop(
         encrypted: info.encrypted,
         name: info.name,
     })
+}
+
+/// 探测远程桌面服务端的连通性（连接表单的「测试连接」）
+///
+/// 真连一次并做协议级确认：端口通但不是 RDP/VNC 服务端时同样报错，
+/// 免得写错端口还报「连接成功」。
+#[tauri::command]
+pub async fn test_desktop_connection(
+    payload: crate::desktop::probe::ProbePayload,
+) -> Result<crate::desktop::probe::ProbeResult, String> {
+    crate::desktop::probe::probe(&payload).await
 }
 
 /// 前端 → 后端：输入事件
@@ -410,6 +475,22 @@ pub async fn desktop_view_attach(
         .get(&backend_id)
         .await
         .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    // Windows 下不能挂原生视图：WebView2（DirectComposition）的合成层永远盖在
+    // 同级 GDI 子窗口之上——原生视图照样建、照样上屏，屏幕上却还是一块黑，
+    // 而前端在原生模式下不再画布兜底。统一回退画布渲染。
+    if cfg!(target_os = "windows") {
+        return Err("Windows 下原生渲染不可用（WebView2 合成层会遮住原生子视图），请走画布渲染".to_string());
+    }
+    log::info!(
+        "挂载原生渲染视图：backend_id={backend_id} rect=({:.1},{:.1} {:.1}x{:.1}) dpr={:.2} mode={:?} 远端={:?}",
+        payload.rect.x,
+        payload.rect.y,
+        payload.rect.width,
+        payload.rect.height,
+        payload.dpr,
+        payload.mode,
+        session.size(),
+    );
     let window = app
         .get_webview_window(MAIN_WINDOW)
         .ok_or_else(|| "找不到主窗口".to_string())?;
@@ -425,14 +506,26 @@ pub async fn desktop_view_attach(
         let _ = input_session.send_input(ev);
     });
     let app2 = app.clone();
-    let view = view::on_main_thread(&app, move || {
+    let view = match view::on_main_thread(&app, move || {
         view::DesktopView::create(&app2, &window, geom, input)
-    })??;
+    }) {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            // 挂不上原生视图时前端会退回画布渲染（慢一个数量级）：留下日志便于排查
+            log::error!("创建原生渲染视图失败：{e}");
+            return Err(format!("创建原生渲染视图失败：{e}"));
+        }
+        Err(e) => {
+            log::error!("切换到主线程失败：{e}");
+            return Err(e);
+        }
+    };
     // 协议后端平时只发变化区域，新挂上的视图要先用整帧快照打底
     if let Some(snap) = session.snapshot().await {
         view.prime(snap);
     }
     registry.insert(backend_id, Arc::new(view));
+    log::info!("原生渲染视图已挂上（画面走原生子视图，不再走画布）");
     Ok(ViewAttachResult {
         native: true,
         native_wheel: view::native_wheel(),

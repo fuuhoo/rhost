@@ -12,6 +12,7 @@
 
 import { invoke } from '@tauri-apps/api/core'
 import { reactive, ref } from 'vue'
+import { report } from './applog'
 
 /** 后端帧类型（与 src-tauri/src/ssh/frame.rs 对应） */
 export const FRAME_DESKTOP = 0x0b
@@ -37,7 +38,89 @@ export type DesktopInputEvent =
   | { type: 'key'; code: string; key: string; down: boolean }
   | { type: 'text'; text: string }
 
-/** 每会话的画面缓冲：远端分辨率的 ImageData（BGRA）与脏矩形应用 */
+/**
+ * 脏块上限（对标 motty `internal/desktop/frame.go` 的 `maxDirty = 16`）。
+ *
+ * 碎更新（几百个小矩形）会把脏块列表撑爆，逐块 putImageData 又慢；
+ * 超过上限就把全部并成一个包围盒：多拷一点像素，但列表长度有界。
+ */
+const MAX_DIRTY = 16
+
+/**
+ * 记一块变化区域（对标 motty 的 `Frame.mark`）。
+ *
+ * 规则与 motty 一致：列表没到上限就各记各的；到了上限就全部并成**一个包围盒**。
+ */
+function markDirty(
+  list: Array<{ x: number; y: number; w: number; h: number }>,
+  r: { x: number; y: number; w: number; h: number },
+) {
+  if (list.length < MAX_DIRTY) {
+    list.push(r)
+    return
+  }
+  let minX = r.x
+  let minY = r.y
+  let maxX = r.x + r.w
+  let maxY = r.y + r.h
+  for (const o of list) {
+    if (o.x < minX) minX = o.x
+    if (o.y < minY) minY = o.y
+    if (o.x + o.w > maxX) maxX = o.x + o.w
+    if (o.y + o.h > maxY) maxY = o.y + o.h
+  }
+  list.length = 0
+  list.push({ x: minX, y: minY, w: maxX - minX, h: maxY - minY })
+}
+
+/**
+ * 收帧侧吞吐统计（每 5 秒上报一次）。
+ *
+ * 帧通道是二进制还是 JSON 数字数组，从这里一眼能看出来：
+ * `ArrayBuffer` 走的是原始字节通道（`InvokeResponseBody::Raw`），
+ * `number[]` 说明还在走 JSON 序列化，2.6MB 一帧会变成约 10MB 文本。
+ */
+const recvStats = new Map<string, { frames: number; bytes: number; copyMs: number; rects: number; applied: number; covered: number; at: number }>()
+
+/** 上报收帧吞吐 */
+function reportRecvStats(
+  id: string,
+  payload: Uint8Array,
+  copyMs: number,
+  rects: number,
+  applied: number,
+  covered: number,
+) {
+  const now = performance.now()
+  let s = recvStats.get(id)
+  if (!s) {
+    s = { frames: 0, bytes: 0, copyMs: 0, rects: 0, applied: 0, covered: 0, at: now }
+    recvStats.set(id, s)
+  }
+  s.frames += 1
+  s.bytes += payload.length
+  s.copyMs += copyMs
+  s.rects += rects
+  s.applied += applied
+  s.covered += covered
+  const elapsed = now - s.at
+  if (elapsed < 5000) return
+  const secs = elapsed / 1000
+  report('info', 'web.desktop.recv', '桌面帧接收吞吐', {
+    channel: payload.constructor?.name ?? 'unknown',
+    frames: s.frames,
+    fps: Math.round((s.frames / secs) * 10) / 10,
+    mbPerSec: Math.round((s.bytes / secs / 1024 / 1024) * 100) / 100,
+    avgCopyMs: Math.round((s.copyMs / s.frames) * 100) / 100,
+    avgRects: Math.round((s.rects / s.frames) * 10) / 10,
+    // 矩形数 vs 实际应用的矩形数：两者不等说明载荷被截断（画面只画了一半）
+    avgApplied: Math.round((s.applied / s.frames) * 10) / 10,
+    avgCoveredPx: Math.round(s.covered / s.frames),
+  })
+  recvStats.set(id, { frames: 0, bytes: 0, copyMs: 0, rects: 0, applied: 0, covered: 0, at: now })
+}
+
+/** 每会话的画面缓冲：远端分辨率的 ImageData（RGBA）与脏矩形应用 */
 export interface DesktopSurface {
   width: number
   height: number
@@ -45,6 +128,13 @@ export interface DesktopSurface {
   image: ImageData | null
   /** 已接收的帧数（诊断用） */
   frames: number
+  /**
+   * 尚未上屏的变化块（远端像素坐标）
+   *
+   * 上屏时只贴这些块：整幅 putImageData 每帧要拷 1280×800×4 = 4MB，
+   * 几十帧每秒就是几百 MB 的内存拷贝，WebView 主线程直接被拖垮。
+   */
+  dirty: Array<{ x: number; y: number; w: number; h: number }>
 }
 
 /** 会话 id → 画面缓冲 */
@@ -120,29 +210,45 @@ export function applyDesktopFrame(id: string, payload: Uint8Array) {
       height,
       image,
       frames: 0,
+      dirty: [],
     }
     surfaces.set(id, surface)
   }
   const image = surface.image
   if (!image) return
   const data = image.data
+  const copyStart = performance.now()
+  let covered = 0
+  let applied = 0
   for (const r of rects) {
     const need = r.w * r.h * 4
     if (off + need > payload.length) break
     // 逐行拷贝：矩形宽度与画面宽度不一致时不能整块贴
+    // alpha 由后端保证不透明（RDP/VNC 都在后端转 RGBA 时定死 0xff），
+    // 这里不再逐像素补 alpha——省掉一整趟对每个像素的额外写入
     for (let row = 0; row < r.h; row++) {
       const src = off + row * r.w * 4
       const dst = ((r.y + row) * width + r.x) * 4
       data.set(payload.subarray(src, src + r.w * 4), dst)
-      // alpha 强制不透明：部分服务端在 32 位色里给的是 0，
-      // 直接贴会整幅透明（画面看着是空的）
-      for (let i = 3; i < r.w * 4; i += 4) {
-        data[dst + i] = 255
-      }
     }
     off += need
+    applied++
+    covered += r.w * r.h
+    // 记下这块变化，上屏时只贴这些块（对标 motty 的脏块列表 + 上限合并）
+    markDirty(surface.dirty, r)
   }
   surface.frames++
+  if (surface.frames === 1) {
+    // 首帧：把矩形清单报上去，核对「服务端给的矩形」与「我们画上去的」是否一致
+    report('info', 'web.desktop.first_frame', '桌面首帧矩形清单', {
+      size: `${width}x${height}`,
+      rectCount: rects.length,
+      applied,
+      coveredPx: covered,
+      firstRects: rects.slice(0, 8).map(r => `${r.x},${r.y},${r.w}x${r.h}`).join(' '),
+    })
+  }
+  reportRecvStats(id, payload, performance.now() - copyStart, rects.length, applied, covered)
   const sink = sinks.get(id)
   if (sink) sink(infos.get(id) ?? null, surface)
 }
@@ -154,7 +260,7 @@ export function applyDesktopInfo(id: string, payload: Uint8Array) {
     infos.set(id, info)
     const sink = sinks.get(id)
     const surface = surfaces.get(id)
-    if (sink) sink(info, surface ?? { width: info.width, height: info.height, image: null, frames: 0 })
+    if (sink) sink(info, surface ?? { width: info.width, height: info.height, image: null, frames: 0, dirty: [] })
   } catch {
     // 单帧解析失败不影响渲染
   }
@@ -222,26 +328,37 @@ export interface CanvasRect {
   height: number
 }
 
-/** 挂载原生渲染视图 */
+/**
+ * 挂载原生渲染视图
+ *
+ * 返回三态：
+ * - `ok`：原生视图已挂上，画面走平台原生子视图；
+ * - `skip`：后端会话还没就绪（backendId 未到位），稍后重试——**不算失败**；
+ * - `fail`：真的挂不上，回退画布渲染。
+ */
 export async function attachNativeView(
   id: string,
   rect: CanvasRect,
   dpr: number,
   mode: 'fit' | 'actual',
-): Promise<boolean> {
+): Promise<'ok' | 'skip' | 'fail'> {
   const backendId = backendIds.get(id)
-  if (!backendId) return false
+  if (!backendId) return 'skip'
   try {
     const res = await invoke<NativeViewState>('desktop_view_attach', {
       backendId,
       payload: { rect, dpr, mode },
     })
     nativeViews.set(id, res)
-    return res.native
+    return res.native ? 'ok' : 'fail'
   } catch (e) {
     console.warn('挂载原生渲染视图失败，改用画布渲染:', e)
+    // 画布兜底比原生渲染慢一个数量级：上报到应用日志，便于排查「画面很卡」
+    report('error', 'web.desktop.native_attach_failed', '挂载原生渲染视图失败，改用画布渲染', {
+      error: String(e),
+    })
     nativeViews.set(id, { native: false, nativeWheel: false })
-    return false
+    return 'fail'
   }
 }
 

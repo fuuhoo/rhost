@@ -16,7 +16,7 @@ import { installGlobalShortcuts } from './lib/shortcuts'
 import { installPageCopy } from './lib/pageCopy'
 import { startExternalLinks } from './lib/externalLinks'
 import { startToolboxSessionBroadcast } from './lib/toolboxWindowSync'
-import { appView, rightPanelMaximized, rightPanelVisible } from './stores/session'
+import { appView, desktopFullscreen, rightPanelMaximized, rightPanelVisible } from './stores/session'
 import { loadHosts, showNewConn } from './stores/hosts'
 import { loadJumpRoutes } from './stores/jumps'
 import { savedSettings, showSettings } from './stores/settings'
@@ -123,16 +123,17 @@ onMounted(async () => {
 <template>
   <div class="app" :class="[platformClass, { 'is-fullscreen': isFullscreen }]">
     <TitleBar v-if="appView === 'home'" />
+    <!-- 工作台标题栏：远程桌面「铺满窗口」时也保留（用户要求留出窗口标题栏） -->
     <WbTitleBar v-else />
     <div class="app-body" :class="{ 'rp-maximized': rightPanelVisible && rightPanelMaximized }">
       <HomeView v-show="appView === 'home'" />
       <Workbench v-if="workbenchMounted" v-show="appView === 'workbench'" />
-      <RightPanel v-show="rightPanelVisible" />
-      <RightIconRail />
+      <RightPanel v-show="rightPanelVisible && !desktopFullscreen" />
+      <RightIconRail v-if="!desktopFullscreen" />
     </div>
 
     <!-- 状态栏提升到 App 层横贯全窗：右侧栏/图标栏底部对齐状态栏上沿，不再覆盖状态栏高度带 -->
-    <StatusBar v-if="appView === 'workbench'" />
+    <StatusBar v-if="appView === 'workbench' && !desktopFullscreen" />
 
     <NewConnectionModal v-if="showNewConn" />
     <SettingsModal v-if="showSettings" />
