@@ -18,6 +18,7 @@ pub mod manager;
 pub mod probe;
 pub mod rdp;
 pub mod stats;
+pub mod timing;
 pub mod transport;
 pub mod vnc;
 pub mod view;

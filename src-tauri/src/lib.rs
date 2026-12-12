@@ -265,6 +265,9 @@ pub fn run() {
                 }
             };
 
+            // 诊断工具：RHOST_PROBE=1 时自动跑一次 RDP 画面节奏探针（结果进应用日志）
+            crate::desktop::timing::spawn_if_requested(app.handle().clone());
+
             // 启动埋点序列（§4.1 时序约束）：
             // boot.start → boot.config_loaded → boot.log_dir_ready → log.cleanup（可选）
             // → boot.keychain_ready → boot.ready
