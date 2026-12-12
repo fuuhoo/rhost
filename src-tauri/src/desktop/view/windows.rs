@@ -21,9 +21,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, WebviewWindow};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteObject, EndPaint, GetDC, HALFTONE, HBITMAP, HGDIOBJ, InvalidateRect,
-    PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY, SetStretchBltMode, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, COLORONCOLOR,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteObject, EndPaint, GetDC, HALFTONE, HBITMAP, HGDIOBJ,
+    InvalidateRect, PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY, STRETCH_BLT_MODE, SetStretchBltMode,
+    StretchDIBits,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HC_ACTION, MSLLHOOKSTRUCT,
@@ -152,6 +153,8 @@ struct Inner {
     hwnd: Mutex<Option<Win>>,
     /// 上屏次数（诊断用：前几次会打日志）
     presents: std::sync::atomic::AtomicUsize,
+    /// 上屏耗时累计（诊断用：每 60 次打一条平均耗时）
+    blit_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Inner {
@@ -300,6 +303,7 @@ impl PlatformView {
             buttons: Mutex::new(0),
             rect: Mutex::new((0, 0, 0, 0)),
             presents: std::sync::atomic::AtomicUsize::new(0),
+            blit_ms: std::sync::atomic::AtomicU64::new(0),
             owner: Win(owner),
             hwnd: Mutex::new(None),
         });
@@ -443,7 +447,11 @@ impl PlatformView {
             }
         }
         if full || !dirty.is_empty() {
+            // 上屏耗时：贴图在主线程上做，太慢会直接把帧率压下来
+            let t0 = std::time::Instant::now();
             self.blit(dib, &dirty, full);
+            let ms = t0.elapsed().as_millis() as u64;
+            self.inner.blit_ms.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
         }
         // 前几次上屏打一条日志：画面多大、脏块几个、客户区多大
         let n = self
@@ -459,14 +467,31 @@ impl PlatformView {
                 full
             );
         }
+        // 每 60 次打一条平均上屏耗时（诊断用）
+        if (n + 1) % 60 == 0 {
+            let total = self.inner.blit_ms.swap(0, std::sync::atomic::Ordering::Relaxed);
+            log::info!("原生上屏耗时：最近 60 次平均 {:.1}ms", total as f64 / 60.0);
+        }
     }
 
-    /// 把变化的那几块从 DIB 缩放贴到窗口客户区
+    /// 把画面贴到窗口客户区
     ///
-    /// 只画变化的区域：整幅 StretchDIBits 每来一小块就要把整张画面重新缩放
-    /// 一遍，那是「一格一格刷」的根源。缩放交给 GDI 的 HALFTONE（与整幅重画
-    /// 同一套抖动图案，局部贴图与整幅不会出现色差）。
-    fn blit(&self, dib: &Dib, dirty: &[Rect], full: bool) {
+    /// **总是整幅贴一次**，不逐块各贴各的：
+    ///
+    /// 逐块缩放会出「方块」——GDI 的 HALFTONE 抖动图案按**目标矩形**锚定，
+    /// 每块各自缩放时图案相位不同，块边界就出现可见色差（实测整幅与分贴
+    /// 相差 298 万个像素分量、最大差 254）。整幅一次贴就没有块、也没有接缝。
+    ///
+    /// 整幅重画为什么是对的：DIB 是**累积**的（每块变化都并进去），
+    /// 它始终是当前完整画面，整幅贴出来不会缺块。
+    ///
+    /// 缩放模式按缩放比挑：
+    /// - **接近 1:1**（远端分辨率就是画面区的物理像素，最常见）：
+    ///   `COLORONCOLOR`，整幅约 0.02ms，没有抖动噪声；
+    /// - **差得远**（需要明显缩放）：`HALFTONE`——GDI 里唯一的平滑缩放模式，
+    ///   最近邻放大 1.2 倍会把文字变成马赛克。代价是整幅约 28ms，
+    ///   所以根治办法是让远端按画面区大小渲染（见前端的分辨率策略）。
+    fn blit(&self, dib: &Dib, _dirty: &[Rect], _full: bool) {
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd.0, &mut rect);
@@ -482,58 +507,25 @@ impl PlatformView {
             let _ = unsafe { InvalidateRect(Some(self.hwnd.0), None, false) };
             return;
         }
+        // 缩放比：画面区物理像素 ÷ 远端分辨率
+        let mode = stretch_mode(dib, cw, ch);
         unsafe {
-            SetStretchBltMode(hdc, HALFTONE);
-            if full {
-                let _ = StretchDIBits(
-                    hdc,
-                    0,
-                    0,
-                    cw,
-                    ch,
-                    0,
-                    0,
-                    dib.width,
-                    dib.height,
-                    Some(dib.bits.0 as *const core::ffi::c_void),
-                    &dib.info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            } else {
-                for r in dirty {
-                    if r.is_empty() {
-                        continue;
-                    }
-                    // 远端像素 → 客户区像素（目标尺寸向上取整，别丢掉右/下边缘）
-                    let dx =
-                        ((r.x as i64 * cw as i64) / dib.width as i64).clamp(0, (cw - 1) as i64) as i32;
-                    let dy =
-                        ((r.y as i64 * ch as i64) / dib.height as i64).clamp(0, (ch - 1) as i64) as i32;
-                    let dw = (((r.w as i64 * cw as i64) + dib.width as i64 - 1) / dib.width as i64)
-                        .clamp(1, (cw - dx) as i64) as i32;
-                    let dh = (((r.h as i64 * ch as i64) + dib.height as i64 - 1) / dib.height as i64)
-                        .clamp(1, (ch - dy) as i64) as i32;
-                    if dw <= 0 || dh <= 0 {
-                        continue;
-                    }
-                    let _ = StretchDIBits(
-                        hdc,
-                        dx,
-                        dy,
-                        dw,
-                        dh,
-                        r.x as i32,
-                        r.y as i32,
-                        r.w as i32,
-                        r.h as i32,
-                        Some(dib.bits.0 as *const core::ffi::c_void),
-                        &dib.info,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                }
-            }
+            SetStretchBltMode(hdc, mode);
+            let _ = StretchDIBits(
+                hdc,
+                0,
+                0,
+                cw,
+                ch,
+                0,
+                0,
+                dib.width,
+                dib.height,
+                Some(dib.bits.0 as *const core::ffi::c_void),
+                &dib.info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
             let _ = ReleaseDC(Some(self.hwnd.0), hdc);
         }
     }
@@ -681,6 +673,23 @@ fn send_pointer(inner: &Arc<Inner>, lparam: LPARAM) {
     });
 }
 
+/// 挑缩放模式
+///
+/// - **接近 1:1**（远端分辨率就是画面区的物理像素，最常见）：`COLORONCOLOR`。
+///   不放大就不需要插值，整幅约 0.02ms，也没有抖动噪声。
+/// - **差得远**（需要明显缩放）：`HALFTONE`——GDI 里唯一的平滑缩放模式，
+///   最近邻放大 1.2 倍会把文字变成马赛克。代价是整幅约 28ms，
+///   所以根治办法是让远端按画面区大小渲染（见前端的分辨率策略）。
+fn stretch_mode(dib: &Dib, cw: i32, ch: i32) -> STRETCH_BLT_MODE {
+    let sx = cw as f64 / dib.width as f64;
+    let sy = ch as f64 / dib.height as f64;
+    if (sx - 1.0).abs() <= 0.02 && (sy - 1.0).abs() <= 0.02 {
+        COLORONCOLOR
+    } else {
+        HALFTONE
+    }
+}
+
 /// 把 DIB 缩放贴到窗口上
 fn paint(hwnd: HWND, inner: &Arc<Inner>) {    let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -690,8 +699,9 @@ fn paint(hwnd: HWND, inner: &Arc<Inner>) {    let mut ps = PAINTSTRUCT::default(
     }
     let dib = inner.dib.lock().unwrap();
     if let Some(dib) = dib.as_ref() {
+        let mode = stretch_mode(dib, rect.right - rect.left, rect.bottom - rect.top);
         unsafe {
-            SetStretchBltMode(hdc, HALFTONE);
+            SetStretchBltMode(hdc, mode);
             StretchDIBits(
                 hdc,
                 0,

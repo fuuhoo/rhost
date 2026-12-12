@@ -1285,6 +1285,13 @@ async fn event_loop(
     let mut stat_frames: u64 = 0;
     let mut stat_bytes: u64 = 0;
     let mut stat_at = Instant::now();
+    // 诊断：合成一帧各环节的耗时与帧间隔，用来定位「慢」到底卡在哪
+    let mut stat_encode_ms: u64 = 0;
+    let mut stat_send_ms: u64 = 0;
+    let mut stat_full: u64 = 0;
+    let mut stat_gap_max_ms: u64 = 0;
+    let mut stat_gap_sum_ms: u64 = 0;
+    let mut last_flush_at = Instant::now();
     loop {
         // 唤醒点：下一帧的发出时刻，或统计周期（5s）到点——两者取早
         let stat_deadline = stat_at + Duration::from_secs(5);
@@ -1399,33 +1406,56 @@ async fn event_loop(
                     let secs = stat_at.elapsed().as_secs_f64().max(0.001);
                     if stat_events > 0 {
                         log::info!(
-                            "RDP 画面流量：{:.1}s 内 {} 次画面更新 → 合成画面 {} 帧 / {:.1} 帧每秒，IPC 载荷 {:.1} KB/s",
+                            "RDP 画面流量：{:.1}s 内 {} 次画面更新 → 合成画面 {} 帧 / {:.1} 帧每秒，载荷 {:.1} KB/s｜合成耗时 {}ms 投递 {}ms 通道满 {} 次｜帧间隔 平均 {}ms 最大 {}ms",
                             secs,
                             stat_events,
                             stat_frames,
                             stat_frames as f64 / secs,
                             stat_bytes as f64 / secs / 1024.0,
+                            stat_encode_ms,
+                            stat_send_ms,
+                            stat_full,
+                            if stat_frames > 0 {
+                                stat_gap_sum_ms / stat_frames
+                            } else {
+                                0
+                            },
+                            stat_gap_max_ms,
                         );
                     }
                     stat_events = 0;
                     stat_frames = 0;
                     stat_bytes = 0;
+                    stat_encode_ms = 0;
+                    stat_send_ms = 0;
+                    stat_full = 0;
+                    stat_gap_sum_ms = 0;
+                    stat_gap_max_ms = 0;
                     stat_at = Instant::now();
                 }
                 // 不是统计周期：合成一帧
                 flush_at = None;
                 // 合成一帧：上一帧没送出去就先送它，避免丢画面
+                let t0 = Instant::now();
                 if pending.is_none() {
                     let mut f = frame.lock().await;
                     pending = crate::desktop::encode_update(&mut f);
                 }
+                stat_encode_ms += t0.elapsed().as_millis() as u64;
                 if let Some(payload) = pending.take() {
                     stat_frames += 1;
                     stat_bytes += payload.len() as u64;
+                    // 帧间隔：离上一次出帧过了多久（这一段是「等变化」还是「被拖慢」）
+                    let gap = last_flush_at.elapsed().as_millis() as u64;
+                    stat_gap_sum_ms += gap;
+                    stat_gap_max_ms = stat_gap_max_ms.max(gap);
+                    last_flush_at = Instant::now();
+                    let t1 = Instant::now();
                     match frames.try_send(payload) {
                         Ok(()) => {}
                         // 通道满：扣着，下一拍再送（画面帧不能丢）
                         Err(tokio::sync::mpsc::error::TrySendError::Full(p)) => {
+                            stat_full += 1;
                             pending = Some(p);
                             flush_at = Some(Instant::now() + FRAME_INTERVAL);
                         }
@@ -1433,6 +1463,7 @@ async fn event_loop(
                             return Some("画面通道已关闭".to_string());
                         }
                     }
+                    stat_send_ms += t1.elapsed().as_millis() as u64;
                 }
             }
         }
