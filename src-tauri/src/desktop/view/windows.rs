@@ -22,8 +22,8 @@ use tauri::{AppHandle, WebviewWindow};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, CreateDIBSection,
-    DIB_RGB_COLORS, EndPaint, GetDC, HALFTONE, HBITMAP, InvalidateRect, PAINTSTRUCT, RGBQUAD,
-    ReleaseDC, SRCCOPY, SetStretchBltMode, StretchDIBits,
+    DIB_RGB_COLORS, DeleteObject, EndPaint, GetDC, HALFTONE, HBITMAP, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HC_ACTION, MSLLHOOKSTRUCT,
@@ -68,9 +68,23 @@ struct Bmp(HBITMAP);
 unsafe impl Send for Bmp {}
 unsafe impl Sync for Bmp {}
 
+impl Drop for Bmp {
+    /// 释放 GDI 位图句柄
+    ///
+    /// 远端每次换分辨率都会重建一张 DIB，旧的那张不释放就成了一直漏的句柄
+    /// （GDI 句柄配额很有限，几十次换分辨率就能把进程的配额吃光）。
+    /// 这个句柄只是 `StretchDIBits` 的载体，从不 `SelectObject` 进 DC，
+    /// 所以随时可以安全删掉。
+    fn drop(&mut self) {
+        let _ = unsafe { DeleteObject(HGDIOBJ::from(self.0)) };
+    }
+}
+
 /// DIB（远端原生分辨率的 BGRA 位图）
 struct Dib {
-    bitmap: Bmp,
+    /// 位图句柄：像素指针 `bits` 指向的就是它分配的内存，
+    /// 句柄必须一直活着（DIB 内存随句柄释放），所以这里只持有不读。
+    _bitmap: Bmp,
     bits: Bits,
     info: BITMAPINFO,
     width: i32,
@@ -112,7 +126,7 @@ impl Dib {
             unsafe { *ptr.add(i) = 255 };
         }
         Some(Self {
-            bitmap: Bmp(bitmap),
+            _bitmap: Bmp(bitmap),
             bits: Bits(ptr),
             info,
             width: w,
@@ -127,8 +141,6 @@ struct Inner {
     dib: Mutex<Option<Dib>>,
     /// 当前按下的鼠标键位掩码
     buttons: Mutex<u8>,
-    gate: PresentGate,
-    app: AppHandle,
     /// 视图在屏幕上的位置（物理像素）
     rect: Mutex<(i32, i32, i32, i32)>,
     /// 主窗口句柄（owner）：画面弹窗跟着它走
@@ -286,8 +298,6 @@ impl PlatformView {
             shared: shared.clone(),
             dib: Mutex::new(None),
             buttons: Mutex::new(0),
-            gate: PresentGate::new(),
-            app: app.clone(),
             rect: Mutex::new((0, 0, 0, 0)),
             presents: std::sync::atomic::AtomicUsize::new(0),
             owner: Win(owner),
