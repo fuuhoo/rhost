@@ -251,6 +251,21 @@ body{
 .app.platform-macos.is-fullscreen{--tb-safe-left:14px}
 .app.platform-windows,
 .app.platform-linux{--tb-safe-right:8px}
+
+/* ---------- Windows 原生渲染 ----------
+ *
+ * Windows 上 WebView2 是一条独立的 DirectComposition 合成链
+ * （Chrome_WidgetWin_0 → Chrome_RenderWidgetHostHWND → Intermediate D3D Window），
+ * 它整块叠在窗口的 GDI 内容之上，**兄弟窗口的 Z 序对它无效**——画面画在主窗口的
+ * 子窗口上会被完全遮住（实测：画纯绿块，屏幕上仍是黑的）。
+ *
+ * 所以 Windows 上画面画在一个**独立的顶层弹窗**里（owner = 主窗口），由后端创建与
+ * 摆放（src-tauri/src/desktop/view/windows.rs）。弹窗在 WebView2 的合成链之外，
+ * DWM 按普通窗口合成，owned 窗口天然在 owner 之上。
+ *
+ * 页面这边不需要挖洞：弹窗本来就在界面之上，画布照常画（原生模式下前端不再往
+ * 画布贴帧），只是被弹窗盖住。
+ */
 /* ---------- 毛玻璃平台门控 ----------
  * backdrop-filter 模糊只有在「透明窗口 + 窗口底原生模糊材质」下才透出桌面形成毛玻璃，
  * 而这仅 macOS 成立：lib.rs 只在 macOS 开 transparent，ipc.rs set_window_glass 非 macOS 幂等跳过。

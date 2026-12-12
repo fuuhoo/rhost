@@ -17,7 +17,7 @@ import {
   type DesktopSurface,
 } from '../../stores/desktop'
 import {
-  activeSession, activeSessionId, attachDesktopSession, closeSession,
+  activeSession, activeSessionId, appView, attachDesktopSession, closeSession,
   desktopWindowFullscreen, reconnectBackend, sessions, setDesktopWindowFullscreen,
 } from '../../stores/session'
 import { toast } from '../../composables/useToast'
@@ -25,7 +25,6 @@ import { report } from '../../stores/applog'
 import { updateHost } from '../../stores/hosts'
 import DesktopTabStrip from './DesktopTabStrip.vue'
 import type { Host } from '../../types'
-import { detectPlatform } from '../../lib/tauri'
 
 /** 会话 id → 画布元素 */
 const canvasEls = new Map<string, HTMLCanvasElement>()
@@ -80,12 +79,27 @@ const activeId = computed(() => {
 const activeInfo = computed(() => (activeId.value ? infos.get(activeId.value) ?? null : null))
 const activeSize = computed(() => (activeId.value ? remoteSize(activeId.value) : { width: 0, height: 0 }))
 
-/** 远端分辨率：原生渲染时画面帧不再进前端，尺寸从会话信息里取 */
+/**
+ * 远端分辨率
+ *
+ * 画布路径：取 surfaces（画面缓冲的实际尺寸），它是实时的——远端换了分辨率
+ * 它立刻跟着变。infos 只是**连接时**的快照，拿它当准会让画布按旧尺寸布局。
+ *
+ * 原生路径：帧不再进前端，surfaces 不会更新（会冻结在旧尺寸），
+ * 这时以 infos 为准——后端在原生路径下仍会回 FRAME_DESKTOP_INFO 更新它。
+ */
 function remoteSize(id: string): { width: number; height: number } {
+  const native = isNative(id)
   const info = infos.get(id)
-  if (info && info.width > 0) return { width: info.width, height: info.height }
+  if (native) {
+    if (info && info.width > 0) return { width: info.width, height: info.height }
+    const s = surfaces.get(id)
+    return { width: s?.width ?? 0, height: s?.height ?? 0 }
+  }
   const s = surfaces.get(id)
-  return { width: s?.width ?? 0, height: s?.height ?? 0 }
+  if (s && s.width > 0) return { width: s.width, height: s.height }
+  if (info && info.width > 0) return { width: info.width, height: info.height }
+  return { width: 0, height: 0 }
 }
 
 /** 该会话是否走原生渲染（画面直接画进平台原生子视图） */
@@ -159,6 +173,17 @@ function setCanvasEl(id: string, el: Element | null) {
 const MAX_SCALE = 4
 
 /**
+ * 画面的「每 CSS 像素对应多少设备像素」
+ *
+ * 就是 devicePixelRatio：WebView2 的 CSS 视口按 dpr 缩放（实测 dpr=1.5 时
+ * CSS 视口 1707×1019、物理像素 2560×1528），后端按「上报矩形 × dpr =
+ * 设备像素」换算，两边必须用同一个 dpr。
+ */
+function viewDpr(): number {
+  return window.devicePixelRatio || 1
+}
+
+/**
  * 计算画面映射：CSS 像素下的缩放与居中偏移。
  *
  * 基准是**容器**（.dt-stage）的尺寸，不是画布自身的尺寸：画布的 CSS 尺寸
@@ -181,7 +206,7 @@ function computeViewMap(id: string) {
   const rect = stage.getBoundingClientRect()
   const size = remoteSize(id)
   if (!size.width || !size.height || rect.width <= 0 || rect.height <= 0) return null
-  const dpr = window.devicePixelRatio || 1
+  const dpr = viewDpr()
   // 顶部让出 HUD 带（悬浮工具条 + 帧率角标）：
   // 只有画面矩形之外的网页元素才看得见、点得到（原生视图盖在 webview 之上）
   const band = hudH.value
@@ -595,7 +620,7 @@ const oneToOneDegraded = computed(() => {
   if (!stage || !size.width || !size.height) return false
   const r = stage.getBoundingClientRect()
   if (r.width <= 0 || r.height <= 0) return false
-  const dpr = window.devicePixelRatio || 1
+  const dpr = viewDpr()
   // 与 computeViewMap 同一把尺：顶部还要让出 HUD 带
   const availH = Math.max(1, r.height - hudH.value)
   return size.width / dpr > r.width + 0.5 || size.height / dpr > availH + 0.5
@@ -984,7 +1009,13 @@ function requestFollowSize() {
 /** 原生渲染挂载失败过的会话：不再重试，走画布渲染 */
 const nativeFailed = new Set<string>()
 
-/** 画布在视口里的矩形（CSS 像素） */
+/**
+ * 画布在视口里的矩形（CSS 像素，视口坐标）
+ *
+ * WebView2 的 CSS 视口按 devicePixelRatio 缩放：dpr=1.5 时 CSS 视口
+ * 1707×1019、物理像素 2560×1528。所以这里的矩形是标准 CSS 像素，
+ * 后端乘 dpr 换算成设备像素即可。
+ */
 function canvasRect(id: string) {
   const canvas = canvasEls.get(id)
   if (!canvas) return null
@@ -1002,7 +1033,6 @@ function canvasRect(id: string) {
  */
 async function syncNativeView(id: string) {
   if (nativeFailed.has(id)) return
-  if (detectPlatform() === 'windows') return
   const rect = canvasRect(id)
   if (!rect || rect.width <= 0 || rect.height <= 0) {
     // 画布还没布局好（尺寸为 0）：不算失败，等下一次布局事件再试
@@ -1012,7 +1042,7 @@ async function syncNativeView(id: string) {
     })
     return
   }
-  const dpr = window.devicePixelRatio || 1
+  const dpr = viewDpr()
   const mode = desktopScaleMode.value === 'actual' ? 'actual' : 'fit'
   if (isNative(id)) {
     await updateNativeView(id, rect, dpr, mode)
@@ -1077,7 +1107,7 @@ onMounted(() => {
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('keydown', onWindowKeyDown)
   window.addEventListener('keyup', onWindowKeyUp)
-  // 面板为每个桌面会话登记 sink，并发起连接（与 TerminalPane 同职责）
+  // 面板为桌面会话登记 sink，并发起连接（与 TerminalPane 同职责）
   for (const s of desktopSessions.value) {
     attachDesktop(s.id, sink(s.id))
     attachDesktopSession(s.id)
@@ -1103,6 +1133,23 @@ onMounted(() => {
     const id = activeId.value
     if (id) void refreshDesktopFps(id)
   }, 1000)
+})
+
+// 切走视图（首页 ↔ 工作台）：原生画面是**独立的顶层弹窗**，不随网页隐藏，
+// 会浮在首页上面。切走时把它的矩形置零（后端据此隐藏），切回来再按真实矩形摆回。
+watch(appView, v => {
+  const id = activeId.value
+  if (!id) return
+  if (v !== 'workbench') {
+    void updateNativeView(
+      id,
+      { x: 0, y: 0, width: 0, height: 0 },
+      viewDpr(),
+      desktopScaleMode.value === 'actual' ? 'actual' : 'fit',
+    )
+    return
+  }
+  void syncNativeView(id)
 })
 
 onUnmounted(() => {

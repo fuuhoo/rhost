@@ -586,12 +586,10 @@ pub async fn desktop_view_attach(
         .get(&backend_id)
         .await
         .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
-    // Windows 下不能挂原生视图：WebView2（DirectComposition）的合成层永远盖在
-    // 同级 GDI 子窗口之上——原生视图照样建、照样上屏，屏幕上却还是一块黑，
-    // 而前端在原生模式下不再画布兜底。统一回退画布渲染。
-    if cfg!(target_os = "windows") {
-        return Err("Windows 下原生渲染不可用（WebView2 合成层会遮住原生子视图），请走画布渲染".to_string());
-    }
+    // Windows 下原生渲染不再被禁用：画面画在一个**独立的顶层弹窗**里
+    // （owner = 主窗口），弹窗在 WebView2 的 DirectComposition 合成链之外，
+    // DWM 按普通窗口合成，owned 窗口天然排在 owner 之上。
+    // 详见 view/windows.rs 的说明。
     log::info!(
         "挂载原生渲染视图：backend_id={backend_id} rect=({:.1},{:.1} {:.1}x{:.1}) dpr={:.2} mode={:?} 远端={:?}",
         payload.rect.x,

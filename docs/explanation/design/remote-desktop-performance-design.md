@@ -244,13 +244,75 @@ cd src-tauri && cargo test --offline
 - **透明 webview 架构**：把原生视图挪到 webview **之下**，配合 tauri
   `transparent:true`，让浮层真正压在实时画面之上。本轮**没做**，风险高——这会牵动
   窗口合成与整条渲染链路的层次关系。
-- **Windows 统一走画布渲染**：WebView2（DirectComposition）的合成层永远盖在同级的
-  GDI 子窗口之上，原生子视图建好了、也照样上屏，屏幕上却还是一块黑（前端在原生
-  模式下不做画布兜底）。因此 `desktop_view_attach` 在 Windows 上直接返回错误，
-  前端 `syncNativeView()` 也提前返回。`view/windows.rs` 的实现保留着，等 WebView2
-  的合成顺序问题有解法再启用。
 - **1:1 画面大于窗口时只能退回适应窗口**：没有滚动/平移。真要能看全就得等
   §11 第一条（透明 webview）或换成「窗口化远端桌面」的做法。
+
+## 12. Windows 原生渲染：为什么 macOS 能盖住、Windows 不能
+
+这一节记录 Windows 上启用原生渲染的经过与结论。**与 motty 的差异是理解全部
+问题的钥匙**：motty 用 `vivaui/viva` 画原生 UI（自己的 `gfx.Canvas`，
+`BeginFrame/EndFrame`），**整个界面没有 webview**，远端画面只是往同一张画布上
+的一次贴图——它和工具栏、标签栏是同一层的东西，不存在谁盖住谁。
+
+我们这边不一样：界面是 WebView2（Chromium）。在 Windows 上，Chromium 把整页
+作为一个 **DirectComposition 合成表面**输出，合成链是
+
+```
+WRY_WEBVIEW → Chrome_WidgetWin_0 → Chrome_WidgetWin_1
+             → Chrome_RenderWidgetHostHWND → Intermediate D3D Window
+```
+
+这条链由 DWM 合成，**永远叠在窗口的 GDI 内容之上**：兄弟原生子窗口的 Z 序对它
+无效。实测：让原生视图画一块纯绿，日志里「原生视图上屏 #0」正常，屏幕上却仍是
+一块黑——`SetWindowPos(HWND_TOP)` 一点用没有。
+
+### 12.1 两条路都试过：挖洞能用，但会留下黑带
+
+第一条路是**让 WebView2 挖洞**：把它的默认背景色设成 alpha=0（`ICoreWebView2Controller2::SetDefaultBackgroundColor`），
+再让页面在画面矩形处不画任何东西（根元素 `clip-path` + `evenodd` 挖洞），下层的 GDI 子窗口就透出来。
+这条**确实能显示画面**（实测画面清晰锐利）。
+
+但它有两个问题：
+
+1. **WebView2 的合成面在窗口尺寸变化后会留下未重绘的黑块**（实测窗口里一条斜的黑带，
+   最小化/恢复也清不掉）。Chromium 的合成层被整页裁剪后，个别 tile 不再重绘——
+   macOS 的 WebKit 没有这个毛病。
+2. 页面得配合：背景要从 `body` 挪到 `.app`（`body` 的背景会传播到画布、铺满视口且不受
+   `clip-path` 裁剪），画布还得 `opacity:0`（不能 `visibility/display`——那会让元素失去
+   命中测试，而挖洞后鼠标事件落在 webview 上，要靠画布把事件转给远端）。
+
+### 12.2 改成独立顶层弹窗（最终方案）
+
+既然「盖在 webview 之上」在 Windows 上做不到，就**让画面不属于 webview 那一层**：
+画面画在一个**独立的顶层弹窗**里，`owner` = 主窗口。
+
+- 弹窗不在 WebView2 的合成链里，DWM 按普通窗口合成；`owned` 窗口天然排在 owner 之上，
+  于是画面稳稳盖在界面之上，**不用改页面一个字**（没有透明背景、没有 `clip-path`、没有黑块）。
+- `WS_EX_NOACTIVATE`：不抢焦点，键盘与中文输入仍由 webview 承接（隐藏的 `<input>` 收 IME 组合），
+  不用重写输入法。
+- `WS_EX_TOOLWINDOW`：不进任务栏与 Alt-Tab；owner 最小化时它跟着隐藏。
+- 代价只有一个：弹窗要跟着主窗口走——订阅主窗口的 `Moved`/`Resized` 事件重新摆位置，
+  坐标是「主窗口客户区原点（屏幕）+ 画布矩形（CSS → 设备像素）」。
+
+坐标换算里有个高 DPI 的坑：**WebView2 的 CSS 视口按 dpr 缩放**（实测 dpr=1.5 时
+CSS 视口 1707×1019、物理像素 2560×1528）。前端上报 CSS 矩形与 dpr，后端乘 dpr 换算成设备像素，
+两边必须用同一个 dpr，多乘一次画面就大 1.5 倍。
+
+> 排查这段时踩过一个坑：**测量工具本身若是 DPI-unaware，量出来的窗口坐标与截图都会被系统
+> 按 2/3 虚拟化**（2560×1600 的屏会被当成 1707×1067）。量之前先
+> `SetProcessDpiAwarenessContext`，否则结论全是假的。
+
+### 12.3 画面尺寸不再二次缩放
+
+后端 `Geometry::picture()` 原先会在上报的矩形里**再按远端分辨率缩放居中一次**，
+而前端上报的矩形已经是「画面矩形」（画布元素的宽高 = 远端尺寸 × 缩放比）。
+两边各算一次 → 画面缩两遍、内容与原生视图错位。改成：**上报的矩形就是画面矩形**，
+后端不再二次换算，坐标换算按它的宽高反推缩放比。
+
+### 12.4 结果
+
+Windows 上原生渲染已可用：画面走 GDI 弹窗直接上屏，不再经过 IPC 与 `ImageData`，
+帧率与 macOS 一致；页面不用改，浮层让位与切走工作台时弹窗按矩形置零隐藏。
 
 ## 相关文档
 

@@ -41,12 +41,6 @@ use windows as platform;
 /// 待上屏的脏矩形上限：超过则并成一片，避免无界增长
 const MAX_PENDING_DIRTY: usize = 64;
 
-/// 适应窗口时的最大放大倍数
-///
-/// 与前端画布的 `MAX_SCALE` 同值：两条渲染路径必须摆在同一位置，
-/// 否则画面与鼠标坐标会错开。
-const MAX_SCALE: f64 = 4.0;
-
 /// 缩放模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -93,28 +87,14 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// 画面缩放比：由上报的画布矩形反推
-    ///
-    /// 前端已经把「适应窗口 / 1:1」的决定算进了画布矩形的尺寸里（画布元素
-    /// 就是画面本身），这里直接由矩形反推缩放比，不再按 mode 另算一套：
-    /// 两边共用同一个矩形，缩放比与位置天然一致，不会各画各的。
-    ///
-    /// 1:1 画面比画面区大时前端会退回适应窗口（画面溢出画面区会盖住工具条），
-    /// 这一条也由「跟着矩形走」自动成立。
-    fn scale(&self) -> f64 {
-        let (rw, rh) = self.remote;
-        let cw = self.canvas.width.max(0.0);
-        let ch = self.canvas.height.max(0.0);
-        if rw == 0 || rh == 0 || cw <= 0.0 || ch <= 0.0 {
-            return 0.0;
-        }
-        (cw / rw as f64).min(ch / rh as f64).min(MAX_SCALE)
-    }
-
     /// 画面在画布坐标系里的矩形 `(x, y, w, h)`（CSS 像素）
     ///
-    /// 上报的矩形本身就是画面矩形（前端按缩放模式算好），所以这里把它摆正、
-    /// 居中即可，缩放比由 `scale()` 反推。
+    /// 上报的矩形本身就是**画面矩形**：前端已按缩放模式算好画布元素的
+    /// 位置与尺寸（`DesktopPane.vue` 的 `layoutCanvas`：宽高 = 远端尺寸 ×
+    /// 缩放比，位置是画面在画面区里的居中偏移）。
+    ///
+    /// 所以这里**不能再按远端分辨率二次缩放居中**——那会让画面缩两遍、
+    /// 与前端错位（实测画面被切开、内容重叠）。
     pub fn picture(&self) -> (f64, f64, f64, f64) {
         let (rw, rh) = self.remote;
         let cw = self.canvas.width.max(0.0);
@@ -122,9 +102,7 @@ impl Geometry {
         if rw == 0 || rh == 0 || cw <= 0.0 || ch <= 0.0 {
             return (0.0, 0.0, 0.0, 0.0);
         }
-        let s = self.scale();
-        let (pw, ph) = (rw as f64 * s, rh as f64 * s);
-        ((cw - pw) / 2.0, (ch - ph) / 2.0, pw, ph)
+        (0.0, 0.0, cw, ch)
     }
 
     /// 画面矩形内的局部坐标（左上原点，CSS 像素）→ 远端像素
@@ -145,14 +123,18 @@ impl Geometry {
         if rw == 0 || rh == 0 {
             return (0, 0);
         }
-        let (px, py, _, _) = self.picture();
-        // scale：一个远端像素占多少 CSS 像素（与 picture() 同一个来源）
-        let scale = self.scale();
+        let (_, _, pw, ph) = self.picture();
+        if pw <= 0.0 || ph <= 0.0 {
+            return (0, 0);
+        }
+        // scale：画面矩形里一个远端像素占多少 CSS 像素
+        // （画面矩形已由前端按缩放模式算好，这里按它的宽高反推）
+        let scale = (pw / rw as f64).min(ph / rh as f64);
         if scale <= 0.0 {
             return (0, 0);
         }
-        let rx = ((x - px) / scale).round();
-        let ry = ((y - py) / scale).round();
+        let rx = (x / scale).round();
+        let ry = (y / scale).round();
         let rx = rx.clamp(0.0, (rw - 1) as f64) as u16;
         let ry = ry.clamp(0.0, (rh - 1) as f64) as u16;
         (rx, ry)
@@ -422,22 +404,24 @@ mod tests {
 
     #[test]
     fn 缩放比由上报矩形反推() {
-        // 后端不再按 mode 另算一套，缩放比跟着上报的矩形走
+        // 后端不再按 mode 另算一套，缩放比跟着上报的矩形走：
+        // 画面矩形就是上报的矩形，坐标换算按它的宽高反推缩放比。
         let g = geom(ViewRect::new(0.0, 0.0, 960.0, 540.0), (1920, 1080));
-        let s = g.scale();
+        let (_, _, pw, ph) = g.picture();
+        let s = (pw / 1920.0).min(ph / 1080.0);
         assert!((s - 0.5).abs() < 1e-9, "缩放比应为 0.5，实际 {s}");
     }
 
     #[test]
     fn 上报的矩形还是画面区时按较小边取缩放比() {
-        // 布局算完之前的上报（画布元素还是画面区大小）：按较小边缩放并居中，
-        // 与前端的算法一致，画面对齐不会错位
+        // 布局算完之前的上报（画布元素还是画面区大小）。
+        // 上报的矩形**就是**画面矩形，不再二次缩放居中——
+        // 二次缩放会让画面缩两遍、与前端错位（实测画面被切开、内容重叠）。
         let g = geom(ViewRect::new(0.0, 113.0, 1156.0, 620.0), (1280, 800));
         let (x, y, w, h) = g.picture();
-        assert_eq!(w, 992.0);
+        assert_eq!((x, y), (0.0, 0.0));
+        assert_eq!(w, 1156.0);
         assert_eq!(h, 620.0);
-        assert_eq!(x, 82.0);
-        assert_eq!(y, 0.0);
     }
 
     #[test]

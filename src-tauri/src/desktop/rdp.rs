@@ -1114,19 +1114,36 @@ fn avc_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// H.264 解码器工厂：Windows 用系统自带的 Media Foundation 解码器
+/// H.264 解码器工厂：Windows 用系统自带的 Media Foundation（硬件解码）
 ///
 /// 对标 motty（`internal/desktop/rdp/h264.go`）：它走的是系统解码器
-/// （hwmediacodec / VideoToolbox）。
-#[cfg(windows)]
+/// （hwmediacodec / VideoToolbox）。Windows 上的 Media Foundation 是**硬件**解码，
+/// 比 bundled OpenH264（软件解码）快得多，画面路径（解码 → 上屏）里解码占大头，
+/// 所以 Windows 保持系统解码器；macOS / Linux 用 bundled OpenH264。
+///
+/// 需要对比时用 `RHOST_RDP_H264=openh264` 切到 bundled 版本。
+///
+/// > 排查「Windows 画面花屏」时一度怀疑过解码器（切到 OpenH264 后画面依旧花）。
+/// > 实测后端帧缓冲落盘是**干净**的——花屏出在前端的画布路径，与解码无关。
+/// > 这里仍保留切换开关，便于对比不同解码器的画面与性能。
 fn base_h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
-    ironrdp_client::h264::H264DecoderFactory::media_foundation()
-}
-
-/// H.264 解码器工厂：bundled OpenH264（macOS / Linux）
-#[cfg(not(windows))]
-fn base_h264_factory() -> ironrdp_client::h264::H264DecoderFactory {
-    ironrdp_client::h264::H264DecoderFactory::openh264()
+    #[cfg(windows)]
+    {
+        if std::env::var("RHOST_RDP_H264")
+            .map(|v| v.eq_ignore_ascii_case("openh264"))
+            .unwrap_or(false)
+        {
+            log::info!("RDP H.264 解码器：bundled OpenH264（对比模式）");
+            return ironrdp_client::h264::H264DecoderFactory::openh264();
+        }
+        log::info!("RDP H.264 解码器：系统 Media Foundation");
+        return ironrdp_client::h264::H264DecoderFactory::media_foundation();
+    }
+    #[cfg(not(windows))]
+    {
+        log::info!("RDP H.264 解码器：bundled OpenH264");
+        ironrdp_client::h264::H264DecoderFactory::openh264()
+    }
 }
 
 /// H.264 解码器工厂：**只解 AVC420** 的包装
