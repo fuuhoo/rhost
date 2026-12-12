@@ -209,12 +209,12 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
               { v: 'match', t: '匹配显示器' },
             ],
             hint: '匹配显示器：按本机缩放渲染，Retina 上文字最清晰' },
-          { label: '远端分辨率', name: 'rdpFollowSize', span: 1, type: 'segmented', value: 'off',
+          { label: '远端分辨率', name: 'rdpFollowSize', span: 1, type: 'segmented', value: 'on',
             options: [
               { v: 'off', t: '固定' },
               { v: 'on', t: '跟随窗口' },
             ],
-            hint: '跟随窗口：面板大小变化时同步改远端分辨率' },
+            hint: '跟随窗口（默认）：远端按面板大小渲染，画面 1:1 不缩放，最快最清晰' },
         ],
       },
       {
@@ -750,7 +750,7 @@ async function openNewConn() {
     d.rdpColorDepth = String(h.rdpColorDepth ?? 32)
     d.rdpLossy = h.rdpLossy ? 'balanced' : 'sharp'
     d.rdpScale = h.rdpScale ?? '100'
-    d.rdpFollowSize = h.rdpFollowSize ? 'on' : 'off'
+    d.rdpFollowSize = h.rdpFollowSize === false ? 'off' : 'on'
     d.rdpClipboard = h.rdpClipboard ? 'on' : 'off'
     d.rdpRtt = h.rdpRtt ? 'on' : 'off'
     d.rdpAllMonitors = h.rdpAllMonitors ? 'on' : 'off'

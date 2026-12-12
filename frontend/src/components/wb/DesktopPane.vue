@@ -657,7 +657,8 @@ const qualityState = computed(() => {
 const resolutionState = computed(() => {
   const host = activeSession.value?.host
   return {
-    follow: !!host?.rdpFollowSize,
+    // 没定固定分辨率就算「跟随窗口」（默认档位）
+    follow: !(host?.rdpWidth && host?.rdpHeight),
     width: host?.rdpWidth,
     height: host?.rdpHeight,
   }
@@ -978,21 +979,44 @@ function onCompositionEnd(e: CompositionEvent) {
 /* ============================================================
  *  远端分辨率跟随（display control，仅 RDP）
  * ============================================================ */
-/** 面板尺寸变化 → 请求远端改成同样大小（远端像素） */
+/**
+ * 面板尺寸变化 → 请求远端改成同样大小（远端像素）
+ *
+ * 主机没定固定分辨率时默认跟随：远端按画面区的物理像素渲染，客户端就是 1:1
+ * 直贴（不用缩放，最快也最清晰）。定了固定分辨率就尊重用户的设置，不跟随。
+ */
 function requestFollowSize() {
   const id = activeId.value
   if (!id) return
   const host = activeSession.value?.host
-  if (!host?.rdpFollowSize || host.connType !== 'rdp') return
+  if (!host || host.connType !== 'rdp') return
+  // 固定分辨率优先：用户明确指定了尺寸就不动它
+  if (host.rdpWidth && host.rdpHeight) return
+  // 显式选了「固定」也不跟随
+  if (host.rdpFollowSize === false) return
   const backendId = backendIds.get(id)
   if (!backendId) return
+  // 远端尺寸还没报上来（第一帧之前）先不动：这时画布还没按远端尺寸排版，
+  // 量到的是占位尺寸，会把远端改成莫名其妙的小分辨率。
+  // 第一帧到了以后「远端分辨率变了」那个 watcher 会再调一次。
+  const remote = remoteSize(id)
+  if (!remote.width || !remote.height) return
   const canvas = canvasEls.get(id)
   if (!canvas) return
   // 画布显示尺寸 → 远端像素（1:1 时一像素对一像素）
   const rect = canvas.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
   const dpr = window.devicePixelRatio || 1
   const w = Math.max(64, Math.round(rect.width * dpr))
   const h = Math.max(64, Math.round(rect.height * dpr))
+  // 已经是这个尺寸就别再请求：否则「请求 → 远端变了 → 重新排版 → 再请求」
+  // 会绕成死循环
+  if (
+    Math.abs(w - remote.width) <= Math.max(2, Math.round(remote.width * 0.01)) &&
+    Math.abs(h - remote.height) <= Math.max(2, Math.round(remote.height * 0.01))
+  ) {
+    return
+  }
   void invoke('desktop_resize', {
     backendId,
     width: Math.min(8192, w),
@@ -1213,6 +1237,9 @@ watch(
     if (!id) return
     layoutCanvas(id)
     void syncNativeView(id)
+    // 远端尺寸落定后（第一帧到达、或远端按跟随改过分辨率）再对齐一次：
+    // 此刻画布才是按真实远端尺寸排过版的，量出来的才是画面区的实际大小
+    requestFollowSize()
   },
 )
 
@@ -1267,8 +1294,8 @@ function reconnect() {
     </div>
     <div v-else-if="activeId && panelKind === 'resolution'" class="dt-panel">
       <span class="dt-chip-label">远端分辨率</span>
-      <!-- 跟随窗口 = 按本机窗口的实际像素请求远端尺寸；其余为固定尺寸
-           （两端都没选过时后端用默认的 1280×800） -->
+      <!-- 跟随窗口 = 按本机窗口的实际像素请求远端尺寸（默认档位）；
+           其余为固定尺寸（固定时远端按该尺寸渲染，客户端缩放显示） -->
       <button class="dt-chip" :class="{ on: resolutionState.follow }" @click="applyResolution(undefined, undefined)">跟随窗口</button>
       <button v-for="[w, h] in RESOLUTIONS" :key="w + 'x' + h" class="dt-chip" :class="{ on: !resolutionState.follow && resolutionState.width === w && resolutionState.height === h }" @click="applyResolution(w, h)">{{ w }}×{{ h }}</button>
     </div>

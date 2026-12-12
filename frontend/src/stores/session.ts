@@ -1291,16 +1291,27 @@ async function connectDesktopBackend(s: Session) {
     const fixed = s.host.rdpWidth && s.host.rdpHeight
       ? { width: s.host.rdpWidth, height: s.host.rdpHeight }
       : null
-    // 远端桌面尺寸（对标 motty）：固定分辨率优先，其次「跟随窗口」，都没定就用
-    // 默认的 1280×800。
+    // 远端桌面尺寸：主机定了固定分辨率就用它，否则按窗口的物理像素来。
     //
-    // 为什么默认不跟随窗口：Retina 上窗口的**物理**像素是 CSS 像素的两倍
-    // （1200 宽的窗口 → 远端要 2400×1424）。服务端得按这个尺寸编码每一帧，
-    // 位图小块通道下带宽直接冲到 37MB/s、每秒 1600 多个 64×64 小块，
-    // 画面就变成「一个格子一个格子刷出来」。1280×800 只有它 1/3 的像素量。
+    // 为什么默认跟随窗口（原来的注释说「为了省带宽，默认 1280×800」——实测反了）：
+    // - **画面 1:1**：远端分辨率 = 画面区物理像素，客户端不用缩放，
+    //   直接贴（实测 0.02ms）；不跟随就要把 1280×800 放大到 1800×982，
+    //   GDI 的 HALFTONE 缩放整幅要 28ms，白白多出近一帧的延迟。
+    // - **服务端反而更快**：实测（同一台远端、同样动鼠标）：
+    //   1280×800 → 10.9 帧/秒、帧间隔中位 35ms；
+    //   1808×976 → 12.5 帧/秒、中位 32ms。服务端要把 1920×1080 缩到
+    //   1280×800，缩放本身就是它的开销。
+    // - **画面更清晰**：1:1 不用插值，文字不虚。
+    //
+    // 带宽确实多一点（局域网无压力）；要省带宽就在主机的「分辨率」里定固定尺寸。
+    //
+    // 用户在连接弹窗里显式选了「固定」但没定具体尺寸 → 仍按固定档走（1280×800）；
+    // 没选过的（默认）→ 跟随窗口。
     const desktopSize =
       fixed ??
-      (s.host.rdpFollowSize ? await currentWindowPixels() : { width: 1280, height: 800 })
+      (s.host.rdpFollowSize === false
+        ? { width: 1280, height: 800 }
+        : await currentWindowPixels())
     const res = await invoke<{ backendId: string; protocol: string; encrypted: boolean; name: string }>(
       'connect_desktop',
       {
