@@ -451,7 +451,9 @@ impl PlatformView {
             let t0 = std::time::Instant::now();
             self.blit(dib, &dirty, full);
             let ms = t0.elapsed().as_millis() as u64;
-            self.inner.blit_ms.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+            self.inner
+                .blit_ms
+                .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
         }
         // 前几次上屏打一条日志：画面多大、脏块几个、客户区多大
         let n = self
@@ -469,7 +471,10 @@ impl PlatformView {
         }
         // 每 60 次打一条平均上屏耗时（诊断用）
         if (n + 1) % 60 == 0 {
-            let total = self.inner.blit_ms.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let total = self
+                .inner
+                .blit_ms
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
             log::info!("原生上屏耗时：最近 60 次平均 {:.1}ms", total as f64 / 60.0);
         }
     }
@@ -508,7 +513,7 @@ impl PlatformView {
             return;
         }
         // 缩放比：画面区物理像素 ÷ 远端分辨率
-        let mode = stretch_mode(dib, cw, ch);
+        let mode = stretch_mode(dib.width, dib.height, cw, ch);
         unsafe {
             SetStretchBltMode(hdc, mode);
             let _ = StretchDIBits(
@@ -680,9 +685,14 @@ fn send_pointer(inner: &Arc<Inner>, lparam: LPARAM) {
 /// - **差得远**（需要明显缩放）：`HALFTONE`——GDI 里唯一的平滑缩放模式，
 ///   最近邻放大 1.2 倍会把文字变成马赛克。代价是整幅约 28ms，
 ///   所以根治办法是让远端按画面区大小渲染（见前端的分辨率策略）。
-fn stretch_mode(dib: &Dib, cw: i32, ch: i32) -> STRETCH_BLT_MODE {
-    let sx = cw as f64 / dib.width as f64;
-    let sy = ch as f64 / dib.height as f64;
+///
+/// 只看缩放比，不看内容：远近端尺寸的比例落在 ±2% 内就当作 1:1。
+fn stretch_mode(dib_w: i32, dib_h: i32, cw: i32, ch: i32) -> STRETCH_BLT_MODE {
+    if dib_w <= 0 || dib_h <= 0 || cw <= 0 || ch <= 0 {
+        return HALFTONE;
+    }
+    let sx = cw as f64 / dib_w as f64;
+    let sy = ch as f64 / dib_h as f64;
     if (sx - 1.0).abs() <= 0.02 && (sy - 1.0).abs() <= 0.02 {
         COLORONCOLOR
     } else {
@@ -691,7 +701,8 @@ fn stretch_mode(dib: &Dib, cw: i32, ch: i32) -> STRETCH_BLT_MODE {
 }
 
 /// 把 DIB 缩放贴到窗口上
-fn paint(hwnd: HWND, inner: &Arc<Inner>) {    let mut ps = PAINTSTRUCT::default();
+fn paint(hwnd: HWND, inner: &Arc<Inner>) {
+    let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
     let mut rect = RECT::default();
     unsafe {
@@ -699,7 +710,12 @@ fn paint(hwnd: HWND, inner: &Arc<Inner>) {    let mut ps = PAINTSTRUCT::default(
     }
     let dib = inner.dib.lock().unwrap();
     if let Some(dib) = dib.as_ref() {
-        let mode = stretch_mode(dib, rect.right - rect.left, rect.bottom - rect.top);
+        let mode = stretch_mode(
+            dib.width,
+            dib.height,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
         unsafe {
             SetStretchBltMode(hdc, mode);
             StretchDIBits(
@@ -721,5 +737,43 @@ fn paint(hwnd: HWND, inner: &Arc<Inner>) {    let mut ps = PAINTSTRUCT::default(
     }
     unsafe {
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 完全一对一用最近邻() {
+        assert_eq!(stretch_mode(1920, 1080, 1920, 1080), COLORONCOLOR);
+    }
+
+    #[test]
+    fn 差在两成以内仍算一对一() {
+        // ±2% 以内当作 1:1：最近邻没有抖动噪声，也最快
+        assert_eq!(stretch_mode(1000, 1000, 1018, 982), COLORONCOLOR);
+        assert_eq!(stretch_mode(1000, 1000, 982, 1018), COLORONCOLOR);
+    }
+
+    #[test]
+    fn 差过两成改用半色调() {
+        assert_eq!(stretch_mode(1000, 1000, 1030, 1000), HALFTONE);
+        assert_eq!(stretch_mode(1000, 1000, 970, 1000), HALFTONE);
+        // 明显放大/缩小都要平滑，否则文字变马赛克
+        assert_eq!(stretch_mode(1280, 800, 1800, 982), HALFTONE);
+        assert_eq!(stretch_mode(1920, 1080, 960, 540), HALFTONE);
+    }
+
+    #[test]
+    fn 一个方向一对一另一个方向不算() {
+        // 宽高比不一致时按整幅缩放，不能一边最近邻一边插值
+        assert_eq!(stretch_mode(1000, 1000, 1000, 1200), HALFTONE);
+    }
+
+    #[test]
+    fn 尺寸非法时退回半色调() {
+        assert_eq!(stretch_mode(0, 0, 100, 100), HALFTONE);
+        assert_eq!(stretch_mode(100, 100, 0, 0), HALFTONE);
     }
 }
