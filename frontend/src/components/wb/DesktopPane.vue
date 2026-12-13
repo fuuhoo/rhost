@@ -363,7 +363,11 @@ function computeViewMap(id: string) {
   const dpr = viewDpr()
   // 顶部让出 HUD 带（悬浮工具条 + 帧率角标）：
   // 只有画面矩形之外的网页元素才看得见、点得到（原生视图盖在 webview 之上）
-  const band = hudH.value
+  //
+  // 量不到时按兜底常量扣，与 `stagePixels` 用同一把尺：HUD 是 v-if 挂上去的，
+  // 第一帧到达时可能还没量到（hudH=0）。那时按「整块画面区」排版，画布就比
+  // 真实画面高 30px，等 HUD 量到再缩回去——画面当着用户的面跳一下。
+  const band = hudH.value > 0 ? hudH.value : HUD_BAND_FALLBACK
   const availH = Math.max(1, rect.height - band)
   const oneToOne = desktopScaleMode.value !== 'fit'
   // 适应窗口的缩放比：一个远端像素占多少 CSS 像素
@@ -827,6 +831,32 @@ const panelKind = ref<PanelKind>(null)
 function togglePanel(kind: Exclude<PanelKind, null>) {
   panelKind.value = panelKind.value === kind ? null : kind
 }
+
+/**
+ * 面板内容实际按哪个档位渲染（比 `panelKind` 晚一点松开）
+ *
+ * 收起时不能立刻把内容 v-if 掉：`.dt-panel-host` 收的是 `max-height`
+ * （0.22s 过渡），里面空了以后实际高度就是 0，过渡没东西可缩，一行会在
+ * 一帧之内塌掉——画面区跟着瞬间长回去，画面「啪」地弹大 4%（实测
+ * 0.9617 → 1.0 只隔了一帧）。多留一段时间让收起动画有内容可缩，
+ * 开与合才是同一条曲线。
+ */
+const panelRender = ref<PanelKind>(null)
+let panelRenderTimer: number | null = null
+watch(panelKind, kind => {
+  if (panelRenderTimer != null) {
+    window.clearTimeout(panelRenderTimer)
+    panelRenderTimer = null
+  }
+  if (kind) {
+    panelRender.value = kind
+    return
+  }
+  panelRenderTimer = window.setTimeout(() => {
+    panelRenderTimer = null
+    panelRender.value = null
+  }, 260)
+})
 
 /** 当前画质档位（面板上标出当前选中项） */
 const qualityState = computed(() => {
@@ -1297,6 +1327,19 @@ async function syncNativeView(id: string) {
   }
   const dpr = viewDpr()
   const mode = desktopScaleMode.value === 'actual' ? 'actual' : 'fit'
+  // 远端尺寸还没报上来（第一帧之前）：此刻画布只是「铺满画面区」的占位矩形，
+  // 跟真实画面不是一个宽高比。按它挂原生视图，画面会先被拉变形，等第一帧到了
+  // 再跳回 1:1——用户看到的就是「画面出来 → 抖一下」。
+  //
+  // 等第一帧再挂（`watch(remoteSize)` 会回来调这里），一次到位。
+  const remote = remoteSize(id)
+  if (!isNative(id) && (!remote.width || !remote.height)) {
+    report('info', 'web.desktop.native_attach_skip', '原生视图挂载跳过：远端尺寸未知', {
+      session: id,
+      rect: `${rect.width.toFixed(0)}x${rect.height.toFixed(0)}`,
+    })
+    return
+  }
   if (isNative(id)) {
     await updateNativeView(id, rect, dpr, mode)
     // 原生视图吃掉了画布上的鼠标，IME 框自己拿不到焦点：显式给一次
@@ -1417,6 +1460,10 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeyDown)
   window.removeEventListener('keyup', onWindowKeyUp)
   releaseHeldKeys()
+  if (panelRenderTimer != null) {
+    window.clearTimeout(panelRenderTimer)
+    panelRenderTimer = null
+  }
   if (followTimer != null) {
     window.clearTimeout(followTimer)
     followTimer = null
@@ -1529,8 +1576,8 @@ function reconnect() {
          否则开合面板就等于改远端分辨率，服务端不支持显示控制时
          还得重连一次，画面闪断一下。 -->
     <div ref="panelEl" class="dt-panel-host" :class="{ open: !!panelKind }">
-      <DesktopTabStrip v-if="activeId && panelKind === 'tabs'" @close="panelKind = null" />
-      <div v-else-if="activeId && panelKind === 'quality'" class="dt-panel">
+      <DesktopTabStrip v-if="activeId && panelRender === 'tabs'" @close="panelKind = null" />
+      <div v-else-if="activeId && panelRender === 'quality'" class="dt-panel">
         <span class="dt-chip-label">色深（改后需重连）</span>
         <button v-for="d in [16, 24, 32]" :key="d" class="dt-chip" :class="{ on: qualityState.depth === d }" @click="applyQuality({ rdpColorDepth: d })">{{ d }} 位</button>
         <span class="dt-chip-sep"></span>
@@ -1541,7 +1588,7 @@ function reconnect() {
         <span class="dt-chip-label">远端界面缩放（改后需重连）</span>
         <button v-for="sc in SCALE_LEVELS" :key="sc" class="dt-chip" :class="{ on: qualityState.scale === String(sc) }" @click="applyQuality({ rdpScale: String(sc) })">{{ sc }}%</button>
       </div>
-      <div v-else-if="activeId && panelKind === 'resolution'" class="dt-panel">
+      <div v-else-if="activeId && panelRender === 'resolution'" class="dt-panel">
         <span class="dt-chip-label">远端分辨率</span>
         <!-- 跟随画面区 = 按画面区的实际物理像素请求远端尺寸（默认档位）；
              其余为固定尺寸（固定时远端按该尺寸渲染，客户端缩放显示） -->
