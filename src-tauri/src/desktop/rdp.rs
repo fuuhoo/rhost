@@ -692,44 +692,27 @@ impl DesktopSession for RdpSession {
             DesktopInput::Text { text } => {
                 // 文本：逐字符发 Unicode 键盘事件（按下 + 抬起）
                 //
-                // **分批发，批与批之间让一让**：一整串（IME 提交、粘贴）一次灌进去
-                // 会把协议栈的有界输入队列瞬间塞满，队列满时 `try_send` 直接失败
-                // —— 那批事件就此丢失，远端收到的字符会**乱序**（中间一段被后面的
-                // 字符顶掉，长度不变）。实测：62 个互不重复的字符一次发，远端收到
-                // `012345uvwxyzCDEF…xyz`（"6789AB" 被尾部的 "uvwxyz" 顶掉）；
-                // 逐字符发则完全正确。
-                //
-                // 每批 8 个字符（16 个事件 = 8 条 fast-path 消息），批间歇 2ms：
-                // 足够让协议栈把上一批取走，又不至于让输入变得明显迟钝。
-                const TEXT_BATCH_CHARS: usize = 8;
-                const TEXT_BATCH_PAUSE: Duration = Duration::from_millis(2);
-                let mut batch: SmallVec<[FastPathInputEvent; 4]> = SmallVec::new();
-                let mut chars_in_batch = 0usize;
+                // **分批由调用方做**（`desktop_input` 命令层按 8 个字符一批、
+                // 批间让出）：一整串一次灌进去会塞满协议栈的有界输入队列，
+                // 队列满时事件被静默丢弃，远端收到的字符会乱序（中间一段被
+                // 尾段的字符顶掉，长度不变）。这里只负责把**一批**字符变成
+                // unicode 事件。
+                let mut events: SmallVec<[FastPathInputEvent; 4]> = SmallVec::new();
                 for ch in text.chars() {
                     let cp = ch as u32;
                     if cp == 0 || cp > 0xffff {
                         continue;
                     }
-                    batch.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
                         KeyboardFlags::empty(),
                         cp as u16,
                     ));
-                    batch.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
                         KeyboardFlags::RELEASE,
                         cp as u16,
                     ));
-                    chars_in_batch += 1;
-                    if chars_in_batch >= TEXT_BATCH_CHARS {
-                        self.send_fastpath(batch);
-                        batch = SmallVec::new();
-                        chars_in_batch = 0;
-                        // 批间让出：别把队列一次灌满
-                        std::thread::sleep(TEXT_BATCH_PAUSE);
-                    }
                 }
-                if !batch.is_empty() {
-                    self.send_fastpath(batch);
-                }
+                self.send_fastpath(events);
                 return Ok(());
             }
         };

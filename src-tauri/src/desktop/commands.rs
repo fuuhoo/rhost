@@ -525,6 +525,30 @@ pub async fn desktop_input(
         .get(&backend_id)
         .await
         .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    // 文本**分批**发，批与批之间让出执行权。
+    //
+    // 一整串（IME 提交、粘贴）一次灌进去会瞬间塞满协议栈的有界输入队列，
+    // 队列满时事件被静默丢弃，远端收到的字符因此乱序（中间一段被尾段顶掉）。
+    // 这里按 8 个字符一批，批间 `sleep` 而不是 `thread::sleep`——后者会占住
+    // tokio 的工作线程，长文本粘贴时把别的命令一起拖慢。
+    if let DesktopInput::Text { text } = input {
+        const TEXT_BATCH_CHARS: usize = 8;
+        const TEXT_BATCH_PAUSE_MS: u64 = 2;
+        let mut batch = String::new();
+        for ch in text.chars() {
+            batch.push(ch);
+            if batch.chars().count() >= TEXT_BATCH_CHARS {
+                session.send_input(DesktopInput::Text {
+                    text: std::mem::take(&mut batch),
+                })?;
+                tokio::time::sleep(std::time::Duration::from_millis(TEXT_BATCH_PAUSE_MS)).await;
+            }
+        }
+        if !batch.is_empty() {
+            session.send_input(DesktopInput::Text { text: batch })?;
+        }
+        return Ok(());
+    }
     session.send_input(input)
 }
 
