@@ -60,6 +60,7 @@ export default defineConfig({
           { text: '触发发版流水线', link: '/guides/release-trigger' },
           { text: '应用日志排查手册', link: '/guides/troubleshooting/applog-troubleshooting' },
           { text: 'Vim 中文编码问题', link: '/guides/troubleshooting/vim-utf8-locale' },
+          { text: 'RDP 画面一片方块', link: '/guides/troubleshooting/rdp-garbled-picture' },
         ],
       },
       {
@@ -139,6 +140,7 @@ export default defineConfig({
             items: [
               { text: '应用日志排查手册', link: '/guides/troubleshooting/applog-troubleshooting' },
               { text: 'Vim 中文编码问题', link: '/guides/troubleshooting/vim-utf8-locale' },
+              { text: 'RDP 画面一片方块', link: '/guides/troubleshooting/rdp-garbled-picture' },
             ],
           },
         ],
