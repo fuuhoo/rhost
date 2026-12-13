@@ -636,6 +636,31 @@ export async function detachNativeView(id: string) {
 /** 缩放模式：适应窗口 / 1:1 */
 export const desktopScaleMode = ref<'fit' | 'actual'>('fit')
 
+/**
+ * 画面区（.dt-stage）的物理像素尺寸：宽 × 高。
+ *
+ * 远端分辨率按它请求（设计文档 §13.4「跟随画面区的物理像素」）：
+ * 远端分辨率 == 画面区物理像素时，客户端就是 1:1 直贴——一个远端像素占一个
+ * 物理像素，不用缩放，既最清晰也最省时间（实测 HALFTONE 整幅缩放 28ms，
+ * 1:1 直贴 0.04ms）。
+ *
+ * DesktopPane 在画面区尺寸变化时更新它；没有画面区（面板还没挂载）时为 null，
+ * 连接退回按窗口尺寸请求。
+ */
+export const desktopStagePixels = ref<{ width: number; height: number } | null>(null)
+
+/**
+ * 远端分辨率按 H.264 宏块（16×16）对齐。
+ *
+ * 后端连接与改分辨率两条路都是这个口径（`align_to_macroblock`）：不对齐时
+ * 服务端要把画面补到整宏块再解码裁掉，多出来的那圈会让画面边缘错位。
+ * 前端算跟随目标时用同一个口径，才能判断「已经是这个尺寸了，别再请求」。
+ */
+export function alignMacroblock(value: number, min: number, max: number): number {
+  const clamped = Math.min(max, Math.max(min, Math.round(value)))
+  return Math.max(16, Math.floor(clamped / 16) * 16)
+}
+
 /** 链路延迟（毫秒）：RDP 服务端自报的网络特征 */
 export const desktopRtt = reactive(new Map<string, number>())
 

@@ -9,8 +9,9 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  attachDesktop, attachNativeView, backendIds, connectTraces, desktopFps, desktopFpsBadge,
-  desktopPointers, desktopRtt, desktopScaleMode, desktopToolbarPinned,
+  alignMacroblock, attachDesktop, attachNativeView, backendIds, connectTraces, desktopFps,
+  desktopFpsBadge, desktopPointers, desktopRtt, desktopScaleMode, desktopStagePixels,
+  desktopToolbarPinned,
   detachNativeView, infos, isNativeSuspended, nativeViews, refreshDesktopFps,
   remoteClipboards, remoteClipFiles, sendDesktopInput, setDesktopFpsBadge, setDesktopToolbarPinned,
   setRemoteClipboard, surfaces, unattachDesktop, updateNativeView,
@@ -29,8 +30,9 @@ import type { Host } from '../../types'
 /** 会话 id → 画布元素 */
 const canvasEls = new Map<string, HTMLCanvasElement>()
 /** 会话 id → 画面映射（CSS 像素：scale = 一个远端像素占多少 CSS 像素，
- *  dx/dy = 画面在容器里的居中偏移，rect = 容器在视口里的位置） */
-const viewMaps = new Map<string, { scale: number; dx: number; dy: number; rect: { left: number; top: number } }>()
+ *  dx/dy = 画面在容器里的居中偏移，rect = 容器在视口里的位置，
+ *  exact = 直贴（1:1，尺寸与位置都不取整）） */
+const viewMaps = new Map<string, { scale: number; dx: number; dy: number; exact: boolean; rect: { left: number; top: number } }>()
 /** 会话 id → 当前按下的鼠标键位掩码 */
 const buttonMasks = new Map<string, number>()
 /** 会话 id → 已排队待重绘（rAF 合帧） */
@@ -281,6 +283,53 @@ function viewDpr(): number {
 }
 
 /**
+ * HUD 带高度兜底（CSS 像素）
+ *
+ * HUD 元素是悬浮工具条（`height: 30px`，含 1px 下边框——全局是
+ * `box-sizing: border-box`，所以实测 offsetHeight 就是 30）。元素还没挂上
+ * 时量不到，先按这个常量扣掉，免得把画面区高度算大（远端比画面区高 →
+ * 只能缩着显示 → 发虚）。
+ */
+const HUD_BAND_FALLBACK = 30
+
+/**
+ * 画面区的物理像素尺寸（宽 × 高）
+ *
+ * 远端分辨率按它请求：远端 == 画面区物理像素 → 客户端 1:1 直贴。
+ * 高度要扣掉顶部让给悬浮工具条的那一条（HUD 带）——画面从这条带下方开始，
+ * 跟 `computeViewMap` 用的是同一把尺，两边才对得上。
+ */
+function stagePixels(): { width: number; height: number } | null {
+  const stage = stageEl.value
+  if (!stage) return null
+  const r = stage.getBoundingClientRect()
+  // 画面区还没布局出来（面板隐藏着、尺寸为 0）：当作没有画面区
+  if (r.width <= 0 || r.height <= 0) return null
+  const dpr = viewDpr()
+  const band = hudH.value > 0 ? hudH.value : HUD_BAND_FALLBACK
+  return {
+    width: Math.round(r.width * dpr),
+    height: Math.round(Math.max(1, r.height - band) * dpr),
+  }
+}
+
+/**
+ * 把画面区尺寸发布到 store：连接时按它请求远端分辨率。
+ *
+ * 没有画面区（面板还没挂载/隐藏着）就置空，连接退回按窗口尺寸请求。
+ */
+function publishStagePixels() {
+  const px = stagePixels()
+  const cur = desktopStagePixels.value
+  if (!px) {
+    if (cur) desktopStagePixels.value = null
+    return
+  }
+  if (cur && cur.width === px.width && cur.height === px.height) return
+  desktopStagePixels.value = px
+}
+
+/**
  * 计算画面映射：CSS 像素下的缩放与居中偏移。
  *
  * 基准是**容器**（.dt-stage）的尺寸，不是画布自身的尺寸：画布的 CSS 尺寸
@@ -309,23 +358,38 @@ function computeViewMap(id: string) {
   const band = hudH.value
   const availH = Math.max(1, rect.height - band)
   const oneToOne = desktopScaleMode.value !== 'fit'
+  // 适应窗口的缩放比：一个远端像素占多少 CSS 像素
+  const fitScale = Math.min(rect.width / size.width, availH / size.height, MAX_SCALE)
+  // 1:1 的缩放比：一个远端像素占 1/dpr 个 CSS 像素（正好一个物理像素）
+  const exactScale = 1 / dpr
   // scale：一个远端像素占多少 CSS 像素
-  let scale = oneToOne
-    ? 1 / dpr
-    : Math.min(rect.width / size.width, availH / size.height, MAX_SCALE)
+  let scale = oneToOne ? exactScale : fitScale
+  // 直贴 = 一个远端像素正好占一个物理像素（不缩放）
+  let exact = oneToOne
   // 1:1 的画面比画面区大时（远端分辨率高于窗口）退回适应窗口。
   //
   // 画面一旦超出画面区，原生视图（webview 之上的兄弟视图）就会盖住工具条与
   // 工具条面板，前端画布也会溢出画面区——两层都会糊到面板上。后端原生视图按
   // 前端上报的矩形摆放，两边必须用同一条缩放规则，否则画面与鼠标坐标会错开。
   if (oneToOne && (size.width * scale > rect.width + 0.5 || size.height * scale > availH + 0.5)) {
-    scale = Math.min(rect.width / size.width, availH / size.height, MAX_SCALE)
+    scale = fitScale
+    exact = false
+  }
+  // 适应窗口算出来的缩放比**正好**是 1/dpr 时，直接按 1:1 贴（不缩放）。
+  //
+  // 远端分辨率就是按画面区物理像素请求的（§13.4），宏块对齐后只差半个像素；
+  // 这点差值交给浏览器重采样反而把文字弄虚。差得多（远端比画面区小很多或
+  // 大很多）时仍然按适应窗口铺满。
+  if (!oneToOne && fitScale >= exactScale && fitScale <= exactScale * 1.02) {
+    scale = exactScale
+    exact = true
   }
   let dx = (rect.width - size.width * scale) / 2
   // 画面在舞台里的原点：HUD 带下方居中（带的高度算进偏移，鼠标换算才对得上）
   let dy = band + (availH - size.height * scale) / 2
-  if (oneToOne && dpr > 0) {
-    // 1:1 时把原点对齐到设备像素网格（motty place() 的 snap）
+  if (exact && dpr > 0) {
+    // 直贴时把原点对齐到设备像素网格（motty place() 的 snap）：
+    // 起点落在整数物理像素上，画布的每个远端像素才正好对应一个物理像素
     dx = Math.round(dx * dpr) / dpr
     dy = Math.round(dy * dpr) / dpr
   }
@@ -333,6 +397,8 @@ function computeViewMap(id: string) {
     scale,
     dx,
     dy,
+    /** 直贴（1:1，不缩放）：尺寸与位置都不能取整，否则浏览器会重采样 */
+    exact,
     /** 容器在视口里的位置（鼠标坐标换算用） */
     rect: { left: rect.left, top: rect.top },
   }
@@ -364,12 +430,15 @@ function layoutCanvas(id: string) {
   if (!map) return null
   const size = remoteSize(id)
   if (!size.width || !size.height) return null
-  const dw = Math.max(1, Math.round(size.width * map.scale))
-  const dh = Math.max(1, Math.round(size.height * map.scale))
+  // 直贴时**不能取整**：远端 3344 像素、dpr=1.5 → CSS 宽 2229.33，
+  // 取整成 2229 就变成 3333.5 个物理像素，浏览器只好重采样（文字发虚）。
+  const dw = Math.max(1, map.exact ? size.width * map.scale : Math.round(size.width * map.scale))
+  const dh = Math.max(1, map.exact ? size.height * map.scale : Math.round(size.height * map.scale))
   canvas.style.width = `${dw}px`
   canvas.style.height = `${dh}px`
-  canvas.style.left = `${Math.round(map.dx)}px`
-  canvas.style.top = `${Math.round(map.dy)}px`
+  // 位置同理：直贴时原点已对齐到设备像素网格，取整会把它拽偏半像素
+  canvas.style.left = `${map.exact ? map.dx : Math.round(map.dx)}px`
+  canvas.style.top = `${map.exact ? map.dy : Math.round(map.dy)}px`
   return map
 }
 
@@ -754,7 +823,7 @@ const qualityState = computed(() => {
 const resolutionState = computed(() => {
   const host = activeSession.value?.host
   return {
-    // 没定固定分辨率就算「跟随窗口」（默认档位）
+    // 没定固定分辨率就算「跟随画面区」（默认档位）
     follow: !(host?.rdpWidth && host?.rdpHeight),
     width: host?.rdpWidth,
     height: host?.rdpHeight,
@@ -782,24 +851,28 @@ async function applyResolution(w?: number, h?: number) {
   const backendId = s ? backendIds.get(s.id) : undefined
   panelKind.value = null
   if (!host) return
-  // 固定尺寸与「跟随窗口」互斥：选固定尺寸就写死尺寸，跟随窗口就清掉固定尺寸
+  // 固定尺寸与「跟随画面区」互斥：选固定尺寸就写死尺寸，跟随就清掉固定尺寸
   // （判定只看有没有尺寸：都填 = 固定，都没填 = 跟随）
   const follow = w === undefined && h === undefined
+  // 固定尺寸也按宏块对齐（后端连接时是同一口径）：不提前对齐的话，
+  // 连接后远端是 1440×896、这里显示的却是 1440×900，对不上。
+  const aw = follow || !w ? undefined : alignMacroblock(w, 640, 7680)
+  const ah = follow || !h ? undefined : alignMacroblock(h, 480, 4320)
   await updateHost(
     host.id,
-    { rdpWidth: w, rdpHeight: h },
+    { rdpWidth: aw, rdpHeight: ah },
     host.connType,
   )
   if (follow) {
-    // 切到「跟随窗口」：立刻让远端改成当前窗口的大小（display control 即时生效）
+    // 切到「跟随画面区」：立刻让远端改成当前画面区的大小（display control 即时生效）
     requestFollowSize()
-    toast('远端分辨率改为跟随窗口', 'ok', 1800)
+    toast('远端分辨率改为跟随画面区', 'ok', 1800)
     return
   }
-  if (!backendId || !w || !h) return
+  if (!backendId || !aw || !ah) return
   try {
-    await invoke('desktop_resize', { backendId, width: w, height: h, scaleFactor: 100 })
-    toast(`远端分辨率已改为 ${w}×${h}`, 'ok', 1800)
+    await invoke('desktop_resize', { backendId, width: aw, height: ah, scaleFactor: 100 })
+    toast(`远端分辨率已改为 ${aw}×${ah}`, 'ok', 1800)
   } catch {
     toast('服务端不支持改分辨率', 'err', 2000)
   }
@@ -1028,6 +1101,8 @@ watch(activeId, () => { void nextTick(observeHud) }, { immediate: true })
 // HUD 高度变了：画面要让出的高度跟着变，重新摆画面与原生视图
 watch(hudH, () => {
   const id = activeId.value
+  // HUD 带变了 → 画面区可用高度变了 → 跟随目标也跟着变
+  publishStagePixels()
   if (!id) return
   layoutCanvas(id)
   const surf = surfaces.get(id)
@@ -1092,32 +1167,28 @@ function requestFollowSize() {
   if (host.rdpWidth && host.rdpHeight) return
   const backendId = backendIds.get(id)
   if (!backendId) return
-  // 远端尺寸还没报上来（第一帧之前）先不动：这时画布还没按远端尺寸排版，
-  // 量到的是占位尺寸，会把远端改成莫名其妙的小分辨率。
-  // 第一帧到了以后「远端分辨率变了」那个 watcher 会再调一次。
+  // 远端尺寸还没报上来（第一帧之前）先不动：这时还不知道远端现在多大，
+  // 盲目请求只会让服务端把分辨率改来改去。
   const remote = remoteSize(id)
   if (!remote.width || !remote.height) return
-  const canvas = canvasEls.get(id)
-  if (!canvas) return
-  // 画布显示尺寸 → 远端像素（1:1 时一像素对一像素）
-  const rect = canvas.getBoundingClientRect()
-  if (rect.width <= 0 || rect.height <= 0) return
-  const dpr = window.devicePixelRatio || 1
-  const w = Math.max(64, Math.round(rect.width * dpr))
-  const h = Math.max(64, Math.round(rect.height * dpr))
+  // 跟随目标 = **画面区的物理像素**
+  //
+  // 不能量画布：画布是「适应窗口」缩放后的结果，量它等于「按缩小后的画面
+  // 再缩一次」，远端越跟越小（窗口变大后画面反而被放大，看着发虚）。
+  // 也不能量窗口：窗口比画面区大（标题栏、页签栏、工具条面板都在画面区外）。
+  const target = stagePixels()
+  if (!target) return
+  // 宏块对齐的口径与后端一致（`align_to_macroblock`）
+  const w = alignMacroblock(target.width, 640, 7680)
+  const h = alignMacroblock(target.height, 480, 4320)
   // 已经是这个尺寸就别再请求：否则「请求 → 远端变了 → 重新排版 → 再请求」
   // 会绕成死循环
-  if (
-    Math.abs(w - remote.width) <= Math.max(2, Math.round(remote.width * 0.01)) &&
-    Math.abs(h - remote.height) <= Math.max(2, Math.round(remote.height * 0.01))
-  ) {
-    return
-  }
+  if (Math.abs(w - remote.width) <= 2 && Math.abs(h - remote.height) <= 2) return
   void invoke('desktop_resize', {
     backendId,
-    width: Math.min(8192, w),
-    height: Math.min(8192, h),
-    scaleFactor: host.rdpScale === 'match' ? Math.round(dpr * 100) : 100,
+    width: w,
+    height: h,
+    scaleFactor: host.rdpScale === 'match' ? Math.round(viewDpr() * 100) : 100,
   }).catch(() => {
     // 服务端不支持显示控制通道时静默忽略
   })
@@ -1227,6 +1298,10 @@ onMounted(() => {
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('keydown', onWindowKeyDown)
   window.addEventListener('keyup', onWindowKeyUp)
+  // 先量 HUD 带与画面区：连接时要按画面区的物理像素请求远端分辨率
+  // （量晚了第一帧已经到了，就得再改一次分辨率 → 服务端要重连一次）
+  observeHud()
+  publishStagePixels()
   // 面板为桌面会话登记 sink，并发起连接（与 TerminalPane 同职责）
   for (const s of desktopSessions.value) {
     attachDesktop(s.id, sink(s.id))
@@ -1245,6 +1320,9 @@ onMounted(() => {
     }
     const id = activeId.value
     if (id) void syncNativeView(id)
+    // 画面区变了：先发布新尺寸（连接中的会话按新尺寸请求远端），
+    // 再让已连上的会话把远端分辨率改成同样大小
+    publishStagePixels()
     requestFollowSize()
   })
   if (stageEl.value) resizeObs.observe(stageEl.value)
@@ -1390,9 +1468,9 @@ function reconnect() {
     </div>
     <div v-else-if="activeId && panelKind === 'resolution'" class="dt-panel">
       <span class="dt-chip-label">远端分辨率</span>
-      <!-- 跟随窗口 = 按本机窗口的实际像素请求远端尺寸（默认档位）；
+      <!-- 跟随画面区 = 按画面区的实际物理像素请求远端尺寸（默认档位）；
            其余为固定尺寸（固定时远端按该尺寸渲染，客户端缩放显示） -->
-      <button class="dt-chip" :class="{ on: resolutionState.follow }" @click="applyResolution(undefined, undefined)">跟随窗口</button>
+      <button class="dt-chip" :class="{ on: resolutionState.follow }" @click="applyResolution(undefined, undefined)">跟随画面区</button>
       <button v-for="[w, h] in RESOLUTIONS" :key="w + 'x' + h" class="dt-chip" :class="{ on: !resolutionState.follow && resolutionState.width === w && resolutionState.height === h }" @click="applyResolution(w, h)">{{ w }}×{{ h }}</button>
     </div>
 

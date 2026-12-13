@@ -6,8 +6,8 @@ import { resolveJumpChain, type JumpChainHop } from './jumps'
 import {
   applyDesktopClipboard, applyDesktopClipboardFiles, applyDesktopFrame, applyDesktopInfo,
   applyDesktopPointer, applyDesktopRtt, applyDesktopTrace, backendIds, clearDesktop,
-  connectTraces, FRAME_DESKTOP, FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_CLIPBOARDFILES,
-  FRAME_DESKTOP_INFO, FRAME_DESKTOP_POINTER,
+  connectTraces, desktopStagePixels, FRAME_DESKTOP, FRAME_DESKTOP_CLIPBOARD,
+  FRAME_DESKTOP_CLIPBOARDFILES, FRAME_DESKTOP_INFO, FRAME_DESKTOP_POINTER,
   FRAME_DESKTOP_RTT, FRAME_DESKTOP_TRACE,
 } from './desktop'
 import { savedSettings, termPalette } from './settings'
@@ -901,6 +901,21 @@ async function currentWindowPixels(): Promise<{ width: number; height: number }>
   }
 }
 
+/**
+ * 请求远端桌面用的尺寸（物理像素）
+ *
+ * 优先用**画面区**（.dt-stage）的物理像素：远端分辨率 == 画面区物理像素时，
+ * 客户端就是 1:1 直贴（一个远端像素占一个物理像素，不缩放，既最清晰也最快）。
+ *
+ * 拿不到画面区（工作台还没挂载、面板隐藏着）再退回窗口客户区——这时远端
+ * 会比画面区大一圈，连接过程检测的「远端桌面尺寸」之后由跟随请求改回来。
+ */
+async function desiredDesktopPixels(): Promise<{ width: number; height: number }> {
+  const stage = desktopStagePixels.value
+  if (stage && stage.width > 0 && stage.height > 0) return stage
+  return currentWindowPixels()
+}
+
 /** 解析登录密码：优先从系统钥匙串读取，缺失时弹专用密码框询问，
  *  用户输入后回写钥匙串（下次免询问）。Tauri 下 window.prompt 不可用。 */
 async function resolvePassword(host: Host): Promise<string> {
@@ -1298,9 +1313,9 @@ async function connectDesktopBackend(s: Session) {
     const fixed = s.host.rdpWidth && s.host.rdpHeight
       ? { width: s.host.rdpWidth, height: s.host.rdpHeight }
       : null
-    // 远端桌面尺寸：主机定了固定分辨率就用它，否则按窗口的物理像素来。
+    // 远端桌面尺寸：主机定了固定分辨率就用它，否则按画面区的物理像素来。
     //
-    // 为什么默认跟随窗口（原来的注释说「为了省带宽，默认 1280×800」——实测反了）：
+    // 为什么默认跟随画面区（原来的注释说「为了省带宽，默认 1280×800」——实测反了）：
     // - **画面 1:1**：远端分辨率 = 画面区物理像素，客户端不用缩放，
     //   直接贴（实测 0.02ms）；不跟随就要把 1280×800 放大到 1800×982，
     //   GDI 的 HALFTONE 缩放整幅要 28ms，白白多出近一帧的延迟。
@@ -1311,7 +1326,10 @@ async function connectDesktopBackend(s: Session) {
     // - **画面更清晰**：1:1 不用插值，文字不虚。
     //
     // 带宽确实多一点（局域网无压力）；要省带宽就在主机的「分辨率」里定固定尺寸。
-    const desktopSize = fixed ?? (await currentWindowPixels())
+    //
+    // 注意跟随目标是**画面区**而不是窗口：窗口里还有标题栏、页签栏、工具条
+    // 面板，它们都在画面区之外，按窗口请求会让远端比画面区大，只能缩着显示。
+    const desktopSize = fixed ?? (await desiredDesktopPixels())
     const res = await invoke<{ backendId: string; protocol: string; encrypted: boolean; name: string }>(
       'connect_desktop',
       {

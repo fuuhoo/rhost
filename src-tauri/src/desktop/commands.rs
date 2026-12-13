@@ -577,6 +577,10 @@ pub async fn desktop_resize(
         .get(&backend_id)
         .await
         .ok_or_else(|| "桌面会话不存在或已结束".to_string())?;
+    // 尺寸对齐到整宏块：与连接时同一口径（前端算跟随目标时也这么对齐，
+    // 两边对得上才不会「请求 → 远端变了 → 再请求」绕圈）。
+    let width = align_to_macroblock(width.clamp(640, 7680));
+    let height = align_to_macroblock(height.clamp(480, 4320));
     // 只有 RDP 能改远端桌面尺寸；VNC 由服务端自己决定（trait 默认实现忽略）
     session.resize(width, height, scale_factor);
     Ok(())

@@ -212,9 +212,9 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
           { label: '远端分辨率', name: 'rdpFixedSize', span: 1, type: 'segmented', value: 'on',
             options: [
               { v: 'off', t: '固定' },
-              { v: 'on', t: '跟随窗口' },
+              { v: 'on', t: '跟随画面区' },
             ],
-            hint: '跟随窗口（默认）：远端按画面区大小渲染，1:1 不缩放，最快最清晰；固定则写死 1280×800（可在工具条「分辨率」里改）' },
+            hint: '跟随画面区（默认）：远端按画面区大小渲染，1:1 不缩放，最快最清晰；固定则写死 1280×800（可在工具条「分辨率」里改）' },
         ],
       },
       {
