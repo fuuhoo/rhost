@@ -1187,12 +1187,37 @@ function onCompositionEnd(e: CompositionEvent) {
  *  远端分辨率跟随（display control，仅 RDP）
  * ============================================================ */
 /**
+ * 画面区尺寸稳定下来再发跟随请求的等待时间（ms）
+ *
+ * 拖动窗口时画面区尺寸是**逐帧**变的，逐帧请求 = 逐帧改远端分辨率。
+ * 服务端不支持显示控制通道时每次改分辨率都要重连，画面就一闪一闪的
+ * （实测连续 9 步缩放重连了 2 次，拖动窗口时每隔一两秒闪一下）。
+ * 等尺寸稳住再发一次，拖动过程一个请求都不发。
+ */
+const FOLLOW_SETTLE_MS = 250
+/** 待发的跟随请求计时器 */
+let followTimer: number | null = null
+
+/**
  * 面板尺寸变化 → 请求远端改成同样大小（远端像素）
  *
  * 主机没定固定分辨率时默认跟随：远端按画面区的物理像素渲染，客户端就是 1:1
  * 直贴（不用缩放，最快也最清晰）。定了固定分辨率就尊重用户的设置，不跟随。
  */
 function requestFollowSize() {
+  // 合并：每次调用都把上一个待发请求推后，等尺寸稳下来再发一次
+  if (followTimer != null) {
+    window.clearTimeout(followTimer)
+    followTimer = null
+  }
+  followTimer = window.setTimeout(() => {
+    followTimer = null
+    applyFollowSize()
+  }, FOLLOW_SETTLE_MS)
+}
+
+/** 真正发起跟随请求（调用方已确认画面区尺寸稳定） */
+function applyFollowSize() {
   const id = activeId.value
   if (!id) return
   const host = activeSession.value?.host
@@ -1389,6 +1414,10 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeyDown)
   window.removeEventListener('keyup', onWindowKeyUp)
   releaseHeldKeys()
+  if (followTimer != null) {
+    window.clearTimeout(followTimer)
+    followTimer = null
+  }
   resizeObs?.disconnect()
   resizeObs = null
   hudObs?.disconnect()
@@ -1493,7 +1522,7 @@ function reconnect() {
          跟随远端分辨率时要把这行**加回去**（见 stagePixels）——
          否则开合面板就等于改远端分辨率，服务端不支持显示控制时
          还得重连一次，画面闪断一下。 -->
-    <div ref="panelEl" class="dt-panel-host">
+    <div ref="panelEl" class="dt-panel-host" :class="{ open: !!panelKind }">
       <DesktopTabStrip v-if="activeId && panelKind === 'tabs'" @close="panelKind = null" />
       <div v-else-if="activeId && panelKind === 'quality'" class="dt-panel">
         <span class="dt-chip-label">色深（改后需重连）</span>
@@ -1733,11 +1762,14 @@ function reconnect() {
   background: rgba(20, 24, 32, 0.92);
   color: #d8dee9;
   font-size: 12px;
-  /* 收起时不挪画面：只用透明度与位移淡出，位置始终不变 */
+  /* 收起时不挪画面：只用透明度与位移淡出，位置始终不变。
+     缓动用 macOS 那条曲线（起步快、尾巴长），比线性顺眼。 */
   opacity: 0;
   pointer-events: none;
   transform: translateY(-6px);
-  transition: opacity 0.16s ease, transform 0.16s ease;
+  transition:
+    opacity 0.18s cubic-bezier(0.32, 0.72, 0, 1),
+    transform 0.18s cubic-bezier(0.32, 0.72, 0, 1);
   overflow-x: auto;
   overflow-y: hidden;
   white-space: nowrap;
@@ -1809,10 +1841,33 @@ function reconnect() {
    跟随远端分辨率时要把这行**加回去**（见 stagePixels）——
    否则开合面板就等于改远端分辨率，服务端不支持显示控制通道时
    还得重连一次，画面闪断一下。
-   overflow:hidden 是留给面板展开动画用的（高度过渡时别让内容溢出来）。 */
+
+   展开用高度过渡（而不是瞬间出现）：面板是画面区的兄弟节点，
+   它长出来的时候画面区跟着让位，画面是「缩着让开」的，
+   一帧一帧地缩，比啪一下跳过去顺眼得多（对标 macOS 的展开手感）。
+
+   max-height 而不是 height：面板内容高度是 30px（两处都是），
+   用 max-height 过渡就不用把高度写死两份；过渡值超过 30px 时
+   实际高度就停在内容高度上。 */
 .dt-panel-host {
   flex: 0 0 auto;
+  max-height: 0;
   overflow: hidden;
+  transition: max-height 0.22s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.dt-panel-host.open {
+  max-height: 32px;
+}
+
+/* 面板内容跟着淡入（略滞后于高度展开，避免字先亮出来再长开） */
+.dt-panel-host > * {
+  opacity: 0;
+  transition: opacity 0.14s ease 0.05s;
+}
+
+.dt-panel-host.open > * {
+  opacity: 1;
 }
 
 /* 工具条面板（画质 / 分辨率）：与标签条同一机制，落在画面矩形之外 */
@@ -2011,6 +2066,20 @@ function reconnect() {
   background: rgba(20, 24, 32, 0.96);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   color: #d8dee9;
+  /* 进场：淡入 + 轻微上浮（macOS 那种「浮起来」的感觉）。
+     幅度要小——卡片是盖在画面上的，位移大了会看出它在动。 */
+  animation: dt-trace-in 0.24s cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+@keyframes dt-trace-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 10px)) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
 }
 
 .dt-trace-head {
