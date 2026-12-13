@@ -190,15 +190,30 @@ impl RdpSession {
     }
 
     /// 发送 fast-path 事件：协议栈一批最多两个事件，多出来的逐批下发
+    ///
+    /// 输入队列是有界的（ironrdp 的 `RDP_INPUT_EVENT_QUEUE_CAPACITY` = 128），
+    /// 队列满时 `try_send` 会失败。**失败的那批事件就此丢失**——不是排队等一下，
+    /// 是直接没了，输入就此残缺。所以这里统计丢弃数并记日志：静默丢输入是最难
+    /// 查的一类问题（表现为「远端收到的字符对不上」），必须留痕。
     fn send_fastpath(&self, mut events: SmallVec<[FastPathInputEvent; 4]>) {
+        let mut batches = 0usize;
+        let mut dropped = 0usize;
         while !events.is_empty() {
             let take = events.len().min(2);
             let batch: SmallVec<[FastPathInputEvent; 2]> = events.drain(..take).collect();
             if let Ok(slot) = self.input.lock()
                 && let Some(tx) = slot.as_ref()
             {
-                let _ = tx.try_send(RdpInputEvent::FastPath(batch));
+                if tx.try_send(RdpInputEvent::FastPath(batch)).is_err() {
+                    dropped += 1;
+                }
             }
+            batches += 1;
+        }
+        if dropped > 0 {
+            log::warn!(
+                "RDP 输入队列满，丢弃 {dropped}/{batches} 批 fast-path 事件（远端会收到残缺的输入）"
+            );
         }
     }
 }
@@ -676,22 +691,45 @@ impl DesktopSession for RdpSession {
             }
             DesktopInput::Text { text } => {
                 // 文本：逐字符发 Unicode 键盘事件（按下 + 抬起）
-                let mut events: SmallVec<[FastPathInputEvent; 4]> = SmallVec::new();
+                //
+                // **分批发，批与批之间让一让**：一整串（IME 提交、粘贴）一次灌进去
+                // 会把协议栈的有界输入队列瞬间塞满，队列满时 `try_send` 直接失败
+                // —— 那批事件就此丢失，远端收到的字符会**乱序**（中间一段被后面的
+                // 字符顶掉，长度不变）。实测：62 个互不重复的字符一次发，远端收到
+                // `012345uvwxyzCDEF…xyz`（"6789AB" 被尾部的 "uvwxyz" 顶掉）；
+                // 逐字符发则完全正确。
+                //
+                // 每批 8 个字符（16 个事件 = 8 条 fast-path 消息），批间歇 2ms：
+                // 足够让协议栈把上一批取走，又不至于让输入变得明显迟钝。
+                const TEXT_BATCH_CHARS: usize = 8;
+                const TEXT_BATCH_PAUSE: Duration = Duration::from_millis(2);
+                let mut batch: SmallVec<[FastPathInputEvent; 4]> = SmallVec::new();
+                let mut chars_in_batch = 0usize;
                 for ch in text.chars() {
                     let cp = ch as u32;
                     if cp == 0 || cp > 0xffff {
                         continue;
                     }
-                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                    batch.push(FastPathInputEvent::UnicodeKeyboardEvent(
                         KeyboardFlags::empty(),
                         cp as u16,
                     ));
-                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                    batch.push(FastPathInputEvent::UnicodeKeyboardEvent(
                         KeyboardFlags::RELEASE,
                         cp as u16,
                     ));
+                    chars_in_batch += 1;
+                    if chars_in_batch >= TEXT_BATCH_CHARS {
+                        self.send_fastpath(batch);
+                        batch = SmallVec::new();
+                        chars_in_batch = 0;
+                        // 批间让出：别把队列一次灌满
+                        std::thread::sleep(TEXT_BATCH_PAUSE);
+                    }
                 }
-                self.send_fastpath(events);
+                if !batch.is_empty() {
+                    self.send_fastpath(batch);
+                }
                 return Ok(());
             }
         };
