@@ -239,6 +239,14 @@ const failedStageTitle = computed(() => {
   return t.stages.find(s => s.key === t.failedStage)?.title ?? ''
 })
 
+/** 卡片底部的一句话：说清楚现在是在检测、还是已经断了 */
+const traceFootText = computed(() => {
+  const t = traceCard.value
+  if (!t) return ''
+  if (t.state === 'failed') return t.attempt > 1 ? `第 ${t.attempt} 次尝试仍失败` : '连接失败'
+  return t.attempt > 1 ? `第 ${t.attempt} 次尝试` : '正在检测连接过程'
+})
+
 /** 断开后清空画布：否则留下一帧冻结画面，看着像还在连着 */
 watch(activeOffline, off => {
   if (!off) return
@@ -1512,7 +1520,7 @@ function reconnect() {
         </ul>
 
         <div class="dt-trace-foot">
-          <span>{{ traceCard.attempt > 1 ? `第 ${traceCard.attempt} 次尝试` : '正在检测连接过程' }}</span>
+          <span>{{ traceFootText }}</span>
           <span class="dt-trace-elapsed">已用时 {{ fmtElapsed(traceTotalMs) }}</span>
         </div>
       </div>
