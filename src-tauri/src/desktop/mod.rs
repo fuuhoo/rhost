@@ -8,10 +8,12 @@
 //!
 //! 画面字节流走既有二进制帧协议（`ssh/frame.rs`），新增帧类型：
 //! `0x0B Desktop`（脏矩形 + 像素）、`0x0C DesktopInfo`、`0x0D DesktopClipboard`、
-//! `0x10 DesktopClipboardFiles`（远端发来的剪贴板文件）。
+//! `0x10 DesktopClipboardFiles`（远端发来的剪贴板文件）、
+//! `0x11 DesktopTrace`（连接过程轨迹：分段握手耗时）。
 
 pub mod clipboard;
 pub mod commands;
+pub mod connect_trace;
 pub mod displays;
 pub mod keysym;
 pub mod manager;
@@ -468,6 +470,7 @@ pub const FRAME_DESKTOP_CLIPBOARD: FrameType = FrameType::DesktopClipboard;
 pub const FRAME_DESKTOP_RTT: FrameType = FrameType::DesktopRtt;
 pub const FRAME_DESKTOP_POINTER: FrameType = FrameType::DesktopPointer;
 pub const FRAME_DESKTOP_CLIPBOARDFILES: FrameType = FrameType::DesktopClipboardFiles;
+pub const FRAME_DESKTOP_TRACE: FrameType = FrameType::DesktopTrace;
 
 /// 会话句柄（前后端共享的会话标识）
 pub type DesktopHandle = Arc<dyn DesktopSession>;

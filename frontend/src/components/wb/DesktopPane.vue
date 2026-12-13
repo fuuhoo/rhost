@@ -9,12 +9,12 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  attachDesktop, attachNativeView, backendIds, desktopFps, desktopFpsBadge,
+  attachDesktop, attachNativeView, backendIds, connectTraces, desktopFps, desktopFpsBadge,
   desktopPointers, desktopRtt, desktopScaleMode, desktopToolbarPinned,
   detachNativeView, infos, isNativeSuspended, nativeViews, refreshDesktopFps,
   remoteClipboards, remoteClipFiles, sendDesktopInput, setDesktopFpsBadge, setDesktopToolbarPinned,
   setRemoteClipboard, surfaces, unattachDesktop, updateNativeView,
-  type DesktopSurface,
+  type ConnectTrace, type ConnectTraceStage, type DesktopSurface,
 } from '../../stores/desktop'
 import {
   activeSession, activeSessionId, appView, attachDesktopSession, closeSession,
@@ -148,6 +148,91 @@ const activeOffline = computed(() => {
   const s = activeSession.value
   if (!s) return false
   return s.state === 'offline' || s.state === 'idle'
+})
+
+/* ============================================================
+ *  连接过程卡片
+ *
+ *  对标 motty 的连接卡片（`internal/workbench/connect_page.go`）：
+ *  阶段轨道 + 每段耗时 + 失败面板 + 总耗时。
+ *
+ *  数据来自后端推来的连接轨迹快照（`stores/desktop.ts` 的 connectTraces）：
+ *  后端每结束一段握手就推一次全量快照，前端只管画。
+ * ============================================================ */
+
+/** 当前会话的连接轨迹 */
+const activeTrace = computed<ConnectTrace | null>(() =>
+  activeId.value ? connectTraces.get(activeId.value) ?? null : null,
+)
+
+/**
+ * 连接卡片是否该出现
+ *
+ * 只在「正在连」与「连失败」时出现：连上了卡片就没意义（画面已经在那儿），
+ * 连过之后又断开的会话走原来的「会话已断开」浮层。
+ */
+const traceCard = computed<ConnectTrace | null>(() => {
+  const t = activeTrace.value
+  if (!t) return null
+  return t.state === 'running' || t.state === 'failed' ? t : null
+})
+
+/** 卡片上的本机时钟（毫秒）：让「进行中」那一段与总耗时走成活的 */
+const traceNow = ref(performance.now())
+let traceTimer: number | null = null
+watch(
+  traceCard,
+  card => {
+    if (card && traceTimer === null) {
+      traceTimer = window.setInterval(() => {
+        traceNow.value = performance.now()
+      }, 200)
+    } else if (!card && traceTimer !== null) {
+      window.clearInterval(traceTimer)
+      traceTimer = null
+    }
+  },
+  { immediate: true },
+)
+onUnmounted(() => {
+  if (traceTimer !== null) window.clearInterval(traceTimer)
+})
+
+/** 总耗时（毫秒）：快照里的数值 + 快照到达之后本机又走过的时间 */
+const traceTotalMs = computed(() => {
+  const t = traceCard.value
+  if (!t) return 0
+  return t.totalMs + Math.max(0, traceNow.value - t.receivedAt)
+})
+
+/** 某个阶段的耗时（毫秒）；还没轮到的阶段为 null */
+function stageMs(stage: ConnectTraceStage, t: ConnectTrace): number | null {
+  if (stage.state === 'done' || stage.state === 'failed') return stage.ms ?? 0
+  if (stage.state !== 'active') return null
+  const started = stage.startedAtMs ?? 0
+  return Math.max(0, t.totalMs - started) + Math.max(0, traceNow.value - t.receivedAt)
+}
+
+/** 毫秒 → 人类可读：不到 1 秒给毫秒，超过给秒 */
+function fmtMs(ms: number | null): string {
+  if (ms == null) return ''
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`
+}
+
+/** 总耗时 → m:ss（对标 motty 的「已用时 m:ss」） */
+function fmtElapsed(ms: number): string {
+  const total = Math.floor(ms / 1000)
+  const m = Math.floor(total / 60)
+  const s = total % 60
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+/** 失败发生在哪一段（阶段标题） */
+const failedStageTitle = computed(() => {
+  const t = traceCard.value
+  if (!t?.failedStage) return ''
+  return t.stages.find(s => s.key === t.failedStage)?.title ?? ''
 })
 
 /** 断开后清空画布：否则留下一帧冻结画面，看着像还在连着 */
@@ -1382,6 +1467,51 @@ function reconnect() {
         class="dt-fps"
         title="画面帧率：远端每秒重绘并上屏的帧数。画面静止时没有新帧，显示「静止」。"
       >{{ fpsText }}</div>
+      <!-- 连接过程卡片（对标 motty 的连接卡片）：
+           连接中显示阶段轨道与每段耗时，失败时顶上失败面板。 -->
+      <div v-if="traceCard" class="dt-trace" :class="{ failed: traceCard.state === 'failed' }">
+        <div class="dt-trace-head">
+          <span class="dt-trace-name">{{ activeSession?.alias || activeSession?.host.id }}</span>
+          <span class="dt-trace-addr">{{ activeSession?.host.ip }}:{{ activeSession?.host.port }}</span>
+        </div>
+
+        <!-- 失败面板：哪一段失败、为什么 -->
+        <div v-if="traceCard.state === 'failed'" class="dt-trace-fail">
+          <span class="dt-trace-fail-mark">!</span>
+          <div class="dt-trace-fail-body">
+            <p class="dt-trace-fail-title">连接失败</p>
+            <p class="dt-trace-fail-reason">{{ traceCard.error || '未知原因' }}</p>
+            <p v-if="failedStageTitle" class="dt-trace-fail-where">失败于「{{ failedStageTitle }}」</p>
+          </div>
+        </div>
+
+        <!-- 阶段轨道 -->
+        <div class="dt-trace-rail">
+          <template v-for="(s, i) in traceCard.stages" :key="s.key">
+            <span class="dt-trace-dot" :class="s.state"></span>
+            <span
+              v-if="i < traceCard.stages.length - 1"
+              class="dt-trace-link"
+              :class="{ on: s.state === 'done' }"
+            ></span>
+          </template>
+        </div>
+
+        <!-- 各阶段明细 -->
+        <ul class="dt-trace-steps">
+          <li v-for="s in traceCard.stages" :key="s.key" :class="s.state">
+            <span class="dt-trace-step-title">{{ s.title }}</span>
+            <span class="dt-trace-step-ms">{{ fmtMs(stageMs(s, traceCard)) }}</span>
+            <span v-if="s.detail" class="dt-trace-step-detail">{{ s.detail }}</span>
+          </li>
+        </ul>
+
+        <div class="dt-trace-foot">
+          <span>{{ traceCard.attempt > 1 ? `第 ${traceCard.attempt} 次尝试` : '正在检测连接过程' }}</span>
+          <span class="dt-trace-elapsed">已用时 {{ fmtElapsed(traceTotalMs) }}</span>
+        </div>
+      </div>
+
       <canvas
         v-for="s in desktopSessions"
         :key="s.id"
@@ -1416,7 +1546,9 @@ function reconnect() {
         <p class="dt-empty-title">没有远程桌面会话</p>
         <p class="dt-empty-hint">在主机列表里新建一台 VNC / RDP 主机即可。</p>
       </div>
-      <div v-if="activeOffline" class="dt-offline">
+      <!-- 连接失败时走连接卡片（里面带失败面板与各段耗时），
+           没走过连接过程就断开（例如连上后掉线）的走这里 -->
+      <div v-if="activeOffline && !traceCard" class="dt-offline">
         <p class="dt-offline-title">会话已断开</p>
         <p class="dt-offline-hint">{{ activeSession?.disconnectReason || '远程桌面连接已结束' }}</p>
         <button class="dt-offline-btn" @click="reconnect">重新连接</button>
@@ -1704,5 +1836,216 @@ function reconnect() {
 
 .dt-offline-btn:hover {
   background: rgba(255, 255, 255, 0.16);
+}
+
+/* ---------- 连接过程卡片（对标 motty 的连接卡片） ----------
+   配色跟画面区走（.desktop-wrap 是固定深色，不跟应用主题）：
+   画面区本来就是一块「屏幕」，卡片用同一套深色才不会在浅色主题下突兀。 */
+
+.dt-trace {
+  position: absolute;
+  /* 居中摆在画面区里：连接中画面还是空的，卡片就是这段时间的全部内容 */
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(440px, calc(100% - 48px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  padding: 16px 18px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(20, 24, 32, 0.96);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color: #d8dee9;
+}
+
+.dt-trace-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.dt-trace-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #eef2f7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dt-trace-addr {
+  font-size: 12px;
+  color: #9aa4b2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 失败面板 */
+.dt-trace-fail {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 83, 79, 0.4);
+  background: rgba(217, 83, 79, 0.12);
+}
+
+.dt-trace-fail-mark {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: #d9534f;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+
+.dt-trace-fail-body {
+  min-width: 0;
+}
+
+.dt-trace-fail-title {
+  margin: 0 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #ff9d9a;
+}
+
+.dt-trace-fail-reason {
+  margin: 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: #e6ebf2;
+  word-break: break-word;
+}
+
+.dt-trace-fail-where {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #9aa4b2;
+}
+
+/* 阶段轨道：一串圆点，走过的那段连线点亮 */
+.dt-trace-rail {
+  display: flex;
+  align-items: center;
+  margin: 4px 2px 12px;
+}
+
+.dt-trace-dot {
+  flex: 0 0 auto;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: transparent;
+}
+
+.dt-trace-dot.done {
+  border-color: rgb(var(--accent-rgb));
+  background: rgb(var(--accent-rgb));
+}
+
+.dt-trace-dot.active {
+  /* 进行中：空心 + 一圈呼吸的晕，和「已完成」的实心点区分开 */
+  border-color: rgb(var(--accent-rgb));
+  background: transparent;
+  animation: dt-trace-pulse 1.2s ease-in-out infinite;
+}
+
+.dt-trace-dot.failed {
+  border-color: #d9534f;
+  background: #d9534f;
+}
+
+.dt-trace-link {
+  flex: 1 1 auto;
+  height: 2px;
+  margin: 0 5px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.dt-trace-link.on {
+  background: rgb(var(--accent-rgb));
+}
+
+@keyframes dt-trace-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0.5); }
+  50% { box-shadow: 0 0 0 4px rgba(var(--accent-rgb), 0); }
+}
+
+/* 阶段明细 */
+.dt-trace-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.dt-trace-steps li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+  color: #9aa4b2;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.dt-trace-steps li:first-child {
+  border-top: none;
+}
+
+.dt-trace-step-title {
+  flex: 0 0 auto;
+  color: #d8dee9;
+}
+
+.dt-trace-steps li.pending .dt-trace-step-title {
+  color: #7b8696;
+}
+
+.dt-trace-steps li.failed .dt-trace-step-title {
+  color: #ff9d9a;
+}
+
+.dt-trace-step-ms {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: #9aa4b2;
+}
+
+.dt-trace-step-detail {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #6d7889;
+}
+
+.dt-trace-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 11px;
+  color: #9aa4b2;
+}
+
+.dt-trace-elapsed {
+  font-variant-numeric: tabular-nums;
+  color: #c3ccd9;
 }
 </style>

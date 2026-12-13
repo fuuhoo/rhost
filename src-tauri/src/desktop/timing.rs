@@ -22,6 +22,7 @@ use tauri::AppHandle;
 use tokio::sync::mpsc;
 
 use crate::desktop::clipboard::ClipboardNotice;
+use crate::desktop::connect_trace::{ConnectTrace, RDP_STAGES};
 use crate::desktop::rdp::{RdpOptions, RdpSession};
 use crate::desktop::DesktopSession;
 
@@ -145,6 +146,8 @@ async fn run_once(app: AppHandle, width: u16, height: u16) -> Result<(), String>
             rtt_tx,
             pointer_tx,
             exit_tx,
+            // 探针不关心连接卡片：给一条不带推送端的轨迹
+            ConnectTrace::new(RDP_STAGES, None),
         )
         .await?,
     );

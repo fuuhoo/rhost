@@ -16,6 +16,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::mpsc;
 
+use crate::desktop::connect_trace::{ConnectTrace, TraceSnapshot, RDP_STAGES, VNC_STAGES};
 use crate::desktop::manager::DesktopManager;
 use crate::desktop::stats::DesktopStats;
 use crate::desktop::transport::{open_stream, SshPeer, TransportPlan};
@@ -24,6 +25,7 @@ use crate::desktop::{
     DesktopHandle, DesktopInput, DesktopProtocol, FRAME_DESKTOP,
     FRAME_DESKTOP_POINTER, FRAME_DESKTOP_RTT,
     FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_CLIPBOARDFILES, FRAME_DESKTOP_INFO,
+    FRAME_DESKTOP_TRACE,
 };
 use crate::ssh::frame::{encode_frame, FrameType};
 use crate::ssh::{AuthMethod, HostKeyPolicy, JumpSpec};
@@ -183,11 +185,57 @@ pub async fn connect_desktop(
     let port = payload.port.unwrap_or_else(|| protocol.default_port());
     let sid = uuid::Uuid::new_v4().to_string();
 
+    // 连接过程轨迹（motty 式连接卡片的数据源）
+    //
+    // 转发任务必须在**握手开始之前**就起来：连接过程中每结束一段握手就推一次
+    // 全量快照，前端据此画阶段轨道。Tauri 的 Channel 与命令返回无关，命令还
+    // 在跑的时候消息就能到前端。
+    let (trace_tx, mut trace_rx) = mpsc::channel::<TraceSnapshot>(32);
+    let trace_channel = channel.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(snap) = trace_rx.recv().await {
+            let Ok(json) = serde_json::to_vec(&snap) else {
+                continue;
+            };
+            let _ = trace_channel.send(raw(encode_frame(FRAME_DESKTOP_TRACE, &json)));
+        }
+    });
+    let trace = ConnectTrace::new(
+        match protocol {
+            DesktopProtocol::Vnc => VNC_STAGES,
+            DesktopProtocol::Rdp => RDP_STAGES,
+        },
+        Some(trace_tx.clone()),
+    );
+
     // 传输计划
     let plan = build_transport(&app, &payload, port)?;
 
-    // 打开字节流
-    let opened = open_stream(&plan, &sid).await?;
+    // RDP 客户端引擎自己拨号（目的地只能是 TCP），因此不支持经跳板机连接。
+    // 放在开流之前判定：经跳板时不必白起一条 SSH 隧道。
+    if protocol == DesktopProtocol::Rdp && payload.transport_mode != "direct" {
+        let msg = "RDP 暂不支持经跳板机连接：客户端引擎只接受 TCP 目的地".to_string();
+        trace.fail(&msg);
+        return Err(msg);
+    }
+
+    // 打开字节流（直连 TCP 或 SSH 隧道）：这一段就是轨迹里的「连接服务器」
+    let open_at = std::time::Instant::now();
+    let opened = match open_stream(&plan, &sid).await {
+        Ok(o) => {
+            trace.advance(&format!(
+                "{}:{} 直连（{:.0} ms）",
+                payload.host,
+                port,
+                open_at.elapsed().as_secs_f64() * 1000.0
+            ));
+            o
+        }
+        Err(e) => {
+            trace.fail(&e);
+            return Err(e);
+        }
+    };
 
     // 帧与剪贴板通道
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(8);
@@ -202,8 +250,8 @@ pub async fn connect_desktop(
     let (exit_tx, mut exit_rx) = mpsc::channel::<String>(8);
 
     let session: DesktopHandle = match protocol {
-        DesktopProtocol::Vnc => Arc::new(
-            crate::desktop::vnc::VncSession::connect(
+        DesktopProtocol::Vnc => {
+            match crate::desktop::vnc::VncSession::connect(
                 opened.stream,
                 payload.username.clone(),
                 payload.password.clone(),
@@ -211,13 +259,20 @@ pub async fn connect_desktop(
                 clip_tx,
                 exit_tx,
             )
-            .await?,
-        ),
-        DesktopProtocol::Rdp => {
-            // RDP 客户端引擎自己拨号（目的地只能是 TCP），因此不支持经跳板机连接
-            if payload.transport_mode != "direct" {
-                return Err("RDP 暂不支持经跳板机连接：客户端引擎只接受 TCP 目的地".to_string());
+            .await
+            {
+                Ok(s) => {
+                    // 连接轨迹：RFB 握手与安全认证都过了（下一段是首帧画面）
+                    trace.advance("RFB 握手与安全认证通过");
+                    Arc::new(s)
+                }
+                Err(e) => {
+                    trace.fail(&e);
+                    return Err(e);
+                }
             }
+        }
+        DesktopProtocol::Rdp => {
             let username = payload.username.clone().unwrap_or_default();
             let password = payload.password.clone().unwrap_or_default();
             let mut opts = crate::desktop::rdp::RdpOptions::default();
@@ -264,6 +319,7 @@ pub async fn connect_desktop(
                     rtt_tx,
                     pointer_tx,
                     exit_tx,
+                    trace.clone(),
                 )
                 .await?,
             )
@@ -283,6 +339,8 @@ pub async fn connect_desktop(
     let frame_info = info.clone();
     // 帧率统计表要搬进异步任务：State 的借用不能跨 'static
     let fps_table = stats.inner().clone();
+    // 连接轨迹：首帧画面这一段在第一帧像素到达时结束（两种协议都在这里收口）
+    let frame_trace = trace.clone();
     tauri::async_runtime::spawn(async move {
         // 原生渲染视图在位时，画面直接进原生子视图：不再走 IPC，
         // 前端也不必再做整屏 ImageData 拷贝
@@ -298,6 +356,8 @@ pub async fn connect_desktop(
         let mut fps_at = std::time::Instant::now();
         while let Some(payload) = frame_rx.recv().await {
             fps_frames += 1;
+            // 连接轨迹：首帧到了，握手全程结束
+            frame_trace.advance("首帧画面已到达");
             let now = std::time::Instant::now();
             if now.duration_since(fps_at) >= std::time::Duration::from_secs(1) {
                 let secs = now.duration_since(fps_at).as_secs_f64().max(0.001);

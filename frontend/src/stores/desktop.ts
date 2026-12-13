@@ -23,6 +23,8 @@ export const FRAME_DESKTOP_RTT = 0x0e
 export const FRAME_DESKTOP_POINTER = 0x0f
 /** 远端发来的剪贴板文件（RDP 共享剪贴板） */
 export const FRAME_DESKTOP_CLIPBOARDFILES = 0x10
+/** 连接过程轨迹（分段握手的耗时） */
+export const FRAME_DESKTOP_TRACE = 0x11
 
 /* ============================================================
  *  画面帧率角标与悬浮工具条偏好
@@ -209,6 +211,79 @@ export const remoteClipboards = reactive(new Map<string, string>())
  */
 export const remoteClipFiles = reactive(new Map<string, { names: string[]; seq: number }>())
 
+/* ============================================================
+ *  连接过程轨迹
+ *
+ *  后端把一次连接的握手拆成若干阶段（连接服务器 / 加密与认证 / 远端桌面尺寸 /
+ *  能力协商与激活 / 首帧画面），每结束一段就推一次**全量**快照过来。
+ *  前端不必自己拼状态：丢一帧也只是少刷一次，不会算错。
+ * ============================================================ */
+
+/** 单个阶段的状态 */
+export type TraceStageState = 'pending' | 'active' | 'done' | 'failed'
+
+/** 一个阶段的快照 */
+export interface ConnectTraceStage {
+  key: string
+  title: string
+  state: TraceStageState
+  /** 阶段开始的时刻（相对连接开始，毫秒） */
+  startedAtMs: number | null
+  /** 已完成阶段的耗时（毫秒） */
+  ms: number | null
+  /** 补充说明（协议细节、失败原因） */
+  detail: string
+}
+
+/** 整条连接的快照 */
+export interface ConnectTrace {
+  stages: ConnectTraceStage[]
+  /** 进行中 / 已连上 / 失败 */
+  state: 'running' | 'done' | 'failed'
+  /** 总耗时（毫秒） */
+  totalMs: number
+  /** 失败原因 */
+  error: string | null
+  /** 失败发生在哪个阶段 */
+  failedStage: string | null
+  /** 第几次尝试（剪贴板降级会重连一次） */
+  attempt: number
+  /**
+   * 快照到达本机的时刻（performance.now 口径）
+   *
+   * 「进行中」那一段要显示活的秒数：快照只在阶段切换时推，后端给不出
+   * 段内实时耗时，前端自己用本机时钟往后接。
+   */
+  receivedAt: number
+}
+
+/** 会话 id → 连接过程轨迹 */
+export const connectTraces = reactive(new Map<string, ConnectTrace>())
+
+/**
+ * 处理连接轨迹帧
+ *
+ * payload 为 JSON：`{stages, state, totalMs, error, failedStage, attempt}`。
+ */
+export function applyDesktopTrace(id: string, payload: Uint8Array) {
+  try {
+    const data = JSON.parse(textDecoder.decode(payload)) as Omit<ConnectTrace, 'receivedAt'>
+    if (!data || !Array.isArray(data.stages)) return
+    connectTraces.set(id, { ...data, receivedAt: performance.now() })
+    // 上报每段握手耗时：连接慢的时候，日志里能直接看出卡在哪一段
+    report('info', 'web.desktop.connect_trace', '桌面连接过程', {
+      state: data.state,
+      totalMs: data.totalMs,
+      attempt: data.attempt,
+      failedStage: data.failedStage ?? null,
+      error: data.error ?? null,
+      stages: data.stages.map(s => `${s.title}:${s.state}:${s.ms ?? '-'}`).join(' '),
+    })
+  } catch {
+    // 单帧解析失败不影响连接本身
+  }
+}
+
 /** 画面帧 sink（会话 id → 回调）：帧解码后交给渲染器 */
 type FrameSink = (info: DesktopInfo | null, surface: DesktopSurface) => void
 const sinks = new Map<string, FrameSink>()
@@ -232,6 +307,7 @@ export function clearDesktop(id: string) {
   infos.delete(id)
   remoteClipboards.delete(id)
   remoteClipFiles.delete(id)
+  connectTraces.delete(id)
   nativeViews.delete(id)
   desktopFps.delete(id)
 }

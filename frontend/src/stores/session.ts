@@ -5,10 +5,10 @@ import { hosts, setHostOs } from './hosts'
 import { resolveJumpChain, type JumpChainHop } from './jumps'
 import {
   applyDesktopClipboard, applyDesktopClipboardFiles, applyDesktopFrame, applyDesktopInfo,
-  applyDesktopPointer, applyDesktopRtt, backendIds, clearDesktop,
-  FRAME_DESKTOP, FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_CLIPBOARDFILES,
+  applyDesktopPointer, applyDesktopRtt, applyDesktopTrace, backendIds, clearDesktop,
+  connectTraces, FRAME_DESKTOP, FRAME_DESKTOP_CLIPBOARD, FRAME_DESKTOP_CLIPBOARDFILES,
   FRAME_DESKTOP_INFO, FRAME_DESKTOP_POINTER,
-  FRAME_DESKTOP_RTT,
+  FRAME_DESKTOP_RTT, FRAME_DESKTOP_TRACE,
 } from './desktop'
 import { savedSettings, termPalette } from './settings'
 import { hexToSgr, type TermPalette } from '../lib/termThemes'
@@ -698,6 +698,11 @@ function handleFrame(id: string, frame: Uint8Array) {
     applyDesktopPointer(id, payload)
     return
   }
+  if (type === FRAME_DESKTOP_TRACE) {
+    // 连接过程轨迹：分段握手的耗时（连接卡片）
+    applyDesktopTrace(id, payload)
+    return
+  }
   if (type === FRAME_MOTD) {
     // MOTD 首帧：本地渲染后写入终端（此时 PTY 数据尚未到达，严格先于 PS1）
     const bytes = renderMotd(payload)
@@ -1251,6 +1256,8 @@ async function connectDesktopBackend(s: Session) {
   const gen = (connectGen.get(s.id) ?? 0) + 1
   connectGen.set(s.id, gen)
   setSessionState(s.id, 'connecting')
+  // 上一次的连接轨迹（多半是失败的面板）作废：这次从头数
+  connectTraces.delete(s.id)
 
   const channel = new Channel<number[] | ArrayBuffer | Uint8Array>()
   channel.onmessage = raw => {

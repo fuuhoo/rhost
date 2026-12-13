@@ -23,6 +23,7 @@ use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
 use smallvec::SmallVec;
 use tokio::sync::Mutex;
 
+use crate::desktop::connect_trace::ConnectTrace;
 use crate::desktop::{
     keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, DesktopSnapshot, Rect,
 };
@@ -97,6 +98,7 @@ impl RdpSession {
         rtt_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         pointer_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         exit_tx: tokio::sync::mpsc::Sender<String>,
+        trace: ConnectTrace,
     ) -> Result<Self, String> {
         let frame = Arc::new(Mutex::new(DesktopFrame::new()));
         let info = DesktopInfo {
@@ -124,6 +126,7 @@ impl RdpSession {
         let pointer_task = pointer_tx.clone();
         let input_task = input_slot.clone();
         let exit_task = exit_tx.clone();
+        let trace_task = trace.clone();
         let host = host.to_string();
         let port = port;
         let username = username.to_string();
@@ -156,6 +159,7 @@ impl RdpSession {
                     notice_tx,
                     result_tx,
                     exit_task,
+                    trace_task,
                 )
                 .await;
             });
@@ -165,8 +169,14 @@ impl RdpSession {
         match tokio::time::timeout(std::time::Duration::from_secs(30), result_rx.recv()).await {
             Ok(Some(Ok(()))) => {}
             Ok(Some(Err(e))) => return Err(e),
-            Ok(None) => return Err("RDP 连接未给出结果".to_string()),
-            Err(_) => return Err("RDP 连接超时（30 秒）".to_string()),
+            Ok(None) => {
+                trace.fail("RDP 连接未给出结果");
+                return Err("RDP 连接未给出结果".to_string());
+            }
+            Err(_) => {
+                trace.fail("RDP 连接超时（30 秒）");
+                return Err("RDP 连接超时（30 秒）".to_string());
+            }
         }
 
         Ok(Self {
@@ -935,6 +945,7 @@ async fn run_session(
     notice_tx: crate::desktop::clipboard::NoticeSender,
     result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
     exit_tx: tokio::sync::mpsc::Sender<String>,
+    trace: ConnectTrace,
 ) {
     let mut degraded = false;
     // 剪贴板桥（macOS 需要自建）：守护对象在会话结束时自动回主线程拆桥
@@ -943,6 +954,7 @@ async fn run_session(
         let config = match build_config(host, port, username, password, opts) {
             Ok(c) => c,
             Err(e) => {
+                trace.fail(&e);
                 let _ = result_tx.send(Err(e.clone())).await;
                 let _ = exit_tx.send(e).await;
                 return;
@@ -996,6 +1008,7 @@ async fn run_session(
             rtt.clone(),
             pointer.clone(),
             result_tx.clone(),
+            trace.clone(),
         ));
         client.run().await;
         let reason = event_task.await.unwrap_or(None);
@@ -1006,6 +1019,8 @@ async fn run_session(
                 degraded = true;
                 opts.clipboard = false;
                 log::warn!("服务端不支持剪贴板通道：关闭剪贴板后重连");
+                // 整条握手重来一遍：轨迹清空重数（前端看到的是「第 2 次尝试」）
+                trace.retry();
                 // 剪贴板通道都没了，桥留着也没用：拆掉（析构要回主线程）
                 if let Some(guard) = bridge.as_mut() {
                     guard.close();
@@ -1275,6 +1290,7 @@ async fn event_loop(
     rtt: tokio::sync::mpsc::Sender<Vec<u8>>,
     pointer: tokio::sync::mpsc::Sender<Vec<u8>>,
     result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
+    trace: ConnectTrace,
 ) -> Option<String> {
     // 待发帧：通道满时先扣着，下一拍再送。画面帧不能丢，丢了就留下旧画面。
     let mut pending: Option<Vec<u8>> = None;
@@ -1354,9 +1370,25 @@ async fn event_loop(
                         if flush_at.is_none() {
                             flush_at = Some(Instant::now() + FRAME_INTERVAL);
                         }
+                        // 连接轨迹：服务端已下发桌面尺寸（下一段是能力协商与激活）
+                        trace.advance(&format!("远端 {}×{}", size.width, size.height));
                     }
                     RdpOutputEvent::Connected => {
+                        // 连接轨迹：客户端已确认激活，连接建立（下一段是首帧画面）
+                        trace.advance("连接已建立");
                         let _ = result_tx.send(Ok(())).await;
+                    }
+                    RdpOutputEvent::Authentication {
+                        certificate,
+                        kerberos,
+                    } => {
+                        // 连接轨迹：TLS 握手与 CredSSP/NLA 认证都过了
+                        let detail = match (certificate, kerberos) {
+                            (true, true) => "TLS + Kerberos 认证通过",
+                            (true, false) => "TLS + NLA 认证通过",
+                            (false, _) => "标准 RDP 安全层（未加密）",
+                        };
+                        trace.advance(detail);
                     }
                     RdpOutputEvent::NetworkCharacteristics {
                         average_rtt_ms,
@@ -1389,11 +1421,13 @@ async fn event_loop(
                         let detail = error_chain(&err);
                         log::warn!("RDP 连接失败（错误链）：{detail}");
                         let msg = friendly_connect_error(&detail);
+                        trace.fail(&msg);
                         let _ = result_tx.send(Err(msg.clone())).await;
                         return Some(msg);
                     }
                     RdpOutputEvent::Terminated(reason) => {
                         let text = friendly_reason(&format!("{reason:?}"));
+                        trace.fail(&text);
                         let _ = result_tx.send(Err(text.clone())).await;
                         return Some(text);
                     }

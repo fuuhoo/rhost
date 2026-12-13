@@ -59,6 +59,9 @@ pub enum FrameType {
     /// RDP 共享剪贴板时，远端复制的文件会落到本机剪贴板（稀疏占位，访达粘贴
     /// 时才去远端取字节），前端据此提示「文件已就位，可以粘贴保存」。
     DesktopClipboardFiles = 0x10,
+    /// 连接过程轨迹（payload 为 JSON：阶段列表 / 总耗时 / 失败原因）。
+    /// 连接中的每一段握手都推一次全量快照，前端画成 motty 式的连接卡片。
+    DesktopTrace = 0x11,
 }
 
 impl FrameType {
