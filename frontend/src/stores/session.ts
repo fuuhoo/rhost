@@ -1685,6 +1685,13 @@ export async function reconnectBackend(id: string) {
     // 远程桌面会话不在 SSH 会话表里，要走自己的断开命令
     if (isDesktopSession(s)) {
       await invoke('desktop_disconnect', { backendId: s.backendId }).catch(() => {})
+      // **必须清掉前端的桌面状态**：断开会销毁后端的原生渲染视图，但前端还
+      // 记着「这个会话有原生视图」。不清的话，重连后的新会话不会去挂原生
+      // 视图（isNative 为真 → 只 update 不 attach），而且画布上屏会因为
+      // isNative 而直接早退 —— 结果就是**重连后画面全黑**。
+      // （画质/缩放变更、自动重连都走这条路。）
+      backendIds.delete(id)
+      clearDesktop(id)
     } else {
       await invoke('disconnect_session', { sessionId: s.backendId }).catch(() => {})
     }

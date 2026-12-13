@@ -1276,10 +1276,13 @@ function canvasRect(id: string) {
 /**
  * 挂上或更新原生渲染视图
  *
- * Windows 上**不挂**：WebView2（DirectComposition）的合成层永远盖在同级的
- * GDI 子窗口之上，原生子视图建好了也看不见——画面会变成一块黑（前端在原生
- * 模式下不再画布兜底）。实测：原生视图上屏日志正常，屏幕仍是黑的。
- * 因此 Windows 统一走画布渲染（脏矩形上屏 + 浏览器合成器缩放）。
+ * Windows 上挂的是**独立的顶层弹窗**（owner = 主窗口），不是主窗口的子窗口：
+ * WebView2 是一条独立的 DirectComposition 合成链，兄弟窗口的 Z 序对它无效，
+ * 画面画在子窗口上照样被盖住（见后端 `view/windows.rs` 的说明）。顶层弹窗
+ * 不在那条合成链里，DWM 按普通窗口合成，owned 窗口天然排在 owner 之上。
+ *
+ * 所以 Windows 上画面**走原生视图**，前端画布只是兜底（原生视图挂不上、
+ * 或浮层让位时才用）。
  */
 async function syncNativeView(id: string) {
   if (nativeFailed.has(id)) return
@@ -1486,6 +1489,9 @@ watch(
   backendId => {
     const id = activeId.value
     if (!id || !backendId) return
+    // 换了后端会话（重连）：上一次「挂不上」的结论对新会话不成立，
+    // 清掉标记让它还能再挂一次。
+    nativeFailed.delete(id)
     void syncNativeView(id)
   },
 )

@@ -310,6 +310,10 @@ export function clearDesktop(id: string) {
   connectTraces.delete(id)
   nativeViews.delete(id)
   desktopFps.delete(id)
+  // 原生视图的「让位中」标记与上次上报的矩形：会话重连后它们都过期了。
+  // 残留的让位标记会让画布上屏继续早退（画面停在最后一帧）。
+  suspendedViews.delete(id)
+  lastNativeRects.delete(id)
 }
 
 /**
