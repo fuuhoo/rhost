@@ -1506,7 +1506,8 @@ function reconnect() {
           <li v-for="s in traceCard.stages" :key="s.key" :class="s.state">
             <span class="dt-trace-step-title">{{ s.title }}</span>
             <span class="dt-trace-step-ms">{{ fmtMs(stageMs(s, traceCard)) }}</span>
-            <span v-if="s.detail" class="dt-trace-step-detail">{{ s.detail }}</span>
+            <!-- 失败原因已经在上面的失败面板里说过了，这一行不再重复 -->
+            <span v-if="s.detail && s.state !== 'failed'" class="dt-trace-step-detail">{{ s.detail }}</span>
           </li>
         </ul>
 
