@@ -130,8 +130,6 @@ function storedToHost(s: StoredHost): Host {
     rdpScale: typeof extra.rdpScale === 'string' ? extra.rdpScale : undefined,
     rdpWidth: typeof extra.rdpWidth === 'number' ? extra.rdpWidth : undefined,
     rdpHeight: typeof extra.rdpHeight === 'number' ? extra.rdpHeight : undefined,
-    rdpFollowSize:
-      typeof extra.rdpFollowSize === 'boolean' ? extra.rdpFollowSize : undefined,
     rdpClipboard:
       typeof extra.rdpClipboard === 'boolean' ? extra.rdpClipboard : undefined,
     rdpRtt: typeof extra.rdpRtt === 'boolean' ? extra.rdpRtt : undefined,
@@ -153,7 +151,6 @@ function hostToStored(h: Host, connType: string): StoredHost {
   if (h.rdpScale !== undefined) extra.rdpScale = h.rdpScale
   if (h.rdpWidth !== undefined) extra.rdpWidth = h.rdpWidth
   if (h.rdpHeight !== undefined) extra.rdpHeight = h.rdpHeight
-  if (h.rdpFollowSize !== undefined) extra.rdpFollowSize = h.rdpFollowSize
   if (h.rdpClipboard !== undefined) extra.rdpClipboard = h.rdpClipboard
   if (h.rdpRtt !== undefined) extra.rdpRtt = h.rdpRtt
   if (h.rdpAllMonitors !== undefined) extra.rdpAllMonitors = h.rdpAllMonitors

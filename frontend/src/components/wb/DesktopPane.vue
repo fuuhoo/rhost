@@ -685,11 +685,12 @@ async function applyResolution(w?: number, h?: number) {
   const backendId = s ? backendIds.get(s.id) : undefined
   panelKind.value = null
   if (!host) return
-  // 固定尺寸与「跟随窗口」互斥：选固定尺寸就取消跟随，跟随窗口就清掉固定尺寸
+  // 固定尺寸与「跟随窗口」互斥：选固定尺寸就写死尺寸，跟随窗口就清掉固定尺寸
+  // （判定只看有没有尺寸：都填 = 固定，都没填 = 跟随）
   const follow = w === undefined && h === undefined
   await updateHost(
     host.id,
-    { rdpWidth: w, rdpHeight: h, rdpFollowSize: follow },
+    { rdpWidth: w, rdpHeight: h },
     host.connType,
   )
   if (follow) {
@@ -992,8 +993,6 @@ function requestFollowSize() {
   if (!host || host.connType !== 'rdp') return
   // 固定分辨率优先：用户明确指定了尺寸就不动它
   if (host.rdpWidth && host.rdpHeight) return
-  // 显式选了「固定」也不跟随
-  if (host.rdpFollowSize === false) return
   const backendId = backendIds.get(id)
   if (!backendId) return
   // 远端尺寸还没报上来（第一帧之前）先不动：这时画布还没按远端尺寸排版，

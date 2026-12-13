@@ -188,7 +188,7 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
           v.rdpColorDepth ? `${v.rdpColorDepth} 位色` : '32 位色',
           v.rdpLossy === 'balanced' ? '均衡画质' : '高清',
           v.rdpScale === 'match' ? '匹配显示器' : '100%',
-          v.rdpFollowSize === 'on' ? '分辨率跟随' : '固定分辨率',
+          v.rdpFixedSize === 'on' ? '分辨率跟随' : '分辨率固定 1280×800',
         ].join(' · '),
         fields: [
           { label: '颜色深度', name: 'rdpColorDepth', span: 1, type: 'segmented', value: '32',
@@ -209,12 +209,12 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
               { v: 'match', t: '匹配显示器' },
             ],
             hint: '匹配显示器：按本机缩放渲染，Retina 上文字最清晰' },
-          { label: '远端分辨率', name: 'rdpFollowSize', span: 1, type: 'segmented', value: 'on',
+          { label: '远端分辨率', name: 'rdpFixedSize', span: 1, type: 'segmented', value: 'on',
             options: [
               { v: 'off', t: '固定' },
               { v: 'on', t: '跟随窗口' },
             ],
-            hint: '跟随窗口（默认）：远端按面板大小渲染，画面 1:1 不缩放，最快最清晰' },
+            hint: '跟随窗口（默认）：远端按画面区大小渲染，1:1 不缩放，最快最清晰；固定则写死 1280×800（可在工具条「分辨率」里改）' },
         ],
       },
       {
@@ -746,11 +746,12 @@ async function openNewConn() {
     if (route) d.jumpHost = route.jumpId
     d.connectTimeout = String(h.connectTimeout ?? 30)
     d.testTimeout = String(h.testTimeout ?? 30)
-    // RDP 画质与缩放回填（缺省：32 位色、高清、100%、固定分辨率）
+    // RDP 画质与缩放回填（缺省：32 位色、高清、100%、分辨率跟随）
     d.rdpColorDepth = String(h.rdpColorDepth ?? 32)
     d.rdpLossy = h.rdpLossy ? 'balanced' : 'sharp'
     d.rdpScale = h.rdpScale ?? '100'
-    d.rdpFollowSize = h.rdpFollowSize === false ? 'off' : 'on'
+    // 固定与否只看有没有写死尺寸（rdpWidth/rdpHeight）
+    d.rdpFixedSize = h.rdpWidth && h.rdpHeight ? 'off' : 'on'
     d.rdpClipboard = h.rdpClipboard ? 'on' : 'off'
     d.rdpRtt = h.rdpRtt ? 'on' : 'off'
     d.rdpAllMonitors = h.rdpAllMonitors ? 'on' : 'off'
@@ -1538,7 +1539,11 @@ async function save() {
       rdpColorDepth: isDesktopType ? parseInt(v.rdpColorDepth, 10) || 32 : undefined,
       rdpLossy: isDesktopType ? v.rdpLossy === 'balanced' : undefined,
       rdpScale: isDesktopType ? v.rdpScale || '100' : undefined,
-      rdpFollowSize: isDesktopType ? v.rdpFollowSize === 'on' : undefined,
+      // 远端分辨率：写死了尺寸才算「固定」，否则（默认）跟随画面区。
+      // 早先这里是 rdpFollowSize 布尔位，「固定」却不带尺寸，远端被钉在
+      // 1280×800——实测那是服务端发得最慢的一档（缩放开销全在服务端）。
+      rdpWidth: isDesktopType && v.rdpFixedSize !== 'on' ? 1280 : undefined,
+      rdpHeight: isDesktopType && v.rdpFixedSize !== 'on' ? 800 : undefined,
       rdpClipboard: isDesktopType ? v.rdpClipboard === 'on' : undefined,
       rdpRtt: isDesktopType ? v.rdpRtt === 'on' : undefined,
       rdpAllMonitors: isDesktopType ? v.rdpAllMonitors === 'on' : undefined,
@@ -1585,7 +1590,11 @@ async function save() {
       rdpColorDepth: isDesktopType ? parseInt(v.rdpColorDepth, 10) || 32 : undefined,
       rdpLossy: isDesktopType ? v.rdpLossy === 'balanced' : undefined,
       rdpScale: isDesktopType ? v.rdpScale || '100' : undefined,
-      rdpFollowSize: isDesktopType ? v.rdpFollowSize === 'on' : undefined,
+      // 远端分辨率：写死了尺寸才算「固定」，否则（默认）跟随画面区。
+      // 早先这里是 rdpFollowSize 布尔位，「固定」却不带尺寸，远端被钉在
+      // 1280×800——实测那是服务端发得最慢的一档（缩放开销全在服务端）。
+      rdpWidth: isDesktopType && v.rdpFixedSize !== 'on' ? 1280 : undefined,
+      rdpHeight: isDesktopType && v.rdpFixedSize !== 'on' ? 800 : undefined,
       rdpClipboard: isDesktopType ? v.rdpClipboard === 'on' : undefined,
       rdpRtt: isDesktopType ? v.rdpRtt === 'on' : undefined,
       rdpAllMonitors: isDesktopType ? v.rdpAllMonitors === 'on' : undefined,

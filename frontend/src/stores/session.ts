@@ -1304,14 +1304,7 @@ async function connectDesktopBackend(s: Session) {
     // - **画面更清晰**：1:1 不用插值，文字不虚。
     //
     // 带宽确实多一点（局域网无压力）；要省带宽就在主机的「分辨率」里定固定尺寸。
-    //
-    // 用户在连接弹窗里显式选了「固定」但没定具体尺寸 → 仍按固定档走（1280×800）；
-    // 没选过的（默认）→ 跟随窗口。
-    const desktopSize =
-      fixed ??
-      (s.host.rdpFollowSize === false
-        ? { width: 1280, height: 800 }
-        : await currentWindowPixels())
+    const desktopSize = fixed ?? (await currentWindowPixels())
     const res = await invoke<{ backendId: string; protocol: string; encrypted: boolean; name: string }>(
       'connect_desktop',
       {
