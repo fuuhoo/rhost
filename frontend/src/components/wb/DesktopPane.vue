@@ -49,8 +49,6 @@ const paintStats = new Map<string, { frames: number; rects: number; ms: number; 
 const wrapEl = ref<HTMLElement | null>(null)
 /** 画面区（.dt-stage）：尺寸变化才是原生视图要跟着动的信号 */
 const stageEl = ref<HTMLElement | null>(null)
-/** 工具条面板容器（.dt-panel-host）：高度 = 面板占掉的那一行 */
-const panelEl = ref<HTMLElement | null>(null)
 let resizeObs: ResizeObserver | null = null
 
 /* ---- 悬浮工具条（HUD）---- */
@@ -301,10 +299,9 @@ const HUD_BAND_FALLBACK = 30
  * 高度要扣掉顶部让给悬浮工具条的那一条（HUD 带）——画面从这条带下方开始，
  * 跟 `computeViewMap` 用的是同一把尺，两边才对得上。
  *
- * **工具条面板占掉的那一行要加回去**：面板展开时画面区被压矮，
- * 若按压矮后的高度去请求远端分辨率，开合一次面板就等于改一次远端分辨率；
- * 服务端不支持显示控制通道时还得重连，画面闪断一下。加回去之后，
- * 跟随目标与「面板没开时」一致，开合面板不再触发任何远端改动。
+ * 工具条面板不参与这个算式：面板落在 HUD 带里（`position: absolute`），
+ * 开合它改的是「工具条那一行里放了什么」，画面区尺寸一点不变，所以
+ * 跟随目标也不变——开合面板不会改远端分辨率，更不会触发重连。
  */
 function stagePixels(): { width: number; height: number } | null {
   const stage = stageEl.value
@@ -314,10 +311,9 @@ function stagePixels(): { width: number; height: number } | null {
   if (r.width <= 0 || r.height <= 0) return null
   const dpr = viewDpr()
   const band = hudH.value > 0 ? hudH.value : HUD_BAND_FALLBACK
-  const panelH = panelEl.value?.offsetHeight ?? 0
   return {
     width: Math.round(r.width * dpr),
-    height: Math.round(Math.max(1, r.height + panelH - band) * dpr),
+    height: Math.round(Math.max(1, r.height - band) * dpr),
   }
 }
 
@@ -1568,14 +1564,12 @@ function reconnect() {
     :class="{ 'has-sessions': desktopSessions.length > 0 }"
   >
     <!-- 工具条面板：标签页条 / 画质 / 分辨率。
-         摆在画面区上方（画面矩形之外），原生视图盖不住、也点得到。
-         面板展开时画面区让出这一行，画面跟着缩一次。
+         落在**工具条那一行**里（同一个 30px 带，绝对定位），原生视图盖不住、
+         也点得到；开合它不改画面区尺寸，所以桌面画面一像素都不动。
 
-         外层再包一个 .dt-panel-host：它的高度就是面板占掉的那一行，
-         跟随远端分辨率时要把这行**加回去**（见 stagePixels）——
-         否则开合面板就等于改远端分辨率，服务端不支持显示控制时
-         还得重连一次，画面闪断一下。 -->
-    <div ref="panelEl" class="dt-panel-host" :class="{ open: !!panelKind }">
+         代价是展开时盖住了工具条本身：每个面板末尾都有自己的 × 收起
+         （标签页面板用它自己的收起按钮），不用回头去点工具条上的按钮。 -->
+    <div class="dt-panel-host" :class="{ open: !!panelKind }">
       <DesktopTabStrip v-if="activeId && panelRender === 'tabs'" @close="panelKind = null" />
       <div v-else-if="activeId && panelRender === 'quality'" class="dt-panel">
         <span class="dt-chip-label">色深（改后需重连）</span>
@@ -1587,6 +1581,8 @@ function reconnect() {
         <span class="dt-chip-sep"></span>
         <span class="dt-chip-label">远端界面缩放（改后需重连）</span>
         <button v-for="sc in SCALE_LEVELS" :key="sc" class="dt-chip" :class="{ on: qualityState.scale === String(sc) }" @click="applyQuality({ rdpScale: String(sc) })">{{ sc }}%</button>
+        <span class="dt-chip-sep"></span>
+        <button class="dt-chip dt-chip-x" title="收起画质面板" @click="panelKind = null">×</button>
       </div>
       <div v-else-if="activeId && panelRender === 'resolution'" class="dt-panel">
         <span class="dt-chip-label">远端分辨率</span>
@@ -1606,6 +1602,8 @@ function reconnect() {
         >
           {{ w }}×{{ h }}
         </button>
+        <span class="dt-chip-sep"></span>
+        <button class="dt-chip dt-chip-x" title="收起分辨率面板" @click="panelKind = null">×</button>
       </div>
     </div>
 
@@ -1890,20 +1888,23 @@ function reconnect() {
   -webkit-user-select: none;
 }
 
-/* 工具条面板的容器：高度就是面板占掉的那一行。
-   跟随远端分辨率时要把这行**加回去**（见 stagePixels）——
-   否则开合面板就等于改远端分辨率，服务端不支持显示控制通道时
-   还得重连一次，画面闪断一下。
+/* 工具条面板的容器：**落在工具条那一行里**（同一个 30px 带），不占画面区空间。
+   面板高度（30px）与 HUD 带高度（30px）相等，所以开合面板时画面区尺寸
+   一像素都不变——桌面画面也就不动。
 
-   展开用高度过渡（而不是瞬间出现）：面板是画面区的兄弟节点，
-   它长出来的时候画面区跟着让位，画面是「缩着让开」的，
-   一帧一帧地缩，比啪一下跳过去顺眼得多（对标 macOS 的展开手感）。
+   与「把面板摆在画面区上方、让画面区让出这一行」相比：
+   - 好：画面不动、不缩放，也不触发跟随请求（远端分辨率一次都不改）；
+   - 代价：面板展开时盖住工具条本身，所以每个面板都要有自己的关闭入口
+     （画质 / 分辨率面板末尾那个 ×，标签页面板用自己的收起按钮）。
 
-   max-height 而不是 height：面板内容高度是 30px（两处都是），
-   用 max-height 过渡就不用把高度写死两份；过渡值超过 30px 时
-   实际高度就停在内容高度上。 */
+   展开用高度过渡：面板从 0 长到 30px，在工具条那一行里「展开」，
+   画面完全不受影响。 */
 .dt-panel-host {
-  flex: 0 0 auto;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 5;
   max-height: 0;
   overflow: hidden;
   transition: max-height 0.22s cubic-bezier(0.32, 0.72, 0, 1);
@@ -1980,6 +1981,16 @@ function reconnect() {
   height: 14px;
   margin: 0 2px;
   background: rgba(255, 255, 255, 0.14);
+}
+
+/* 面板自己的收起按钮：面板盖住了工具条，回头点工具条上的按钮点不到，
+   所以在行的最右端留一个 ×（`margin-left: auto` 把它推到行尾）。 */
+.dt-chip-x {
+  margin-left: auto;
+  padding: 0 8px;
+  font-size: 14px;
+  line-height: 1;
+  color: #9aa4b2;
 }
 
 .dt-proto {
