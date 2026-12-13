@@ -6,7 +6,7 @@ import TerminalPane from '../components/wb/TerminalPane.vue'
 import DesktopPane from '../components/wb/DesktopPane.vue'
 import DockPanel from '../components/wb/DockPanel.vue'
 import QuickConnectModal from '../components/wb/QuickConnectModal.vue'
-import { activeSession, desktopWindowFullscreen, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
+import { activeSession, hideChromeWhenFullscreen, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
 
 /** 活动会话是远程桌面（VNC / RDP）时切换到画布渲染器 */
 const activeIsDesktop = computed(() => {
@@ -23,8 +23,9 @@ const activeIsDesktop = computed(() => {
 
       <main class="workspace" :class="{ 'sftp-fill': sftpFillActive }">
         <!-- 标签栏常驻：远程桌面会话与终端会话同处这条栏，多标签随时切；
-             整个窗口全屏时隐藏（画面占满整屏，退路用 F11 与悬浮工具条） -->
-        <WbTabs v-show="!desktopWindowFullscreen" />
+             仅远程桌面会话窗口全屏时隐藏（画面占满整屏，退路用 F11 与悬浮工具条）。
+             SSH 等终端会话全屏时保留——它没有悬浮工具条，藏掉就切不了标签也关不掉会话。 -->
+        <WbTabs v-show="!hideChromeWhenFullscreen" />
 
         <!-- sftp:// 外部连接无 PTY：终端让位，由底部面板（SFTP）占满工作区 -->
         <TerminalPane v-show="!sftpFillActive && !activeIsDesktop" />

@@ -16,7 +16,7 @@ import { installGlobalShortcuts } from './lib/shortcuts'
 import { installPageCopy } from './lib/pageCopy'
 import { startExternalLinks } from './lib/externalLinks'
 import { startToolboxSessionBroadcast } from './lib/toolboxWindowSync'
-import { appView, desktopWindowFullscreen, initFullscreenWatcher, rightPanelMaximized, rightPanelVisible } from './stores/session'
+import { appView, hideChromeWhenFullscreen, initFullscreenWatcher, rightPanelMaximized, rightPanelVisible } from './stores/session'
 import { loadHosts, showNewConn } from './stores/hosts'
 import { loadJumpRoutes } from './stores/jumps'
 import { savedSettings, showSettings } from './stores/settings'
@@ -130,8 +130,9 @@ onMounted(async () => {
 <template>
   <div class="app" :class="[platformClass, { 'is-fullscreen': isFullscreen }]">
     <TitleBar v-if="appView === 'home'" />
-    <!-- 工作台标题栏：整个窗口全屏时也一起隐藏（画面占满整屏，只剩远端桌面） -->
-    <WbTitleBar v-else v-show="!desktopWindowFullscreen" />
+    <!-- 工作台标题栏：远程桌面会话全屏时一起隐藏（画面占满整屏，只剩远端桌面）。
+         SSH 等终端会话全屏时保留——它没有悬浮工具条，藏掉标题栏就够不到工具箱了。 -->
+    <WbTitleBar v-else v-show="!hideChromeWhenFullscreen" />
     <div class="app-body" :class="{ 'rp-maximized': rightPanelVisible && rightPanelMaximized }">
       <HomeView v-show="appView === 'home'" />
       <Workbench v-if="workbenchMounted" v-show="appView === 'workbench'" />

@@ -297,6 +297,22 @@ export function closeDock() {
  */
 export const desktopWindowFullscreen = ref(false)
 
+/**
+ * 全屏时是否该隐藏标题栏与标签栏。
+ *
+ * 只有**活动会话是远程桌面**时才隐藏：桌面会话全屏是为了让画面占满整屏，
+ * 它有悬浮工具条和 F11 两条退路。而 SSH 等终端会话没有那个悬浮工具条，
+ * F11 的处理也只在 DesktopPane 里——一旦把标题栏藏掉，用户在终端会话全屏后
+ * 就再也够不到工具箱（Docker / 防火墙 / 端口 / 网络…），只剩一条走不通的退路。
+ *
+ * 窗口全屏本身与会话类型无关（macOS 的绿绿灯、系统手势都能进），所以这个
+ * 判定必须看活动会话，不能只看窗口状态。
+ */
+export const hideChromeWhenFullscreen = computed(() => {
+  const s = activeSession.value
+  return desktopWindowFullscreen.value && !!s && isDesktopSession(s)
+})
+
 /** 切换系统全屏（原生窗口全屏） */
 export async function setDesktopWindowFullscreen(on: boolean) {
   if (desktopWindowFullscreen.value === on) return
