@@ -19,7 +19,7 @@ import {
 } from '../../stores/desktop'
 import {
   activeSession, activeSessionId, appView, attachDesktopSession, closeSession,
-  desktopWindowFullscreen, reconnectBackend, sessions, setDesktopWindowFullscreen,
+  desktopWindowFullscreen, reconnectBackend, rehostSession, sessions, setDesktopWindowFullscreen,
 } from '../../stores/session'
 import { toast } from '../../composables/useToast'
 import { report } from '../../stores/applog'
@@ -747,11 +747,22 @@ async function pushClipboard() {
 /** 远端 DPI 缩放档位：对标 motty 的 scaleLevels */
 const SCALE_LEVELS = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
 
-/** 常用远端分辨率（display control 通道即时切换） */
+/**
+ * 常用远端分辨率（display control 通道即时切换）
+ *
+ * 这里写的是**名义**分辨率；实际下发给远端时会按 H.264 宏块（16×16）对齐
+ * （1440×900 → 1440×896、1920×1080 → 1920×1072），所以按钮的选中态要拿
+ * 对齐后的值比对，否则选了之后按钮不会亮。
+ */
 const RESOLUTIONS: [number, number][] = [
   [1024, 768], [1280, 720], [1280, 800], [1440, 900],
   [1600, 900], [1920, 1080], [2560, 1440],
 ]
+
+/** 名义分辨率 → 实际下发给远端的尺寸（按宏块对齐，与后端同一口径） */
+function alignedResolution(w: number, h: number): [number, number] {
+  return [alignMacroblock(w, 640, 7680), alignMacroblock(h, 480, 4320)]
+}
 
 /** 当前会话是不是 RDP（VNC 没有 Ctrl+Alt+Del，也没有分辨率通道） */
 const isRdp = computed(() => activeSession.value?.host.connType === 'rdp')
@@ -839,7 +850,11 @@ async function applyQuality(patch: Partial<Host>) {
   const host = s?.host
   if (!s || !host) return
   panelKind.value = null
-  await updateHost(host.id, patch, host.connType)
+  const updated = await updateHost(host.id, patch, host.connType)
+  // updateHost 会**换掉** hosts 里的主机对象，会话还指着旧对象：
+  // 不把会话指回来，重连时用的就是旧参数（画质改了不生效），
+  // 工具条上的档位也不会跟着亮。
+  if (updated) rehostSession(host.id, updated)
   await reconnectBackend(s.id)
   toast('画质已更新，正在重连', 'ok', 1500)
 }
@@ -858,11 +873,13 @@ async function applyResolution(w?: number, h?: number) {
   // 连接后远端是 1440×896、这里显示的却是 1440×900，对不上。
   const aw = follow || !w ? undefined : alignMacroblock(w, 640, 7680)
   const ah = follow || !h ? undefined : alignMacroblock(h, 480, 4320)
-  await updateHost(
+  const updated = await updateHost(
     host.id,
     { rdpWidth: aw, rdpHeight: ah },
     host.connType,
   )
+  // 会话还指着旧的主机对象，不换回来工具条上的档位不会亮、重连也会用旧尺寸
+  if (updated) rehostSession(host.id, updated)
   if (follow) {
     // 切到「跟随画面区」：立刻让远端改成当前画面区的大小（display control 即时生效）
     requestFollowSize()
@@ -872,7 +889,16 @@ async function applyResolution(w?: number, h?: number) {
   if (!backendId || !aw || !ah) return
   try {
     await invoke('desktop_resize', { backendId, width: aw, height: ah, scaleFactor: 100 })
-    toast(`远端分辨率已改为 ${aw}×${ah}`, 'ok', 1800)
+    // 对齐过的尺寸与按钮上的名义尺寸可能不同（如 1920×1080 → 1920×1072），
+    // 说清楚，免得看着像按钮没生效
+    const same = aw === w && ah === h
+    toast(
+      same
+        ? `远端分辨率已改为 ${aw}×${ah}`
+        : `远端分辨率已改为 ${aw}×${ah}（按 16 像素对齐）`,
+      'ok',
+      1800,
+    )
   } catch {
     toast('服务端不支持改分辨率', 'err', 2000)
   }
@@ -1471,7 +1497,19 @@ function reconnect() {
       <!-- 跟随画面区 = 按画面区的实际物理像素请求远端尺寸（默认档位）；
            其余为固定尺寸（固定时远端按该尺寸渲染，客户端缩放显示） -->
       <button class="dt-chip" :class="{ on: resolutionState.follow }" @click="applyResolution(undefined, undefined)">跟随画面区</button>
-      <button v-for="[w, h] in RESOLUTIONS" :key="w + 'x' + h" class="dt-chip" :class="{ on: !resolutionState.follow && resolutionState.width === w && resolutionState.height === h }" @click="applyResolution(w, h)">{{ w }}×{{ h }}</button>
+      <button
+        v-for="[w, h] in RESOLUTIONS"
+        :key="w + 'x' + h"
+        class="dt-chip"
+        :class="{
+          on: !resolutionState.follow
+            && resolutionState.width === alignedResolution(w, h)[0]
+            && resolutionState.height === alignedResolution(w, h)[1],
+        }"
+        @click="applyResolution(w, h)"
+      >
+        {{ w }}×{{ h }}
+      </button>
     </div>
 
     <!-- 画面区：悬浮工具条（顶部）与画面。
