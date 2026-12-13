@@ -49,6 +49,8 @@ const paintStats = new Map<string, { frames: number; rects: number; ms: number; 
 const wrapEl = ref<HTMLElement | null>(null)
 /** 画面区（.dt-stage）：尺寸变化才是原生视图要跟着动的信号 */
 const stageEl = ref<HTMLElement | null>(null)
+/** 工具条面板容器（.dt-panel-host）：高度 = 面板占掉的那一行 */
+const panelEl = ref<HTMLElement | null>(null)
 let resizeObs: ResizeObserver | null = null
 
 /* ---- 悬浮工具条（HUD）---- */
@@ -298,6 +300,11 @@ const HUD_BAND_FALLBACK = 30
  * 远端分辨率按它请求：远端 == 画面区物理像素 → 客户端 1:1 直贴。
  * 高度要扣掉顶部让给悬浮工具条的那一条（HUD 带）——画面从这条带下方开始，
  * 跟 `computeViewMap` 用的是同一把尺，两边才对得上。
+ *
+ * **工具条面板占掉的那一行要加回去**：面板展开时画面区被压矮，
+ * 若按压矮后的高度去请求远端分辨率，开合一次面板就等于改一次远端分辨率；
+ * 服务端不支持显示控制通道时还得重连，画面闪断一下。加回去之后，
+ * 跟随目标与「面板没开时」一致，开合面板不再触发任何远端改动。
  */
 function stagePixels(): { width: number; height: number } | null {
   const stage = stageEl.value
@@ -307,9 +314,10 @@ function stagePixels(): { width: number; height: number } | null {
   if (r.width <= 0 || r.height <= 0) return null
   const dpr = viewDpr()
   const band = hudH.value > 0 ? hudH.value : HUD_BAND_FALLBACK
+  const panelH = panelEl.value?.offsetHeight ?? 0
   return {
     width: Math.round(r.width * dpr),
-    height: Math.round(Math.max(1, r.height - band) * dpr),
+    height: Math.round(Math.max(1, r.height + panelH - band) * dpr),
   }
 }
 
@@ -1479,37 +1487,44 @@ function reconnect() {
   >
     <!-- 工具条面板：标签页条 / 画质 / 分辨率。
          摆在画面区上方（画面矩形之外），原生视图盖不住、也点得到。
-         面板展开时画面区让出这一行，画面跟着缩一次。 -->
-    <DesktopTabStrip v-if="activeId && panelKind === 'tabs'" @close="panelKind = null" />
-    <div v-else-if="activeId && panelKind === 'quality'" class="dt-panel">
-      <span class="dt-chip-label">色深（改后需重连）</span>
-      <button v-for="d in [16, 24, 32]" :key="d" class="dt-chip" :class="{ on: qualityState.depth === d }" @click="applyQuality({ rdpColorDepth: d })">{{ d }} 位</button>
-      <span class="dt-chip-sep"></span>
-      <span class="dt-chip-label">压缩（改后需重连）</span>
-      <button class="dt-chip" :class="{ on: !qualityState.lossy }" @click="applyQuality({ rdpLossy: false })">高清(无损)</button>
-      <button class="dt-chip" :class="{ on: qualityState.lossy }" @click="applyQuality({ rdpLossy: true })">均衡(有损)</button>
-      <span class="dt-chip-sep"></span>
-      <span class="dt-chip-label">远端界面缩放（改后需重连）</span>
-      <button v-for="sc in SCALE_LEVELS" :key="sc" class="dt-chip" :class="{ on: qualityState.scale === String(sc) }" @click="applyQuality({ rdpScale: String(sc) })">{{ sc }}%</button>
-    </div>
-    <div v-else-if="activeId && panelKind === 'resolution'" class="dt-panel">
-      <span class="dt-chip-label">远端分辨率</span>
-      <!-- 跟随画面区 = 按画面区的实际物理像素请求远端尺寸（默认档位）；
-           其余为固定尺寸（固定时远端按该尺寸渲染，客户端缩放显示） -->
-      <button class="dt-chip" :class="{ on: resolutionState.follow }" @click="applyResolution(undefined, undefined)">跟随画面区</button>
-      <button
-        v-for="[w, h] in RESOLUTIONS"
-        :key="w + 'x' + h"
-        class="dt-chip"
-        :class="{
-          on: !resolutionState.follow
-            && resolutionState.width === alignedResolution(w, h)[0]
-            && resolutionState.height === alignedResolution(w, h)[1],
-        }"
-        @click="applyResolution(w, h)"
-      >
-        {{ w }}×{{ h }}
-      </button>
+         面板展开时画面区让出这一行，画面跟着缩一次。
+
+         外层再包一个 .dt-panel-host：它的高度就是面板占掉的那一行，
+         跟随远端分辨率时要把这行**加回去**（见 stagePixels）——
+         否则开合面板就等于改远端分辨率，服务端不支持显示控制时
+         还得重连一次，画面闪断一下。 -->
+    <div ref="panelEl" class="dt-panel-host">
+      <DesktopTabStrip v-if="activeId && panelKind === 'tabs'" @close="panelKind = null" />
+      <div v-else-if="activeId && panelKind === 'quality'" class="dt-panel">
+        <span class="dt-chip-label">色深（改后需重连）</span>
+        <button v-for="d in [16, 24, 32]" :key="d" class="dt-chip" :class="{ on: qualityState.depth === d }" @click="applyQuality({ rdpColorDepth: d })">{{ d }} 位</button>
+        <span class="dt-chip-sep"></span>
+        <span class="dt-chip-label">压缩（改后需重连）</span>
+        <button class="dt-chip" :class="{ on: !qualityState.lossy }" @click="applyQuality({ rdpLossy: false })">高清(无损)</button>
+        <button class="dt-chip" :class="{ on: qualityState.lossy }" @click="applyQuality({ rdpLossy: true })">均衡(有损)</button>
+        <span class="dt-chip-sep"></span>
+        <span class="dt-chip-label">远端界面缩放（改后需重连）</span>
+        <button v-for="sc in SCALE_LEVELS" :key="sc" class="dt-chip" :class="{ on: qualityState.scale === String(sc) }" @click="applyQuality({ rdpScale: String(sc) })">{{ sc }}%</button>
+      </div>
+      <div v-else-if="activeId && panelKind === 'resolution'" class="dt-panel">
+        <span class="dt-chip-label">远端分辨率</span>
+        <!-- 跟随画面区 = 按画面区的实际物理像素请求远端尺寸（默认档位）；
+             其余为固定尺寸（固定时远端按该尺寸渲染，客户端缩放显示） -->
+        <button class="dt-chip" :class="{ on: resolutionState.follow }" @click="applyResolution(undefined, undefined)">跟随画面区</button>
+        <button
+          v-for="[w, h] in RESOLUTIONS"
+          :key="w + 'x' + h"
+          class="dt-chip"
+          :class="{
+            on: !resolutionState.follow
+              && resolutionState.width === alignedResolution(w, h)[0]
+              && resolutionState.height === alignedResolution(w, h)[1],
+          }"
+          @click="applyResolution(w, h)"
+        >
+          {{ w }}×{{ h }}
+        </button>
+      </div>
     </div>
 
     <!-- 画面区：悬浮工具条（顶部）与画面。
@@ -1788,6 +1803,16 @@ function reconnect() {
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* 工具条面板的容器：高度就是面板占掉的那一行。
+   跟随远端分辨率时要把这行**加回去**（见 stagePixels）——
+   否则开合面板就等于改远端分辨率，服务端不支持显示控制通道时
+   还得重连一次，画面闪断一下。
+   overflow:hidden 是留给面板展开动画用的（高度过渡时别让内容溢出来）。 */
+.dt-panel-host {
+  flex: 0 0 auto;
+  overflow: hidden;
 }
 
 /* 工具条面板（画质 / 分辨率）：与标签条同一机制，落在画面矩形之外 */
