@@ -170,10 +170,14 @@ const activeTrace = computed<ConnectTrace | null>(() =>
  *
  * 只在「正在连」与「连失败」时出现：连上了卡片就没意义（画面已经在那儿），
  * 连过之后又断开的会话走原来的「会话已断开」浮层。
+ *
+ * 会话已经 online 时一律不显示：万一远端一直没送首帧（轨迹停在「首帧画面」），
+ * 卡片也不能一直盖着画面。
  */
 const traceCard = computed<ConnectTrace | null>(() => {
   const t = activeTrace.value
   if (!t) return null
+  if (activeSession.value?.state === 'online') return null
   return t.state === 'running' || t.state === 'failed' ? t : null
 })
 
