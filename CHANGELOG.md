@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.19.0] - 2026-12-14
+
+### Added
+
+- **New "Disk IO" tab in the monitor panel**: shows the whole machine's read/write rate and lists the rate of each **systemd service / container**, with sortable columns for service / read / write / total (total descending by default), so it is easy to see who is writing to disk. The data comes from cgroup v2's `io.stat`: readable by ordinary users, no sudo, nothing written on the remote host, and it covers services running as root (nginx, postgres) — `/proc/<pid>/io` denies reading other users' processes, so per-process aggregation would show a wall of zeros. The machine-wide rate only sums whole physical disks and excludes partitions and loop/ram/dm/md, so the same I/O is not counted twice as "disk + partition"
+- **The Disk IO tab has an expand button**: it opens a popup with the full service table (not limited to the 12-row sidebar list), with explicit rate units (B/s, KB/s, MB/s, GB/s) instead of the sidebar's compact notation. The full list is only delivered while the popup is open, so the normal frame size is unaffected
+- **cgroup v1 hosts such as CentOS 7 can also be monitored per service**: the v1 blkio controller records per-service read/write bytes just as well; when blkio is unreadable or all its counters are zero, it automatically falls back to process-level statistics (mapping services via `/proc/<pid>/cgroup`, taking physical IO from `read_bytes`/`write_bytes`). The UI marks this as "process-level" and states that it only covers processes visible to the current user
+
+### Fixed
+
+- **"This host does not support per-service statistics" is no longer a vague message**: the ability check used "does the `system.slice` directory exist", which lumped three very different situations together — containers (where cgroup namespace isolation hides that directory), non-systemd distributions (which never had it), and cgroup v2 hosts where the io controller was not delegated (a collection failure, not an unsupported host). The cgroup version is now determined from `cgroup.controllers`, and the three kinds of degradation are reported distinctly
+- **The native picture area restores the remote pointer shape and no longer leaves a stale cursor**: after entering the desktop page the mouse took a while to behave — moving from the toolbar's hand button into the picture area kept the hand shape. The picture popup's window class had a null cursor and its window procedure never answered `WM_SETCURSOR`, so nothing set the shape while the pointer was over the picture and the system kept the previous window's shape; the remote pointer bitmap was also only fed to the canvas CSS, which the native mode covers entirely, so the crosshair, hand and resize arrows never showed up. The window procedure now takes over the cursor, and the remote pointer shape is delivered to the native view separately (dispatched by the remote kind, scaled with the picture, rebuilt only when the scale changes by more than 0.1%)
+
 ## [2.18.1] - 2026-12-14
 
 ### Fixed
