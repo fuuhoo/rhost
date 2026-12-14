@@ -910,6 +910,21 @@ pub async fn metrics_io_on(
         .map_err(|e| e.to_string())
 }
 
+/// 磁盘 IO 弹窗订阅开关：打开时 0x06 帧的 io.all 才带全量服务列表；
+/// 关闭/弹窗卸载时置 false，回到只推截断榜单
+#[tauri::command]
+pub async fn metrics_io_full(
+    session_id: &str,
+    on: bool,
+    manager: State<'_, SessionManager>,
+) -> Result<(), String> {
+    slow_span!("metrics_io_full");
+    manager
+        .set_metrics_io_full(session_id, on)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// 测试连接返回：成功时附带 TCP→认证全链路耗时
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -62,6 +62,8 @@ pub(crate) struct CollectorHandle {
     last_heartbeat: Arc<StdMutex<Instant>>,
     /// 进程弹窗订阅开关：打开才随帧附全量进程，关闭即回到 Top 榜
     procs_full: Arc<AtomicBool>,
+    /// 磁盘 IO 弹窗订阅开关：打开才随帧附全量服务，关闭即回到截断榜单
+    io_full: Arc<AtomicBool>,
     /// 会话标签（stop 日志事件用）
     sid: String,
 }
@@ -75,6 +77,11 @@ impl CollectorHandle {
     /// 进程弹窗打开/关闭：切换是否随帧附全量进程列表
     pub(crate) fn set_procs_full(&self, on: bool) {
         self.procs_full.store(on, Ordering::Relaxed);
+    }
+
+    /// 磁盘 IO 弹窗打开/关闭：切换是否随帧附全量服务列表
+    pub(crate) fn set_io_full(&self, on: bool) {
+        self.io_full.store(on, Ordering::Relaxed);
     }
 
     /// 主动停止采集（重复 start 时先停旧任务，或前端显式 stop）
@@ -115,6 +122,9 @@ pub(crate) fn spawn(
     let cancel = root.child_token();
     let last_heartbeat = Arc::new(StdMutex::new(Instant::now()));
     let procs_full = Arc::new(AtomicBool::new(false));
+    // collector 会随面板折叠重启，新 handle 必须继承会话上已开的订阅状态，
+    // 否则弹窗开着、collector 一重启就退化成截断榜单
+    let io_full = Arc::new(AtomicBool::new(session.io_full()));
     tokio::spawn(run(
         session,
         interval,
@@ -123,11 +133,13 @@ pub(crate) fn spawn(
         last_heartbeat.clone(),
         iface,
         procs_full.clone(),
+        io_full.clone(),
     ));
     CollectorHandle {
         cancel,
         last_heartbeat,
         procs_full,
+        io_full,
         sid,
     }
 }
@@ -141,6 +153,7 @@ async fn run(
     last_heartbeat: Arc<StdMutex<Instant>>,
     iface: Option<String>,
     procs_full: Arc<AtomicBool>,
+    io_full: Arc<AtomicBool>,
 ) {
     // 启动错峰 0~300ms：多个会话同时连接时避免 exec 通道齐步走
     let jitter_ms = SystemTime::now()
@@ -457,6 +470,7 @@ async fn run(
                         prev_io.as_ref(),
                         sampled_at,
                         &docker_names,
+                        io_full.load(Ordering::Relaxed),
                     );
                     prev_io = Some((sampled_at, cur_io));
                     io_cache = Some(payload_io);

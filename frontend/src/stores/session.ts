@@ -559,8 +559,10 @@ export interface IoMetricsData {
   read_rate: number
   /** 整机写速率 bytes/s */
   write_rate: number
-  /** 服务榜（后端按合计降序截断到 12 条） */
+  /** 服务榜（后端按合计降序截断到 12 条）；全量模式下为空 */
   services: IoServiceData[]
+  /** 全量服务列表；仅磁盘 IO 弹窗订阅期间下发 */
+  all?: IoServiceData[]
   /** 主机能否按服务统计（需 cgroup v2 + system.slice）；false 时只显示整机速率 */
   services_supported: boolean
 }
@@ -2206,4 +2208,13 @@ export function metricsProcsFull(backendId: string, on: boolean) {
 export function metricsIoOn(backendId: string, on: boolean) {
   if (!isTauri) return
   void invoke('metrics_io_on', { sessionId: backendId, on }).catch(() => {})
+}
+
+/**
+ * 磁盘 IO 弹窗订阅开关：打开后 0x06 帧的 io.all 才带全量服务列表，
+ * 关闭即回到截断榜单（见后端 metrics_io_full）。
+ */
+export function metricsIoFull(backendId: string, on: boolean) {
+  if (!isTauri) return
+  void invoke('metrics_io_full', { sessionId: backendId, on }).catch(() => {})
 }

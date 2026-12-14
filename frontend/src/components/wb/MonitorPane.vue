@@ -10,6 +10,7 @@ import {
 } from '../../stores/session'
 import { savedSettings } from '../../stores/settings'
 import ProcModal from './ProcModal.vue'
+import DiskIoModal from './DiskIoModal.vue'
 
 /* ---------- 会话时长计时 ---------- */
 const uptime = ref('00:00:00')
@@ -382,6 +383,8 @@ const liveGpus = computed(() =>
 
 /* ---------- 磁盘读写速率（0x06 Metrics.io；仅磁盘 IO 页签订阅期间下发） ---------- */
 const liveIo = computed(() => (connected.value ? activeMetrics.value?.io ?? null : null))
+/** 磁盘 IO 弹窗：全量服务列表 + 显式单位，打开期间才订阅全量 */
+const ioModal = ref(false)
 /** 整机读写速率（只累加整块物理盘；首帧无差值为 0） */
 const ioReadRate = computed(() => liveIo.value?.read_rate ?? 0)
 const ioWriteRate = computed(() => liveIo.value?.write_rate ?? 0)
@@ -771,6 +774,16 @@ async function onDisconnect() {
             <path d="M10 20H4v-6" /><path d="M4 20l7-7" />
           </svg>
         </button>
+        <button
+          v-else-if="chartTab === 'io'" class="ri-proc-expand" title="展开全部服务（可排序）"
+          @click="ioModal = true"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 4h6v6" /><path d="M20 4l-7 7" />
+            <path d="M10 20H4v-6" /><path d="M4 20l7-7" />
+          </svg>
+        </button>
       </div>
 
       <div v-if="chartTab === 'net'" class="ri-chart">
@@ -914,6 +927,8 @@ async function onDisconnect() {
 
     <!-- 进程弹窗：全量进程 + CPU/内存/容器排序，打开期间才订阅全量 -->
     <ProcModal v-model:visible="procModal" />
+    <!-- 磁盘 IO 弹窗：全量服务 + 显式单位速率，打开期间才订阅全量 -->
+    <DiskIoModal v-model:visible="ioModal" />
   </aside>
 </template>
 
