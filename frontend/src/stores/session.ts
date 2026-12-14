@@ -567,6 +567,11 @@ export interface IoMetricsData {
   services_supported: boolean
   /** 不能按服务统计的具体原因（cgroup v1 / 无 systemd 层级 / io 控制器未启用） */
   unsupported_reason?: string
+  /**
+   * 服务级数据来源：`v2` = cgroup v2 io.stat；`v1` = cgroup v1 blkio；
+   * `proc` = 进程级兜底（v1 且 blkio 不可读时，只能覆盖当前用户可见的进程）
+   */
+  services_source?: string
 }
 
 /** 主机动态指标（0x06 帧；cpu.util/load + mem/swap + net + disks + procs + gpus + io） */

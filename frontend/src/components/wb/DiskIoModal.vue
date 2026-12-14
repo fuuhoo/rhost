@@ -111,6 +111,10 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
           <p>
             {{ activeHost?.label || activeHost?.ip || '当前会话' }} ·
             整机读 {{ fmtRate(io?.read_rate ?? 0) }} · 写 {{ fmtRate(io?.write_rate ?? 0) }}
+            <span
+              v-if="io?.services_source === 'proc'" class="dio-src"
+              title="该主机的 cgroup v1 未启用 blkio 控制器，改用进程级统计：只能看到当前登录用户可读的进程"
+            >（进程级统计，仅含当前用户可见的进程）</span>
           </p>
         </div>
         <button class="modal-close" title="关闭 (Esc)" @click="close">
@@ -197,6 +201,12 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
 .dio-th:hover { color: var(--text); }
 .dio-th.on { color: var(--green); }
 .dio-arrow { font-style: normal; width: 10px; }
+/* 进程级兜底的口径说明 */
+.dio-src {
+  margin-left: 6px;
+  font-size: 10.5px;
+  color: var(--muted-2);
+}
 .dio-body {
   flex: 1;
   min-height: 0;

@@ -1176,12 +1176,14 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
     // IO 段：marker 存在即本轮采过（哪怕读不到任何设备），交由 collector 做跨轮差值与
     // 沿缓存；未订阅的轮次为 None，collector 据此不推 io 字段
     let io = if io_present {
-        let (services_supported, services, unsupported_reason) = parse_io_services(&io_svc_lines);
+        let (services_supported, services, unsupported_reason, services_source) =
+            parse_io_services(&io_svc_lines);
         Some(IoRaw {
             devs: parse_diskstats(&io_dev_lines),
             services,
             services_supported,
             unsupported_reason,
+            services_source,
         })
     } else {
         None
