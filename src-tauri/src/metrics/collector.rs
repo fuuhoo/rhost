@@ -21,9 +21,9 @@ use crate::applog;
 use crate::applog::events as ev;
 use crate::metrics::{
     CpuMetricsPayload, CpuSampleState, DISK_INTERVAL_ROUNDS, DiskMetrics, DockerScanScope,
-    GpuItemPayload, IoPayload, IoRaw, MemMetrics, MetricsPayload, NetCounters, NetMetricsPayload,
-    ProcsPayload, RawMetrics, advance_cpu, build_io_payload, build_procs_payload, byte_rate,
-    container_name_for, metrics_script, parse_metrics_output,
+    GpuItemPayload, IO_INTERVAL_ROUNDS, IoPayload, IoRaw, MemMetrics, MetricsPayload, NetCounters,
+    NetMetricsPayload, ProcsPayload, RawMetrics, advance_cpu, build_io_payload, build_procs_payload,
+    byte_rate, container_name_for, metrics_script, parse_metrics_output,
 };
 use crate::ssh::frame::{FrameType, encode_frame};
 use crate::ssh::session::SshSession;
@@ -242,8 +242,10 @@ async fn run(
         // 未判定无卡前轮轮带段（首轮探测 + 已确认有卡后的常态采集）
         let with_gpu = gpu_supported != Some(false);
         // 磁盘读写速率段：磁盘 IO 页签可见才夹带（开关在会话上，面板折叠重启
-        // collector 后仍按上次订阅状态继续采）。每轮现读，切换页签下一轮即生效
-        let with_io = session.io_on();
+        // collector 后仍按上次订阅状态继续采）。**低频夹带**（IO_INTERVAL_ROUNDS
+        // 轮一次，约 60s）：逐服务读 io.stat 在服务多的主机上是实打实的远端开销，
+        // 而「谁在读写」变化很慢；速率按真实墙钟差换算，低频不影响正确性
+        let with_io = session.io_on() && round.is_multiple_of(IO_INTERVAL_ROUNDS);
         // docker 归属：首帧/周期全量，其余轮只扫上一轮之后新出现的 PID；
         // 名称映射仅在首次、未知容器、周期兜底时查询（docker ps 不随每轮走）。
         let full_docker = round.is_multiple_of(DOCKER_FULL_SCAN_ROUNDS);
@@ -461,7 +463,7 @@ async fn run(
                     }
                 }
 
-                // 磁盘读写速率：本轮带段才更新（未订阅的轮次 raw.io 为 None，
+                // 磁盘读写速率：本轮带段才更新（未订阅/非夹带轮 raw.io 为 None，
                 // 保留 prev 与缓存不动），速率 = 与上一采集轮的字节差 ÷ 真实间隔。
                 // 容器名要等 docker 名称缓存合并后才有，故放在 docker 处理之后
                 if let Some(cur_io) = raw.io.take() {
@@ -491,8 +493,9 @@ async fn run(
                         all: Vec::new(),
                     }),
                     gpus: gpus_cache.clone(),
-                    // 退订后不再下发，避免界面上留一份不再更新的「假实时」速率
-                    io: if with_io { io_cache.clone() } else { None },
+                    // 低频夹带：非夹带轮沿用上一次结果继续下发（界面不闪空），
+                    // 退订后不再下发，避免留一份不再更新的「假实时」速率
+                    io: if session.io_on() { io_cache.clone() } else { None },
                 };
                 let json = serde_json::to_vec(&payload).unwrap_or_default();
                 // 帧接收端关闭（连接终结）：任务退出

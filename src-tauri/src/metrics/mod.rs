@@ -15,7 +15,10 @@ use serde::Serialize;
 pub mod collector;
 pub mod io;
 
-pub(crate) use io::{IoPayload, IoRaw, build_io_payload, parse_diskstats, parse_io_services};
+pub(crate) use io::{
+    IO_INTERVAL_ROUNDS, IoPayload, IoRaw, build_io_payload, parse_diskstats, parse_io_services,
+};
+
 
 /// 无法采集时的展示占位（与 MOTD 口径一致）
 const NA: &str = "N/A";
@@ -1173,11 +1176,12 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
     // IO 段：marker 存在即本轮采过（哪怕读不到任何设备），交由 collector 做跨轮差值与
     // 沿缓存；未订阅的轮次为 None，collector 据此不推 io 字段
     let io = if io_present {
-        let (services_supported, services) = parse_io_services(&io_svc_lines);
+        let (services_supported, services, unsupported_reason) = parse_io_services(&io_svc_lines);
         Some(IoRaw {
             devs: parse_diskstats(&io_dev_lines),
             services,
             services_supported,
+            unsupported_reason,
         })
     } else {
         None
@@ -1939,10 +1943,16 @@ mod metrics_dynamic_tests {
         assert!(dev_pos < svc_pos);
         assert!(svc_pos < end_pos);
         assert!(on.contains("/proc/diskstats"));
-        assert!(on.contains("/sys/fs/cgroup/system.slice/*/io.stat"));
-        // 段内用 io:v2 / io:v1 标记本机能否按服务统计
+        // 脚本用 base 循环扫 system.slice 与 user.slice 两层级
+        assert!(on.contains("/sys/fs/cgroup/system.slice"));
+        assert!(on.contains("/sys/fs/cgroup/user.slice"));
+        assert!(on.contains("io.stat"));
+        // 段内用 io:v2 / io:v1 标记 cgroup 版本，io:units:yes|no 标记有无 systemd 层级
         assert!(on.contains("io:v2"));
         assert!(on.contains("io:v1"));
+        assert!(on.contains("io:units:"));
+        // 版本判定必须看 cgroup.controllers（v2 标志），不能看 system.slice 目录是否存在
+        assert!(on.contains("cgroup.controllers"));
     }
 
     #[test]

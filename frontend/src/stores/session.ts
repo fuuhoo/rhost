@@ -563,8 +563,10 @@ export interface IoMetricsData {
   services: IoServiceData[]
   /** 全量服务列表；仅磁盘 IO 弹窗订阅期间下发 */
   all?: IoServiceData[]
-  /** 主机能否按服务统计（需 cgroup v2 + system.slice）；false 时只显示整机速率 */
+  /** 主机能否按服务统计（需 cgroup v2 + 能读到 io.stat）；false 时只显示整机速率 */
   services_supported: boolean
+  /** 不能按服务统计的具体原因（cgroup v1 / 无 systemd 层级 / io 控制器未启用） */
+  unsupported_reason?: string
 }
 
 /** 主机动态指标（0x06 帧；cpu.util/load + mem/swap + net + disks + procs + gpus + io） */

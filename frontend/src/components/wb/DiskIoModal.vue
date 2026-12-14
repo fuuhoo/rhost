@@ -131,7 +131,9 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
       </div>
 
       <div class="dio-body">
-        <div v-if="!rows.length" class="dio-empty">等待采集…</div>
+        <div v-if="!rows.length" class="dio-empty">
+          {{ io?.services_supported === false ? (io.unsupported_reason || '该主机不支持按服务统计') : '等待采集…' }}
+        </div>
         <div v-for="s in sorted" :key="s.kind + s.name" class="dio-row">
           <span class="dio-name">
             <i class="kind" :class="s.kind">{{ s.kind === 'ctr' ? '容器' : '服务' }}</i>

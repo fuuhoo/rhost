@@ -31,15 +31,28 @@ const SECTOR_BYTES: u64 = 512;
 /// （见 `payload_stays_within_frame_budget`）；溢出部分留给后续的服务弹窗。
 pub(crate) const TOP_IO_SERVICES: usize = 12;
 
+/// 磁盘 IO 段的夹带周期（轮）：默认 2s 间隔下约 30s 一次。
+///
+/// 为什么低频：`io.stat` 是逐服务读小文件（systemd 主机几十个服务就是几十次
+/// open/read），整机 `diskstats` 也要读一遍——每轮都采在服务多的主机上是实打实的
+/// 远端开销，而「谁在读写」这个信息本身变化很慢，30s 一次足够发现问题。
+/// 速率按两次采样的**真实墙钟差**换算，低频不影响速率的正确性。
+pub(crate) const IO_INTERVAL_ROUNDS: u32 = 15;
+
 /// 磁盘 IO 采集段：整机设备累计扇区 + 各服务 cgroup 累计字节。
 ///
-/// - `io:v2` / `io:v1` 标记本机能否按服务统计；
+/// - `io:v2` / `io:v1` 标记 cgroup 版本：**以 `/sys/fs/cgroup/cgroup.controllers`
+///   是否存在判定**（cgroup v2 统一层级的标志），不能用 `system.slice` 目录
+///   是否存在——容器内 cgroup namespace 隔离后看不到它，非 systemd 发行版
+///   也没有，会把「v2 但没有 systemd 层级」误判成 v1；
+/// - `io:units:yes|no` 标记有没有 systemd 服务层级（`system.slice` 在否），
+///   用于区分「没启用 io 控制器」与「根本没有 systemd 层级」；
 /// - 每个 `io:/system.slice/<unit>` 标记其后的 `io.stat` 行归属该 cgroup
 ///   （`${f%/io.stat}` 先剥掉文件名，marker 里是干净的 cgroup 目录路径，
 ///   否则跨轮做差值的主键会带上 `/io.stat`）；
-/// - 只枚举 `system.slice` 下一层（systemd 单元与容器 scope 都在这一层），
-///   `[ -r ]` 兜住无权限/无 io 控制器的目录，busybox 的 sh 同样可跑。
-pub(crate) const IO_SCRIPT_SECTION: &str = "echo @@IO@@\ncat /proc/diskstats 2>/dev/null\necho @@IOSVC@@\nif [ -d /sys/fs/cgroup/system.slice ]; then echo io:v2; for f in /sys/fs/cgroup/system.slice/*/io.stat; do [ -r \"$f\" ] || continue; d=${f%/io.stat}; echo \"io:${d#/sys/fs/cgroup}\"; cat \"$f\"; done; else echo io:v1; fi\n";
+/// - 同时扫 `system.slice`（系统服务）与 `user.slice`（用户级服务/rootless
+///   podman），`[ -r ]` 兜住无权限/无 io 控制器的目录，busybox 的 sh 同样可跑。
+pub(crate) const IO_SCRIPT_SECTION: &str = "echo @@IO@@\ncat /proc/diskstats 2>/dev/null\necho @@IOSVC@@\nif [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi; for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do for f in \"$base\"/*/io.stat; do [ -r \"$f\" ] || continue; d=${f%/io.stat}; echo \"io:${d#/sys/fs/cgroup}\"; cat \"$f\"; done; done; else echo io:v1; fi\n";
 
 /// 单个整块设备的累计读写字节
 #[derive(Debug, Clone, PartialEq)]
@@ -63,8 +76,10 @@ pub(crate) struct SvcCounters {
 pub(crate) struct IoRaw {
     pub devs: Vec<DevCounters>,
     pub services: Vec<SvcCounters>,
-    /// 主机能否按服务统计（cgroup v2 且有 `system.slice`）
+    /// 主机能否按服务统计（cgroup v2 且能读到 io.stat）
     pub services_supported: bool,
+    /// 不能按服务统计的原因（供界面直接说明，不让用户猜）
+    pub unsupported_reason: Option<&'static str>,
 }
 
 /// 单个服务的速率（bytes/s）
@@ -93,6 +108,9 @@ pub(crate) struct IoPayload {
     pub all: Vec<IoServicePayload>,
     /// 主机能否按服务统计；false 时前端只显示整机速率并注明原因
     pub services_supported: bool,
+    /// 不能按服务统计的具体原因（supported 为 true 时为空串，前端直接显示）
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unsupported_reason: String,
 }
 
 fn is_num(s: &str) -> bool {
@@ -155,9 +173,18 @@ pub(crate) fn parse_diskstats(text: &str) -> Vec<DevCounters> {
 /// 解析 `@@IOSVC@@` 段：`io:v2|v1` 标记 + 每个 cgroup 的 `io.stat` 行。
 ///
 /// `io.stat` 形如 `8:0 rbytes=… wbytes=… rios=… wios=…`，同一 cgroup 可能有多块设备，
-/// 按路径累加。返回 `(能否按服务统计, 服务列表)`。
-pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>) {
+/// 按路径累加。
+///
+/// 返回 `(能否按服务统计, 服务列表, 不能的原因)`。三种降级要分清，否则界面只能说
+/// 一句「不支持」，用户无从判断是主机不支持还是采集没成功：
+/// - 非 cgroup v2（`cgroup.controllers` 不存在）→ 主机用 cgroup v1，没有 `io.stat`；
+/// - 是 v2 但没有 systemd 服务层级（`system.slice` 不存在）→ 容器内 namespace
+///   隔离或非 systemd 发行版，服务级统计无从谈起；
+/// - 是 v2 有 systemd 层级却一个 `io.stat` 都读不到 → io 控制器没在
+///   `cgroup.subtree_control` 里委派，采集本身失败。
+pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&'static str>) {
     let mut supported = false;
+    let mut has_units = false;
     let mut cur: Option<String> = None;
     let mut acc: HashMap<String, (u64, u64)> = HashMap::new();
     for line in text.lines() {
@@ -170,6 +197,14 @@ pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>) {
                 }
                 "v1" => {
                     supported = false;
+                    cur = None;
+                }
+                "units:yes" => {
+                    has_units = true;
+                    cur = None;
+                }
+                "units:no" => {
+                    has_units = false;
                     cur = None;
                 }
                 path if path.starts_with('/') => {
@@ -203,7 +238,20 @@ pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>) {
         .collect();
     // 路径排序：同一份输入多次解析结果稳定，便于单测与跨轮差值调试
     services.sort_by(|a, b| a.path.cmp(&b.path));
-    (supported, services)
+
+    // 三种降级分清：v1 / 无 systemd 层级 / io 控制器未启用
+    let reason = if !supported {
+        Some("该主机使用 cgroup v1，无服务级 IO 统计")
+    } else if !has_units {
+        Some("该主机无 systemd 服务层级（容器或非 systemd 系统）")
+    } else if services.is_empty() {
+        Some("该主机 cgroup 未启用 io 控制器")
+    } else {
+        None
+    };
+    // 只有真的拿到服务数据才算「支持按服务统计」
+    let supported = supported && reason.is_none();
+    (supported, services, reason)
 }
 
 /// 区间速率：累计值回退（容器重建/cgroup 重建）与非法间隔都返回 0，不出负值
@@ -316,6 +364,7 @@ pub(crate) fn build_io_payload(
         services,
         all,
         services_supported: cur.services_supported,
+        unsupported_reason: cur.unsupported_reason.unwrap_or("").to_string(),
     }
 }
 
@@ -358,13 +407,15 @@ mod tests {
         // marker 是 cgroup 目录路径（脚本已剥掉 `/io.stat`）
         let text = "\
 io:v2
+io:units:yes
 io:/system.slice/chrony.service
 8:48 rbytes=5926912 wbytes=0 rios=38 wios=0 dbytes=0 dios=0
 io:/system.slice/docker-c14344ab07ed960f4155b5dbf42886177c79f983dd8f90404104b12ff93f37d1.scope
 8:48 rbytes=59793408 wbytes=114688 rios=831 wios=38 dbytes=0 dios=0
 ";
-        let (supported, svcs) = parse_io_services(text);
+        let (supported, svcs, reason) = parse_io_services(text);
         assert!(supported);
+        assert!(reason.is_none());
         assert_eq!(svcs.len(), 2);
         let chrony = svcs
             .iter()
@@ -409,14 +460,16 @@ io:/system.slice/docker-c14344ab07ed960f4155b5dbf42886177c79f983dd8f90404104b12f
     fn io_services_marks_v2_and_sums_devices() {
         let text = "\
 io:v2
+io:units:yes
 io:/system.slice/nginx.service
 8:0 rbytes=100 wbytes=200 rios=1 wios=2 dbytes=0 dios=0
 8:32 rbytes=50 wbytes=25 rios=1 wios=1 dbytes=0 dios=0
 io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.scope
 8:0 rbytes=7 wbytes=8 rios=1 wios=1 dbytes=0 dios=0
 ";
-        let (supported, svcs) = parse_io_services(text);
+        let (supported, svcs, reason) = parse_io_services(text);
         assert!(supported);
+        assert!(reason.is_none());
         assert_eq!(svcs.len(), 2);
         // 路径升序：docker- 前缀排在 nginx 之前
         assert!(svcs[0].path.contains("docker-"));
@@ -430,20 +483,37 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
 
     #[test]
     fn io_services_v1_unsupported() {
-        let (supported, svcs) = parse_io_services("io:v1\n");
+        let (supported, svcs, reason) = parse_io_services("io:v1\n");
         assert!(!supported);
         assert!(svcs.is_empty());
+        // 原因要具体：不能只说「不支持」，用户得知道是 cgroup 版本问题
+        assert!(reason.unwrap().contains("cgroup v1"));
+    }
+
+    #[test]
+    fn io_services_v2_without_systemd_slice() {
+        // 容器内 cgroup namespace 隔离 / 非 systemd 发行版：v2 但没有服务层级
+        let (supported, svcs, reason) = parse_io_services("io:v2\nio:units:no\n");
+        assert!(!supported);
+        assert!(svcs.is_empty());
+        assert!(reason.unwrap().contains("systemd"));
+    }
+
+    #[test]
+    fn io_services_v2_without_io_controller() {
+        // 有 systemd 层级但 io 控制器没委派：一个 io.stat 都读不到
+        let (supported, svcs, reason) = parse_io_services("io:v2\nio:units:yes\n");
+        assert!(!supported);
+        assert!(svcs.is_empty());
+        assert!(reason.unwrap().contains("io 控制器"));
     }
 
     #[test]
     fn io_services_empty_output() {
-        let (supported, svcs) = parse_io_services("");
+        let (supported, svcs, reason) = parse_io_services("");
         assert!(!supported);
         assert!(svcs.is_empty());
-        // 段存在但没有任何 io.stat（无 io 控制器）：仍按支持处理，只是没有服务
-        let (supported, svcs) = parse_io_services("io:v2\n");
-        assert!(supported);
-        assert!(svcs.is_empty());
+        assert!(reason.is_some());
     }
 
     #[test]
@@ -490,6 +560,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
                 write: 2000,
             }],
             services_supported: true,
+            unsupported_reason: None,
         };
         let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new(), false);
         assert_eq!(p.read_rate, 0.0);
@@ -521,6 +592,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
                 },
             ],
             services_supported: true,
+            unsupported_reason: None,
         };
         let cur = IoRaw {
             devs: vec![DevCounters {
@@ -542,6 +614,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
                 },
             ],
             services_supported: true,
+            unsupported_reason: None,
         };
         let p = build_io_payload(
             &cur,
@@ -573,11 +646,13 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             devs: Vec::new(),
             services: svcs.clone(),
             services_supported: true,
+            unsupported_reason: None,
         };
         let prev = IoRaw {
             devs: Vec::new(),
             services: svcs.into_iter().map(|mut s| { s.read = 0; s }).collect(),
             services_supported: true,
+            unsupported_reason: None,
         };
         let p = build_io_payload(
             &cur,
@@ -597,6 +672,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             devs: Vec::new(),
             services: Vec::new(),
             services_supported: false,
+            unsupported_reason: Some("该主机使用 cgroup v1，无服务级 IO 统计"),
         };
         let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new(), false);
         assert!(!p.services_supported);
@@ -619,11 +695,13 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             devs: Vec::new(),
             services: svcs.clone(),
             services_supported: true,
+            unsupported_reason: None,
         };
         let prev = IoRaw {
             devs: Vec::new(),
             services: svcs.into_iter().map(|mut s| { s.read = 0; s }).collect(),
             services_supported: true,
+            unsupported_reason: None,
         };
         let p = build_io_payload(
             &cur,
@@ -657,6 +735,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             services,
             all: Vec::new(),
             services_supported: true,
+            unsupported_reason: String::new(),
         };
         let json = serde_json::to_vec(&payload).expect("serialize");
         assert!(
