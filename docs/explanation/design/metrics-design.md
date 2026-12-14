@@ -392,25 +392,28 @@ cgroup v2 的 `/sys/fs/cgroup/system.slice/<unit>/io.stat` 是 `-r--r--r--`
 
 ### 10.2.2 cgroup v1 也要能用（CentOS 7 / RHEL 7）
 
-4.3 呼和浩特（CentOS 7，内核 3.10）最初被判成「不支持」——它只有 cgroup v1，
-没有 v2 统一层级。但 v1 的 **blkio 控制器**同样记录每服务的读写字节，丢掉它
-等于白扔一半的生产机。v1 分支读 `/sys/fs/cgroup/blkio/<service>/blkio.io_service_bytes`：
+4.3 呼和浩特（CentOS 7.9 / 内核 3.10.0-1160.el7 / 纯 cgroup v1）最初被判成
+「不支持」——它只有 cgroup v1，没有 v2 统一层级。但 v1 的 **blkio 控制器**同样
+记录每服务的读写字节，丢掉它等于白扔一半的生产机。
 
-- 该文件是「设备号 + 方向 + 字节数」的多行文本（`8:0 Read 12345` / `8:0 Write 6789`），
-  脚本侧用 awk 归一成与 v2 一致的 `rbytes=`/`wbytes=`，解析端只认一种行格式；
-- 老内核该文件只有 `maj:min 字节数` 一列（读写合计不可拆分），脚本输出
-  `legacy=` 标记，解析端**跳过该服务**——宁可少列，也不能把合计当成读速率报出去；
-- v1 的容器目录是纯 64 位 hex（`/docker/<id>`，无 `docker-` 前缀无 `.scope` 后缀），
-  按「纯 hex 即容器 id」识别，名称同样查 `docker ps` 缓存；
-- `*.slice` 目录是聚合层（`system.slice` 汇总其下所有服务），扫到会与子服务
-  重复计数，脚本按目录名跳过。
+**真机实测（4.3 / CentOS 7.9）暴露三个坑，全部据实际输出修正**：
 
-**blkio 也读不到时的进程级兜底**：blkio 段一个服务都没产出时，改用进程级统计
-（`@@IOPROC@@` 段）：
+| 坑 | 实际现象 | 修正 |
+|---|---|---|
+| 文件格式不同 | `blkio.io_service_bytes` 是 `Total <字节>` **单列**（读写不可拆分），不是 `<maj:min> Read/Write <字节>` | awk 认两种格式；只有 `Total` 时读写各算一半，并带 `total=` 标记 |
+| 聚合层混入 | `blkio/{docker,system.slice,user.slice,machine.slice}/` 都是**聚合层**（汇总其下所有子 cgroup），扫到会与子服务重复计数 | 只扫叶子目录 `blkio/*/*/`，聚合层不扫 |
+| blkio 未启用 | 该机每个文件都是 `Total 0`——blkio 段能列出 346 个服务名却全是 0 | 「有服务但全零」也转进程级兜底（看着像服务真没在读写，比「不支持」更误导） |
+
+v1 分支读 `/sys/fs/cgroup/blkio/<service>/blkio.io_service_bytes`，脚本侧用 awk
+归一成与 v2 一致的 `rbytes=`/`wbytes=`，解析端只认一种行格式。
+
+**进程级兜底**（blkio 没产出服务、或计数全为 0 时启用）：
 
 - **PID → 服务映射不 fork `systemctl`**：`systemctl status <PID>` 每次都要
   D-Bus 往返、且 PID 会漂移；直接读 `/proc/<pid>/cgroup` 的 blkio 行，v1 下它
   直接给出 `/system.slice/nginx.service` 这样的路径，任何用户可读；
+- **blkio 行是 `/` 时回退到 `name=systemd:` 行**：进程位于根 cgroup 时 blkio 行
+  就是 `/`（实测 600 个进程里大量如此），直接跳过会把所有进程都丢掉；
 - **IO 口径取 `read_bytes`/`write_bytes`**（物理 IO，和 `/proc/diskstats` 同
   口径），不用 `rchar`/`wchar`（含页缓存，量级会虚高好几倍）；
 - 同一服务有多个进程（nginx master + workers）时按路径累加；
@@ -419,7 +422,8 @@ cgroup v2 的 `/sys/fs/cgroup/system.slice/<unit>/io.stat` 是 `-r--r--r--`
   可见的进程**，root 服务（nginx/postgres 以 root 跑的那些）读不到。界面上
   标注「进程级统计」并给出悬浮说明，不让用户误以为看到的是全量。
 
-这三条路径的优先级：`v2 io.stat` > `v1 blkio` > 进程级兜底。
+**优先级**：`v2 io.stat` > `v1 blkio` > 进程级兜底。
+`services_source` 字段随帧下发（`v2` / `v1` / `proc`）供前端区分口径。
 
 ### 10.3 数据源与口径
 
@@ -478,7 +482,13 @@ echo @@IOSVC@@;  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; \
 ### 10.6 验收与已知边界
 
 - 单测：`metrics::io::tests::*`（整盘过滤、真实 6.18 diskstats 列序、真实 cgroup v2
-  行、三种降级各自的原因、计数器回退、top-N 截断、容器命名回退、帧体积预算）；
+  行、三种降级各自的原因、v1 `Total` 单列格式、blkio 全零转兜底、计数器回退、
+  top-N 截断、容器命名回退、帧体积预算）；
+- 真机 e2e：`src-tauri/tests/io_capture_e2e.rs`，用 `RHOST_E2E_*` 指向任意真实
+  主机跑一次采集并断言「有明确结论」（要么支持且能列服务，要么给出降级原因）；
+  密码可从系统钥匙串按主机 id 取，复刻应用的真实凭据路径。
+  实测：4.3 / CentOS 7.9 → `source=proc`，109 个服务、108 个有实际 IO；
+  4.11 / Ubuntu 24.04 → `source=v2`，49 个服务、31 个有 IO；
 - 采集段在真机 Linux（WSL2 / 6.18 / cgroup v2，含 docker scope）跑通，marker 与
   `io.stat` 路径格式已核对；
 - 未做（后续可选）：K8s 等更深层嵌套 slice（当前只列 `system.slice` 下一层，
