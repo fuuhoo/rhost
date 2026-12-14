@@ -1023,6 +1023,10 @@ async fn run_session(
                 return;
             }
         };
+        log::info!(
+            "RDP 连接参数：剪贴板={} 分辨率={}×{}",
+            opts.clipboard, opts.desktop_width, opts.desktop_height
+        );
         let (out_tx, out_rx) = output_channel(64);
         // with_desktop_updates：只要变化区域，不要整帧快照
         //
@@ -1191,8 +1195,7 @@ fn build_config(
         log::info!(
             "RDP 图形通道：图形通道（RDPEGFX），只通告 AVC420 能力集（V8.1），服务端不会发 AVC444"
         );
-        builder.with_graphics_pipeline(true)
-    } else {
+        builder.with_graphics_pipeline(true)    } else {
         log::info!("RDP 图形通道：位图（逐块更新，画面无损但会一块一块刷）");
         builder.with_graphics_pipeline(false)
     };

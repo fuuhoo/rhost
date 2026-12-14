@@ -566,6 +566,49 @@ function toRemote(id: string, ev: { clientX: number; clientY: number }): { x: nu
 /* ============================================================
  *  输入
  * ============================================================ */
+
+/** 修饰键（Ctrl/Alt/Shift/Meta）本身是不是一个键 */
+function isModCode(code: string) {
+  return /^(Control|Alt|Shift|Meta)(Left|Right)$/.test(code)
+}
+
+/** 已经按下、且已通知远端的修饰键 */
+const heldMods = new Set<string>()
+
+/** 当前按住的修饰键：`(code, key, 是否按住)` */
+function modStates(ev: KeyboardEvent) {
+  return [
+    ['ControlLeft', 'Control', ev.ctrlKey] as const,
+    ['AltLeft', 'Alt', ev.altKey] as const,
+    ['ShiftLeft', 'Shift', ev.shiftKey] as const,
+    ['MetaLeft', 'Meta', ev.metaKey] as const,
+  ]
+}
+
+/**
+ * 组合键：先把修饰键本身按下去
+ *
+ * 远端的 Ctrl+C / Ctrl+V 靠的是「Ctrl 按住 + C」的按键序列。只发 C 的话，
+ * 远端收到的是光秃秃的字母 c，组合键全部失效——共享剪贴板（远端复制 →
+ * 本机粘贴）与拖放上传（远端 Ctrl+V 取文件）都卡在这一步。
+ */
+function pressMods(id: string, ev: KeyboardEvent) {
+  for (const [code, key, active] of modStates(ev)) {
+    if (!active || heldMods.has(code)) continue
+    heldMods.add(code)
+    void sendDesktopInput(id, { type: 'key', code, key, down: true })
+  }
+}
+
+/** 组合键松开时抬掉修饰键 */
+function releaseMods(id: string, ev: KeyboardEvent) {
+  for (const [code, key, active] of modStates(ev)) {
+    if (active || !heldMods.has(code)) continue
+    heldMods.delete(code)
+    void sendDesktopInput(id, { type: 'key', code, key, down: false })
+  }
+}
+
 function onKeyDown(ev: KeyboardEvent) {
   const id = activeId.value
   if (!id) return
@@ -575,7 +618,9 @@ function onKeyDown(ev: KeyboardEvent) {
   ev.preventDefault()
   // 输入法组合中：字符由 compositionend 统一发，这里不重发按键
   if (composing || ev.isComposing || ev.key === 'Process') return
+  pressMods(id, ev)
   heldKeys.set(ev.code, ev.key)
+  if (isModCode(ev.code)) heldMods.add(ev.code)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: true })
 }
 
@@ -587,7 +632,9 @@ function onKeyUp(ev: KeyboardEvent) {
   ev.preventDefault()
   if (composing || ev.isComposing || ev.key === 'Process') return
   heldKeys.delete(ev.code)
+  if (isModCode(ev.code)) heldMods.delete(ev.code)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
+  releaseMods(id, ev)
 }
 
 /* ============================================================
@@ -627,9 +674,23 @@ function onWindowKeyDown(ev: KeyboardEvent) {
   }
   if (ev.target === imeEl.value) return // IME 框自己有处理，避免重复发
   if (isUserTyping(ev.target)) return // 用户在别的输入框里打字
-  if (ev.metaKey || ev.ctrlKey || ev.altKey) return // 留给应用快捷键
   if (composing || ev.isComposing || ev.key === 'Process') return
+  // **带修饰键的组合键也要发给远端**。
+  //
+  // 以前这里是 `if (ev.metaKey || ev.ctrlKey || ev.altKey) return`——把组合键
+  // 整个扔给「应用快捷键」，结果远端按 Ctrl+C / Ctrl+V 毫无反应。共享剪贴板
+  // （远端复制→本机粘贴）与拖放上传（远端 Ctrl+V 取文件）都卡在这一步。
+  //
+  // 桌面会话里键鼠本来就是交给远端的，想用本机快捷键可以先点工具条的
+  // 「释放键鼠」。
+  if (ev.ctrlKey || ev.altKey || ev.metaKey) {
+    // 拦下 webview 的默认行为：它会把选中的网页内容复制到本机剪贴板，
+    // 顺手改写剪贴板、和远端抢。
+    ev.preventDefault()
+  }
+  if (!isModCode(ev.code)) pressMods(id, ev)
   heldKeys.set(ev.code, ev.key)
+  if (isModCode(ev.code)) heldMods.add(ev.code)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: true })
 }
 
@@ -640,10 +701,11 @@ function onWindowKeyUp(ev: KeyboardEvent) {
   if (!paneVisible()) return
   if (ev.target === imeEl.value) return
   if (isUserTyping(ev.target)) return
-  if (ev.metaKey || ev.ctrlKey || ev.altKey) return
   if (composing || ev.isComposing || ev.key === 'Process') return
   heldKeys.delete(ev.code)
+  if (isModCode(ev.code)) heldMods.delete(ev.code)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
+  releaseMods(id, ev)
 }
 
 function onMouseMove(ev: MouseEvent) {
