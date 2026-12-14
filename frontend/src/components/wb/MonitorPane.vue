@@ -388,8 +388,10 @@ const ioModal = ref(false)
 /** 整机读写速率（只累加整块物理盘；首帧无差值为 0） */
 const ioReadRate = computed(() => liveIo.value?.read_rate ?? 0)
 const ioWriteRate = computed(() => liveIo.value?.write_rate ?? 0)
-/** 能否按服务统计：false 时（cgroup v1 / 无 system.slice）只显示整机速率 */
+/** 能否按服务统计：false 时（cgroup v1 / 无 systemd 层级 / io 控制器未启用）只显示整机速率 */
 const ioSvcSupported = computed(() => liveIo.value?.services_supported ?? false)
+/** 不能按服务统计的具体原因（后端给的原文，直接显示，别让用户猜） */
+const ioUnsupportedReason = computed(() => liveIo.value?.unsupported_reason || '')
 
 /** 服务榜排序键：合计（默认）/ 名称 / 读 / 写，点表头切换 */
 const ioSortedBy = ref<'total' | 'name' | 'read' | 'write'>('total')
@@ -866,8 +868,8 @@ async function onDisconnect() {
           >合计<i v-if="ioSortedBy === 'total'" class="arr">{{ ioDesc ? '↓' : '↑' }}</i></button>
         </div>
         <div v-if="!liveIo" class="ri-empty">等待采集…</div>
-        <div v-else-if="!ioSvcSupported" class="ri-empty" title="按服务统计需要 cgroup v2（system.slice 下的 io.stat）">
-          该主机不支持按服务统计
+        <div v-else-if="!ioSvcSupported" class="ri-empty" :title="ioUnsupportedReason">
+          {{ ioUnsupportedReason || '该主机不支持按服务统计' }}
         </div>
         <div v-else-if="ioRows.length === 0" class="ri-empty">当前无服务读写</div>
         <div v-else class="ri-io-body">
