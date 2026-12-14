@@ -1269,6 +1269,16 @@ function applyFollowSize() {
   // 已经是这个尺寸就别再请求：否则「请求 → 远端变了 → 重新排版 → 再请求」
   // 会绕成死循环
   if (Math.abs(w - remote.width) <= 2 && Math.abs(h - remote.height) <= 2) return
+  // **迟滞**：目标与远端差得不多就不动它。
+  //
+  // 为什么：服务端不支持会话内改分辨率时，换一次尺寸要断开重连一次（画面黑
+  // 一两秒）。拖动窗口时尺寸是连续变的，每次都换 = 连成一片的重连风暴，
+  // 画面反而像「不跟着变」。
+  //
+  // 差得不多时客户端拉伸显示即可：原生视图缩放比在 ±2% 内走最近邻
+  // （无抖动、约 0.02ms），差一点点的拉伸肉眼看不出。等真的差得多了
+  // （宽度或高度差过 6%）再换远端尺寸，换来长时间的 1:1 直贴。
+  if (!followWorthChanging(w, h, remote.width, remote.height)) return
   void invoke('desktop_resize', {
     backendId,
     width: w,
@@ -1277,6 +1287,17 @@ function applyFollowSize() {
   }).catch(() => {
     // 服务端不支持显示控制通道时静默忽略
   })
+}
+
+/**
+ * 目标尺寸与当前远端尺寸差得够不够多（值得换一次远端分辨率）
+ *
+ * 阈值 6%：宽或高任一超过 6% 才换。低于这个比例时画面只是轻微拉伸，
+ * 换远端尺寸要付一次重连的代价，不划算。
+ */
+function followWorthChanging(w: number, h: number, rw: number, rh: number) {
+  if (!rw || !rh) return false
+  return Math.abs(w - rw) > rw * 0.06 || Math.abs(h - rh) > rh * 0.06
 }
 
 /* ============================================================

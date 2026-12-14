@@ -78,6 +78,16 @@ pub struct RdpSession {
     /// 应用句柄：剪贴板桥只能在**主线程**上创建/轮询/析构，命令层拿不到主线程。
     /// 独立测试里没有应用上下文（None），此时不启用剪贴板共享
     app: Option<tauri::AppHandle>,
+    /// 这台主机能否在**当前会话内**改远端桌面尺寸（display control 通道）
+    ///
+    /// 第一次改分辨率时协议栈会试一次会话内改尺寸；服务端不支持就退回整条
+    /// 重连（协议栈的 `DisplayResizeFallback` 事件会告诉我们）。记住了之后
+    /// 后续改尺寸直接走「断开重连」，不再每次都白等 3 秒超时。
+    inplace_resize: Arc<std::sync::atomic::AtomicBool>,
+    /// 断开重连时要用的新尺寸（`None` = 不是换尺寸的重连）
+    ///
+    /// 与会话主循环共享：会话结束后主循环取走它，按新尺寸重建连接。
+    pending_size: Arc<std::sync::Mutex<Option<(u16, u16)>>>,
 }
 
 impl RdpSession {
@@ -127,6 +137,12 @@ impl RdpSession {
         let input_task = input_slot.clone();
         let exit_task = exit_tx.clone();
         let trace_task = trace.clone();
+        // 会话内改尺寸的能力与待重连尺寸：与主循环共享
+        let inplace_resize = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let pending_size: Arc<std::sync::Mutex<Option<(u16, u16)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let inplace_task = inplace_resize.clone();
+        let pending_task = pending_size.clone();
         let host = host.to_string();
         let port = port;
         let username = username.to_string();
@@ -160,6 +176,8 @@ impl RdpSession {
                     result_tx,
                     exit_task,
                     trace_task,
+                    inplace_task,
+                    pending_task,
                 )
                 .await;
             });
@@ -186,6 +204,8 @@ impl RdpSession {
             buttons: buttons_slot,
             shift: Arc::new(std::sync::Mutex::new(false)),
             app,
+            inplace_resize,
+            pending_size,
         })
     }
 
@@ -806,19 +826,39 @@ impl DesktopSession for RdpSession {
         Ok(())
     }
 
-    /// 请求远端桌面改成指定尺寸（display control 通道）。
+    /// 请求远端桌面改成指定尺寸（display control 通道）
     ///
-    /// 服务端不支持该通道时静默失败：画面按原尺寸缩放显示。
+    /// 两条路：
+    /// - 服务端支持会话内改尺寸（display control 通道 + 重新激活序列）：
+    ///   直接发 `RdpInputEvent::Resize`，画面不中断；
+    /// - 服务端不支持：协议栈试一次会超时（3 秒）再退回整条重连。第一次
+    ///   超时后就把这条路标记为不可用（`inplace_resize`），之后改成
+    ///   「断开 + 用新尺寸重连」——省掉每次都白等的那 3 秒。
+    ///
+    /// 服务端不支持时画面会断一下（重连要重新握手），这是 unavoidable：
+    /// 服务端不改桌面尺寸，客户端就只能拉伸显示。
     fn resize(&self, width: u16, height: u16, scale_factor: u32) {
+        use std::sync::atomic::Ordering;
+        let inplace = self.inplace_resize.load(Ordering::Relaxed);
         if let Ok(slot) = self.input.lock()
             && let Some(tx) = slot.as_ref()
         {
-            let _ = tx.try_send(RdpInputEvent::Resize {
-                width,
-                height,
-                scale_factor,
-                physical_size: None,
-            });
+            if inplace {
+                let _ = tx.try_send(RdpInputEvent::Resize {
+                    width,
+                    height,
+                    scale_factor,
+                    physical_size: None,
+                });
+                return;
+            }
+            // 已知这台主机只能靠重连换尺寸：记下新尺寸，结束当前会话，
+            // 主循环会取走它并按新尺寸重建连接。
+            if let Ok(mut pending) = self.pending_size.lock() {
+                *pending = Some((width, height));
+            }
+            log::info!("远端分辨率改为 {width}×{height}：断开重连（该服务端不支持会话内改尺寸）");
+            let _ = tx.try_send(RdpInputEvent::Close);
         }
     }
 }
@@ -967,6 +1007,8 @@ async fn run_session(
     result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
     exit_tx: tokio::sync::mpsc::Sender<String>,
     trace: ConnectTrace,
+    inplace_resize: Arc<std::sync::atomic::AtomicBool>,
+    pending_size: Arc<std::sync::Mutex<Option<(u16, u16)>>>,
 ) {
     let mut degraded = false;
     // 剪贴板桥（macOS 需要自建）：守护对象在会话结束时自动回主线程拆桥
@@ -983,7 +1025,16 @@ async fn run_session(
         };
         let (out_tx, out_rx) = output_channel(64);
         // with_desktop_updates：只要变化区域，不要整帧快照
-        let client = RdpClient::new(config, out_tx).with_desktop_updates();
+        //
+        // with_auto_reconnect：断线后带**会话 cookie** 重连回原会话
+        // （MS-RDPBCGR §5.5）。不接这一条的话，重连是一次全新的登录：
+        // 凭据要重送、服务端建新会话、远端开着的程序与窗口布局全丢。
+        // 接上之后服务端校验 cookie 通过就直接接回原会话，不必重新登录。
+        // 协议栈只在服务端下发了 cookie 时才允许重试（没 cookie 就退化成
+        // 一次普通重连），上限取 5 次。
+        let client = RdpClient::new(config, out_tx)
+            .with_desktop_updates()
+            .with_auto_reconnect(5);
         let input = client.input_sender();
         if let Ok(mut slot) = input_slot.lock() {
             *slot = Some(input.clone());
@@ -1030,9 +1081,27 @@ async fn run_session(
             pointer.clone(),
             result_tx.clone(),
             trace.clone(),
+            inplace_resize.clone(),
         ));
         client.run().await;
         let reason = event_task.await.unwrap_or(None);
+
+        // 换尺寸的重连：会话是被我们主动结束的（`RdpInputEvent::Close`），
+        // 取走新尺寸，按它重建连接。走这条路说明这台服务端不支持会话内改尺寸。
+        if let Some((w, h)) = pending_size.lock().unwrap().take() {
+            log::info!("按新尺寸 {w}×{h} 重建 RDP 连接");
+            opts.desktop_width = w;
+            opts.desktop_height = h;
+            // 剪贴板桥绑在旧客户端的输入发送端上：重连要重新挂（不拆旧的
+            // 会让新客户端拿不到剪贴板后端）
+            if let Some(guard) = bridge.as_mut() {
+                guard.close();
+            }
+            bridge = None;
+            // 整条握手重来一遍：轨迹清空重数（前端看到的是「第 2 次尝试」）
+            trace.retry();
+            continue;
+        }
 
         match reason {
             // 剪贴板通道不被支持：降级重连
@@ -1312,6 +1381,7 @@ async fn event_loop(
     pointer: tokio::sync::mpsc::Sender<Vec<u8>>,
     result_tx: tokio::sync::mpsc::Sender<Result<(), String>>,
     trace: ConnectTrace,
+    inplace_resize: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<String> {
     // 待发帧：通道满时先扣着，下一拍再送。画面帧不能丢，丢了就留下旧画面。
     let mut pending: Option<Vec<u8>> = None;
@@ -1451,6 +1521,40 @@ async fn event_loop(
                         trace.fail(&text);
                         let _ = result_tx.send(Err(text.clone())).await;
                         return Some(text);
+                    }
+                    RdpOutputEvent::DisplayResizeFallback(reason) => {
+                        // 会话内改分辨率没成，退回整条重连。
+                        // 记清楚原因：显示控制通道没建起来 / 服务端没在 3 秒内
+                        // 回能力 PDU / 服务端没重新激活会话——三者对应的修法不同。
+                        let detail = match reason {
+                            ironrdp_client::rdp::DisplayResizeFallbackReason::DisplayControlUnavailable => {
+                                "显示控制通道不可用（服务端没建这条动态通道）"
+                            }
+                            ironrdp_client::rdp::DisplayResizeFallbackReason::CapabilitiesTimedOut => {
+                                "服务端 3 秒内没回显示控制能力 PDU"
+                            }
+                            ironrdp_client::rdp::DisplayResizeFallbackReason::ReactivationTimedOut => {
+                                "服务端收到请求但没重新激活会话"
+                            }
+                        };
+                        log::warn!("改分辨率走整条重连：{detail}");
+                        // 这台服务端不会按规矩重新激活会话：以后改尺寸直接断开重连，
+                        // 不再每次都先白等 3 秒超时。
+                        inplace_resize.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    RdpOutputEvent::AutoReconnecting {
+                        attempt,
+                        maximum_attempts,
+                        response,
+                        ..
+                    } => {
+                        // 带 cookie 重连回原会话：不必重新登录，远端开着的程序还在
+                        log::info!("连接中断，带会话 cookie 重连（第 {attempt}/{maximum_attempts} 次）");
+                        // 宿主不介入，直接同意继续
+                        let _ = response.send(ironrdp_client::rdp::AutoReconnectDecision::Continue);
+                    }
+                    RdpOutputEvent::AutoReconnected => {
+                        log::info!("已接回原会话（无需重新登录）");
                     }
                     _ => {}
                 }
