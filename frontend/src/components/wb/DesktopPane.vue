@@ -1749,13 +1749,30 @@ function reconnect() {
         </button>
         <!-- 释放键鼠：交给本机用（本地快捷键、复制粘贴），再点一次交还远端 -->
         <button
-          :class="{ on: inputReleased }"
+          :class="{ on: inputReleased, 'dt-release': true }"
           :title="inputReleased ? '键鼠已释放给本机，点此交还远端' : '把键鼠交给本机（本地快捷键、复制粘贴）'"
+          :aria-label="inputReleased ? '键鼠已释放给本机，点此交还远端' : '把键鼠交给本机'"
+          :aria-pressed="inputReleased"
           @click="toggleInputRelease"
         >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M4 6h16v12H4z M8 10h.01 M12 10h.01 M16 10h.01 M8 14h8" />
+          <!-- 键盘 + 鼠标：这个按钮管的是「键鼠」两样，不是一个图标能说清的 -->
+          <svg
+            width="17"
+            height="17"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="1.5" y="8" width="12" height="8" rx="1.5" />
+            <path d="M4.5 13.5h6" />
+            <rect x="16.5" y="7" width="6" height="10" rx="3" />
+            <path d="M19.5 10.5v2.5" />
           </svg>
+          <span class="dt-release-label">键鼠</span>
         </button>
         <!-- 剪贴板：VNC 是一次性的两个按钮；RDP 是「共享剪贴板」状态。
              共享后远端复制的内容直接落在本机剪贴板、本机复制的文件自动推给远端，
@@ -1945,6 +1962,24 @@ function reconnect() {
   color: inherit;
   font-size: 12px;
   cursor: pointer;
+}
+
+/* 「释放键鼠」按钮：图标 + 文字排一行
+   （之前那个 SVG 没给尺寸，塌成 0 宽，按钮只剩一圈边框，像个空壳） */
+.dt-hud button.dt-release {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px 0 6px;
+}
+
+.dt-hud button.dt-release svg {
+  flex: none;
+  display: block;
+}
+
+.dt-hud .dt-release-label {
+  line-height: 1;
 }
 
 .dt-hud button:hover {
