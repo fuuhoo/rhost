@@ -279,6 +279,18 @@ impl DesktopView {
     pub fn close(&self) {
         self.inner.close();
     }
+
+    /// 远端指针形状（RDP 专有）。任意线程可调。
+    ///
+    /// 原生视图整块盖住画布，前端那条「远端形状 → 画布 CSS cursor」的通路
+    /// 到不了画面区；指针形状必须同样交给原生视图，由它设成系统光标。
+    /// macOS / Linux 的原生视图还没有对应实现（行为不变）。
+    pub fn set_pointer(&self, payload: &[u8]) {
+        #[cfg(target_os = "windows")]
+        self.inner.set_pointer(payload);
+        #[cfg(not(target_os = "windows"))]
+        let _ = payload;
+    }
 }
 
 /// 已挂载的原生视图：后端会话 id → 视图
@@ -290,10 +302,21 @@ pub struct ViewRegistry {
     /// 让位（浮层压在画面上，原生视图退场）时要把最后一帧送回前端画到画布上，
     /// 否则画面位置会变成一片空白。
     channels: Arc<Mutex<HashMap<String, Channel<InvokeResponseBody>>>>,
+    /// 后端会话 id → 最近一次指针形状帧
+    ///
+    /// 指针帧可能比原生视图先到（视图要等前端把画布位置报上来才建）：
+    /// 挂视图时补一次，否则画面区先是系统箭头，要等远端再换一次形状才对。
+    pointers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
 impl ViewRegistry {
     pub fn insert(&self, id: String, view: Arc<DesktopView>) {
+        // 先把先前收到的指针形状交给新视图，再登记
+        // （登记之后 `set_pointer` 会直接打到它）
+        let stored = self.pointers.lock().unwrap().get(&id).cloned();
+        if let Some(payload) = stored {
+            view.set_pointer(&payload);
+        }
         let mut map = self.views.lock().unwrap();
         if let Some(old) = map.insert(id, view) {
             old.close();
@@ -307,9 +330,23 @@ impl ViewRegistry {
     /// 摘下并关闭
     pub fn remove(&self, id: &str) {
         self.channels.lock().unwrap().remove(id);
+        self.pointers.lock().unwrap().remove(id);
         let view = self.views.lock().unwrap().remove(id);
         if let Some(v) = view {
             v.close();
+        }
+    }
+
+    /// 记下指针形状并转给已挂上的原生视图
+    ///
+    /// 视图还没挂上（画面还在走画布）时只记不发：挂视图时由 `insert` 补上。
+    pub fn set_pointer(&self, id: &str, payload: &[u8]) {
+        self.pointers
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), payload.to_vec());
+        if let Some(view) = self.get(id) {
+            view.set_pointer(payload);
         }
     }
 
@@ -325,6 +362,7 @@ impl ViewRegistry {
 
     /// 全部关闭（应用退出）
     pub fn close_all(&self) {
+        self.pointers.lock().unwrap().clear();
         let map = {
             let mut map = self.views.lock().unwrap();
             std::mem::take(&mut *map)

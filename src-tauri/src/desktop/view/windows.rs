@@ -21,18 +21,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, WebviewWindow};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, COLORONCOLOR,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, COLORONCOLOR, CreateBitmap,
     CreateDIBSection, DIB_RGB_COLORS, DeleteObject, EndPaint, GetDC, HALFTONE, HBITMAP, HGDIOBJ,
     InvalidateRect, PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY, STRETCH_BLT_MODE, SetStretchBltMode,
     StretchDIBits,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HC_ACTION, MSLLHOOKSTRUCT,
-    RegisterClassExW, SetWindowPos, SetWindowsHookExW, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyWindow,
+    GetClientRect, GetCursorPos, HCURSOR, HTCLIENT, HC_ACTION, ICONINFO, IDC_ARROW, LoadCursorW,
+    MSLLHOOKSTRUCT, RegisterClassExW, SetCursor, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -136,6 +137,352 @@ impl Dib {
     }
 }
 
+/* ============================================================
+ *  远端指针形状 → 系统光标
+ *
+ *  原生画面弹窗整块盖住画布，前端那条「远端形状 → canvas 的 CSS cursor」
+ *  通路到不了画面区；加上窗口类没设类光标（`hCursor` 为 NULL）、窗口过程
+ *  也不回 `WM_SETCURSOR`，鼠标进画面区时系统会**保留上一个窗口的形状**
+ *  （实测：从「画质」按钮进来一直是手形，过一会才恢复）。
+ *
+ *  这里把 RDP 的指针形状帧接过来：解析 → 按画面缩放比缩放 → `CreateIconIndirect`
+ *  做成 `HCURSOR`，由 `WM_SETCURSOR` 设上去。
+ * ============================================================ */
+
+/// 远端指针形状（已解析，尚未建成 `HCURSOR`）
+///
+/// `rgba` 是**直通（非预乘）alpha 的 RGBA**，自上而下逐行排列。
+/// 客户端没开 `with_pointer_software_rendering`，协议栈按
+/// `PointerBitmapTarget::Accelerated` 解码（`ironrdp-graphics/pointer.rs`：
+/// 只有 Software 才预乘），所以 RGB 可以直接用，不必反预乘——Windows 的
+/// 32 位光标 DIB 要的也正是直通 alpha。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PointerShape {
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: Vec<u8>,
+}
+
+/// 远端指针形状帧：`[kind:u8][w:u16][h:u16][hx:u16][hy:u16][RGBA...]`（大端）
+///
+/// 返回 `(kind, 位图)`：kind 0 系统默认、1 隐藏时不带位图，只有 2 带。
+fn parse_pointer(payload: &[u8]) -> Option<(u8, Option<PointerShape>)> {
+    if payload.len() < 9 {
+        return None;
+    }
+    let kind = payload[0];
+    let width = u16::from_be_bytes([payload[1], payload[2]]);
+    let height = u16::from_be_bytes([payload[3], payload[4]]);
+    let hotspot_x = u16::from_be_bytes([payload[5], payload[6]]);
+    let hotspot_y = u16::from_be_bytes([payload[7], payload[8]]);
+    if kind != 2 {
+        return Some((kind, None));
+    }
+    // 远端指针上限 384×384（MS-RDPBCGR）：超出的头只当中毒帧丢掉
+    if width == 0 || height == 0 || width > 384 || height > 384 {
+        return None;
+    }
+    let need = width as usize * height as usize * 4;
+    if payload.len() < 9 + need {
+        return None;
+    }
+    Some((
+        kind,
+        Some(PointerShape {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba: payload[9..9 + need].to_vec(),
+        }),
+    ))
+}
+
+/// 按画面缩放比缩位图（最近邻），热点同比缩放
+///
+/// 1:1 是常态（远端按画面区的物理像素渲染），缩放比 1 时原样返回。
+/// 适应窗口 / 切换缩放模式时不缩放，光标就会明显比画面里的东西大一圈小一圈。
+fn scale_pointer(shape: &PointerShape, scale: f64) -> PointerShape {
+    let scale = scale.clamp(0.25, 4.0);
+    if (scale - 1.0).abs() <= 0.02 {
+        return shape.clone();
+    }
+    let sw = shape.width as usize;
+    let sh = shape.height as usize;
+    let w = ((sw as f64 * scale).round() as usize).clamp(1, 384);
+    let h = ((sh as f64 * scale).round() as usize).clamp(1, 384);
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let sy = (y * sh / h).min(sh - 1);
+        for x in 0..w {
+            let sx = (x * sw / w).min(sw - 1);
+            let si = (sy * sw + sx) * 4;
+            let di = (y * w + x) * 4;
+            rgba[di..di + 4].copy_from_slice(&shape.rgba[si..si + 4]);
+        }
+    }
+    PointerShape {
+        width: w as u16,
+        height: h as u16,
+        // 热点跟着缩放，且不许越界（越界的光标点下去会偏出去）
+        hotspot_x: ((shape.hotspot_x as f64 * scale).round() as u16).min(w as u16 - 1),
+        hotspot_y: ((shape.hotspot_y as f64 * scale).round() as u16).min(h as u16 - 1),
+        rgba,
+    }
+}
+
+/// 光标句柄：销毁要在换下来之后（见 `CursorState::want` 的 retired）
+struct Cur(HCURSOR);
+unsafe impl Send for Cur {}
+unsafe impl Sync for Cur {}
+
+impl Drop for Cur {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyCursor(self.0) };
+    }
+}
+
+/// 此刻该用的光标
+enum Want {
+    /// 系统箭头（远端没给形状 / 说用默认）
+    Arrow,
+    /// 不显示（远端隐藏指针，画面里自己画了，或远端根本不出指针）
+    Hidden,
+    /// 远端自绘的形状
+    Custom(HCURSOR),
+}
+
+/// 光标状态
+///
+/// 形状来自网络线程（`feed`），`HCURSOR` 只在 UI 线程建与用；
+/// 两者共用一把锁：句柄被换掉时，不能让仍在 `SetCursor` 的那次拿到野句柄。
+struct CursorState {
+    /// 远端报告的 kind：0 系统默认 / 1 隐藏 / 2 位图
+    kind: u8,
+    /// kind=2 时的形状
+    shape: Option<PointerShape>,
+    /// 已建好的句柄（kind=2 且建成功时有）
+    handle: Option<Cur>,
+    /// 建句柄时用的缩放比
+    scale: f64,
+}
+
+impl Default for CursorState {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            shape: None,
+            handle: None,
+            scale: 0.0,
+        }
+    }
+}
+
+impl CursorState {
+    /// 记一份新形状（网络线程）；返回被换下来的旧句柄，由调用方在设好新光标后销毁
+    fn feed(&mut self, payload: &[u8]) -> Option<Cur> {
+        let (kind, shape) = parse_pointer(payload)?;
+        // 形状没变就别重建：远端在指针经过同一类控件时会重复发同一张位图
+        if self.kind == kind && self.shape == shape {
+            return None;
+        }
+        self.kind = kind;
+        self.shape = shape;
+        // 归零 = 下次取用时重建（旧句柄在这里被换下来）
+        self.scale = 0.0;
+        self.handle.take()
+    }
+
+    /// 取此刻该用的光标（UI 线程）；缩放比变了就重建
+    ///
+    /// 被替换下来的旧句柄塞进 `retired` 而不是就地销毁：调用方要先把它
+    /// `SetCursor` 换下去再销毁，否则销毁的可能是此刻正在显示的那个。
+    fn want(&mut self, scale: f64, retired: &mut Vec<Cur>) -> Want {
+        if self.kind != 2 {
+            if let Some(old) = self.handle.take() {
+                retired.push(old);
+            }
+            return if self.kind == 1 {
+                Want::Hidden
+            } else {
+                Want::Arrow
+            };
+        }
+        if self.handle.is_none() || (self.scale - scale).abs() > 0.001 {
+            let built = self
+                .shape
+                .as_ref()
+                .and_then(|s| build_cursor(&scale_pointer(s, scale)));
+            if let Some(old) = self.handle.take() {
+                retired.push(old);
+            }
+            self.handle = built.map(Cur);
+            self.scale = scale;
+        }
+        match &self.handle {
+            Some(Cur(h)) => Want::Custom(*h),
+            None => Want::Arrow,
+        }
+    }
+}
+
+/// 把 RGBA 位图做成 Windows 光标
+///
+/// 图标/光标要**自下而上**的 DIB（`biHeight` 为正），远端给的是自上而下，
+/// 这里逐行倒着填。掩码用 1bpp 单色位图：alpha=0 处置 1（透明）——32 位光标
+/// 主要看 alpha，掩码只是不认 alpha 的路径（命中测试、老式取值）的兜底。
+fn build_cursor(shape: &PointerShape) -> Option<HCURSOR> {
+    let w = shape.width as i32;
+    let h = shape.height as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    if shape.rgba.len() < wu * hu * 4 {
+        return None;
+    }
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            // 正高度 = 自下而上
+            biHeight: h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD::default(); 1],
+    };
+    let hdc = unsafe { GetDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+    let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+    let created = unsafe { CreateDIBSection(Some(hdc), &mut info, DIB_RGB_COLORS, &mut bits, None, 0) };
+    unsafe {
+        let _ = ReleaseDC(None, hdc);
+    }
+    let color = match created {
+        Ok(bitmap) if !bits.is_null() => bitmap,
+        _ => return None,
+    };
+    // 源：自上而下 RGBA；DIB：自下而上 BGRA
+    let src = shape.rgba.as_slice();
+    let dst = bits as *mut u8;
+    for y in 0..hu {
+        let dy = hu - 1 - y;
+        for x in 0..wu {
+            let si = (y * wu + x) * 4;
+            let di = (dy * wu + x) * 4;
+            unsafe {
+                *dst.add(di) = src[si + 2];
+                *dst.add(di + 1) = src[si + 1];
+                *dst.add(di + 2) = src[si];
+                *dst.add(di + 3) = src[si + 3];
+            }
+        }
+    }
+    // 掩码：1bpp，行按 WORD（2 字节）对齐——CreateBitmap 的要求
+    let row = wu.div_ceil(16) * 2;
+    let mut mask = vec![0u8; row * hu];
+    for y in 0..hu {
+        let dy = hu - 1 - y;
+        for x in 0..wu {
+            if src[(y * wu + x) * 4 + 3] == 0 {
+                mask[dy * row + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    let mask_bitmap =
+        unsafe { CreateBitmap(w, h, 1, 1, Some(mask.as_ptr() as *const core::ffi::c_void)) };
+    let icon_info = ICONINFO {
+        fIcon: false.into(),
+        xHotspot: shape.hotspot_x as u32,
+        yHotspot: shape.hotspot_y as u32,
+        hbmMask: mask_bitmap,
+        hbmColor: color,
+    };
+    let icon = unsafe { CreateIconIndirect(&icon_info) };
+    // 光标对象已经把两张位图拷走了，这两份可以立刻释放
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ::from(mask_bitmap));
+        let _ = DeleteObject(HGDIOBJ::from(color));
+    }
+    // `HICON` 与 `HCURSOR` 都是句柄，只换类型
+    icon.ok().map(|i| HCURSOR(i.0))
+}
+
+/// 画面缩放比（画面区物理像素 ÷ 远端像素）
+fn picture_scale(inner: &Arc<Inner>) -> f64 {
+    let geom = *inner.shared.geom.lock().unwrap();
+    let (_, _, pw, ph) = geom.picture();
+    let (rw, rh) = geom.remote;
+    let dpr = if geom.dpr > 0.0 { geom.dpr } else { 1.0 };
+    if rw == 0 || rh == 0 || pw <= 0.0 || ph <= 0.0 {
+        return dpr;
+    }
+    (pw * dpr / rw as f64).min(ph * dpr / rh as f64).clamp(0.25, 4.0)
+}
+
+/// 光标此刻是否落在这块画面上
+fn cursor_inside(inner: &Arc<Inner>) -> bool {
+    let rect = *inner.rect.lock().unwrap();
+    if rect.2 <= 0 || rect.3 <= 0 {
+        return false;
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    pt.x >= rect.0 && pt.x < rect.0 + rect.2 && pt.y >= rect.1 && pt.y < rect.1 + rect.3
+}
+
+/// 真的把系统光标设成 `want`
+///
+/// 注意 `SetCursor` 的返回值是「换下来的旧句柄」，不是设上去的那个，用不上。
+fn set_system_cursor(want: &Want) {
+    let target = unsafe {
+        match want {
+            // 类里没设 `hCursor`（NULL），必须自己设：不设的话系统保留
+            // 上一个窗口的形状（「鼠标过一会才正常」就是这么来的）
+            Want::Arrow => LoadCursorW(None, IDC_ARROW).ok(),
+            Want::Hidden => None,
+            Want::Custom(handle) => Some(*handle),
+        }
+    };
+    unsafe {
+        let _ = SetCursor(target);
+    }
+}
+
+/// 重设光标（UI 线程）
+///
+/// `set_now=false` 时只更新状态、不碰系统光标：`SetCursor` 是**线程级**状态，
+/// 弹窗与 webview 同属 UI 线程，光标不在画面上时调它会把 webview 上的形状
+/// 一起改掉，要等下一次鼠标移动才恢复。
+fn refresh_cursor(inner: &Arc<Inner>, set_now: bool) {
+    let set = set_now && cursor_inside(inner);
+    let scale = picture_scale(inner);
+    let mut retired = Vec::new();
+    // 锁要一直拿到 `SetCursor` 之后：句柄的所有权在这把锁里，
+    // 中途放开可能被网络线程换掉，`SetCursor` 就用到已销毁的句柄
+    let mut st = inner.cursor.lock().unwrap();
+    let want = st.want(scale, &mut retired);
+    if set {
+        set_system_cursor(&want);
+    }
+    drop(st);
+    // 新的已经设上去了（这次不设说明光标不在这块画面上），现在才销毁旧的
+    drop(retired);
+}
+
 /// 窗口过程要用的状态
 struct Inner {
     shared: Arc<Shared>,
@@ -155,6 +502,8 @@ struct Inner {
     presents: std::sync::atomic::AtomicUsize,
     /// 上屏耗时累计（诊断用：每 60 次打一条平均耗时）
     blit_ms: std::sync::atomic::AtomicU64,
+    /// 远端指针形状与已建好的光标
+    cursor: Mutex<CursorState>,
 }
 
 impl Inner {
@@ -169,6 +518,9 @@ impl Inner {
         if pw <= 0.0 || ph <= 0.0 {
             // 隐藏：矩形置零 = 让原生视图退场（浮层让位、切走工作台）。
             // 必须真的把窗口藏起来——只挪位置不生效，窗口会浮在页面上。
+            // 矩形也要归零：藏起来的窗口不该再被「滚轮命中了哪块画面」
+            // 「光标在不在画面上」这些判据认出来（它们只按矩形判断）。
+            *self.rect.lock().unwrap() = (0, 0, 0, 0);
             let _ = unsafe { ShowWindow(hwnd.raw(), SW_HIDE) };
             return;
         }
@@ -304,6 +656,7 @@ impl PlatformView {
             rect: Mutex::new((0, 0, 0, 0)),
             presents: std::sync::atomic::AtomicUsize::new(0),
             blit_ms: std::sync::atomic::AtomicU64::new(0),
+            cursor: Mutex::new(CursorState::default()),
             owner: Win(owner),
             hwnd: Mutex::new(None),
         });
@@ -374,6 +727,21 @@ impl PlatformView {
         let _ = self.app.run_on_main_thread(move || {
             this.gate.release();
             this.present();
+        });
+    }
+
+    /// 远端指针形状变了（任意线程）
+    ///
+    /// 形状要**立刻**生效：光标就压在画面上，等下一次鼠标移动才换会有一段
+    /// 明显的「错光标」。`SetCursor` 只能在窗口所在线程调，所以切到主线程设。
+    /// 光标不在这块画面上时只更新状态（见 `refresh_cursor` 的说明）。
+    pub fn set_pointer(&self, payload: &[u8]) {
+        // 换下来的旧句柄先扣着：等新的设上去之后再销毁
+        let retired = self.inner.cursor.lock().unwrap().feed(payload);
+        let inner = self.inner.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            refresh_cursor(&inner, true);
+            drop(retired);
         });
     }
 
@@ -564,6 +932,8 @@ fn register_class() {
             cbWndExtra: 0,
             hInstance: module_instance().into(),
             hIcon: Default::default(),
+            // 类光标留空：光标由窗口过程在 `WM_SETCURSOR` 里按远端的指针形状设。
+            // 设成 IDC_ARROW 会让自定义形状（远端给的工字/手形/缩放箭头）失效。
             hCursor: Default::default(),
             hbrBackground: Default::default(),
             lpszMenuName: PCWSTR::null(),
@@ -593,6 +963,21 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            // 光标进入画面区：这个窗口必须自己设光标。
+            // 窗口类没设类光标（`hCursor` 是 NULL），不回这一条的话系统会
+            // 保留上一个窗口的形状——从手形按钮进来，画面区就一直是指针手形，
+            // 「鼠标过一会才正常」正是这么来的。
+            let hit = (lparam.0 & 0xffff) as u32;
+            if hit == HTCLIENT {
+                refresh_cursor(&inner, true);
+                // 返回 TRUE 表示「已处理」：不返回的话系统会按类光标
+                // （NULL）再处理一遍，等于白设
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_MOUSEMOVE => {
             send_pointer(&inner, lparam);
             LRESULT(0)
@@ -775,5 +1160,115 @@ mod tests {
     fn 尺寸非法时退回半色调() {
         assert_eq!(stretch_mode(0, 0, 100, 100), HALFTONE);
         assert_eq!(stretch_mode(100, 100, 0, 0), HALFTONE);
+    }
+
+    /* ---------- 远端指针形状 ---------- */
+
+    /// 造一帧指针形状（与 `rdp.rs` 的 `pointer_payload_header` 同格式）
+    fn pointer_frame(kind: u8, w: u16, h: u16, hx: u16, hy: u16, rgba: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind];
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&hx.to_be_bytes());
+        out.extend_from_slice(&hy.to_be_bytes());
+        out.extend_from_slice(rgba);
+        out
+    }
+
+    fn shape_of(w: u16, h: u16, hx: u16, hy: u16, rgba: &[u8]) -> PointerShape {
+        PointerShape {
+            width: w,
+            height: h,
+            hotspot_x: hx,
+            hotspot_y: hy,
+            rgba: rgba.to_vec(),
+        }
+    }
+
+    #[test]
+    fn 指针帧按大端解出形状与热点() {
+        let rgba = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let frame = pointer_frame(2, 2, 1, 1, 0, &rgba);
+        let (kind, shape) = parse_pointer(&frame).expect("帧应解析成功");
+        assert_eq!(kind, 2);
+        let shape = shape.expect("kind=2 应带位图");
+        assert_eq!((shape.width, shape.height), (2, 1));
+        assert_eq!((shape.hotspot_x, shape.hotspot_y), (1, 0));
+        assert_eq!(shape.rgba, rgba);
+    }
+
+    #[test]
+    fn 系统默认与隐藏不带位图() {
+        for kind in [0u8, 1] {
+            let frame = pointer_frame(kind, 0, 0, 0, 0, &[]);
+            let (got, shape) = parse_pointer(&frame).expect("帧应解析成功");
+            assert_eq!(got, kind);
+            assert!(shape.is_none());
+        }
+    }
+
+    #[test]
+    fn 长度不足或尺寸离谱的帧丢掉() {
+        // 位图不够长
+        assert!(parse_pointer(&pointer_frame(2, 4, 4, 0, 0, &[0; 8])).is_none());
+        // 超过远端上限 384×384
+        let big = vec![0u8; 400 * 4];
+        assert!(parse_pointer(&pointer_frame(2, 400, 1, 0, 0, &big)).is_none());
+        // 头都不完整
+        assert!(parse_pointer(&[2, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn 缩放比为一保持原样() {
+        let shape = shape_of(2, 2, 1, 1, &[9; 16]);
+        assert_eq!(scale_pointer(&shape, 1.0), shape);
+        // 差在 2% 以内也算 1:1（跟着画面轻微缩放不该重建光标）
+        assert_eq!(scale_pointer(&shape, 1.01), shape);
+    }
+
+    #[test]
+    fn 缩放位图并同步热点() {
+        // 4×4 缩到一半：2×2，热点 (2,2) → (1,1)
+        let mut rgba = Vec::new();
+        for i in 0..16u8 {
+            rgba.extend_from_slice(&[i, i, i, 255]);
+        }
+        let shape = shape_of(4, 4, 2, 2, &rgba);
+        let small = scale_pointer(&shape, 0.5);
+        assert_eq!((small.width, small.height), (2, 2));
+        assert_eq!((small.hotspot_x, small.hotspot_y), (1, 1));
+        assert_eq!(small.rgba.len(), 2 * 2 * 4);
+        // 左上角取到原图左上角那一格
+        assert_eq!(small.rgba[0..4], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn 缩小后热点不越界() {
+        let shape = shape_of(4, 4, 3, 3, &[255; 64]);
+        let small = scale_pointer(&shape, 0.25); // 1×1
+        assert_eq!((small.width, small.height), (1, 1));
+        assert_eq!((small.hotspot_x, small.hotspot_y), (0, 0));
+    }
+
+    #[test]
+    fn 重复的指针帧不重建光标() {
+        let mut st = CursorState::default();
+        let frame = pointer_frame(2, 1, 1, 0, 0, &[0, 0, 0, 0]);
+        assert!(st.feed(&frame).is_none());
+        assert_eq!(st.kind, 2);
+        // 同一张位图再来一次：不该把已有句柄换下来
+        assert!(st.feed(&frame).is_none());
+    }
+
+    #[test]
+    fn 隐藏与默认都不碰自定义句柄() {
+        let mut st = CursorState::default();
+        st.feed(&pointer_frame(1, 0, 0, 0, 0, &[]));
+        let mut retired = Vec::new();
+        assert!(matches!(st.want(1.0, &mut retired), Want::Hidden));
+        assert!(retired.is_empty());
+        st.feed(&pointer_frame(0, 0, 0, 0, 0, &[]));
+        assert!(matches!(st.want(1.0, &mut retired), Want::Arrow));
+        assert!(retired.is_empty());
     }
 }

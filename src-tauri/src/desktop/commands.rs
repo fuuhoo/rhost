@@ -471,8 +471,13 @@ pub async fn connect_desktop(
         }
     });
     let pointer_channel = channel.clone();
+    // 原生视图整块盖住画布：指针形状除了送前端（画布兜底路径要它设 CSS 光标），
+    // 也要交给原生视图——它才负责画面区里真正显示的那个系统光标
+    let pointer_registry = registry.inner().clone();
+    let pointer_sid = sid.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(payload) = pointer_rx.recv().await {
+            pointer_registry.set_pointer(&pointer_sid, &payload);
             if pointer_channel
                 .send(raw(encode_frame(FRAME_DESKTOP_POINTER, &payload)))
                 .is_err()
