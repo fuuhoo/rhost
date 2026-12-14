@@ -45,14 +45,20 @@ pub(crate) const IO_INTERVAL_ROUNDS: u32 = 15;
 ///   是否存在判定**（cgroup v2 统一层级的标志），不能用 `system.slice` 目录
 ///   是否存在——容器内 cgroup namespace 隔离后看不到它，非 systemd 发行版
 ///   也没有，会把「v2 但没有 systemd 层级」误判成 v1；
-/// - `io:units:yes|no` 标记有没有 systemd 服务层级（`system.slice` 在否），
-///   用于区分「没启用 io 控制器」与「根本没有 systemd 层级」；
-/// - 每个 `io:/system.slice/<unit>` 标记其后的 `io.stat` 行归属该 cgroup
-///   （`${f%/io.stat}` 先剥掉文件名，marker 里是干净的 cgroup 目录路径，
-///   否则跨轮做差值的主键会带上 `/io.stat`）；
-/// - 同时扫 `system.slice`（系统服务）与 `user.slice`（用户级服务/rootless
-///   podman），`[ -r ]` 兜住无权限/无 io 控制器的目录，busybox 的 sh 同样可跑。
-pub(crate) const IO_SCRIPT_SECTION: &str = "echo @@IO@@\ncat /proc/diskstats 2>/dev/null\necho @@IOSVC@@\nif [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi; for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do for f in \"$base\"/*/io.stat; do [ -r \"$f\" ] || continue; d=${f%/io.stat}; echo \"io:${d#/sys/fs/cgroup}\"; cat \"$f\"; done; done; else echo io:v1; fi\n";
+/// - `io:units:yes|no` 标记服务层级是否可用：v2 看 `system.slice`（systemd
+///   单元与容器 scope 都在这层），v1 看 `blkio` 目录（blkio 控制器）；
+/// - 每个 `io:<path>` 标记其后的计数行归属哪个 cgroup
+///   （`${f%/<文件名>}` 先剥掉文件名，marker 里是干净的 cgroup 目录路径，
+///   否则跨轮做差值的主键会带上文件名）；
+/// - v2 扫 `system.slice` 与 `user.slice`（用户级服务/rootless podman），
+///   读 `io.stat`（`rbytes=`/`wbytes=`）；
+/// - v1（CentOS 7 / RHEL 7 等，内核 3.x）扫 `blkio` 下的服务目录，读
+///   `blkio.io_service_bytes`，脚本侧用 awk 归一成同样的 `rbytes=`/`wbytes=`
+///   格式，解析端只需认一种行格式。老内核该文件只有 `maj:min 数值` 一列
+///   （读写合计不可拆分），此时输出 `legacy=`，解析端跳过该服务——宁可少列
+///   也不能把合计当成读速率报出去。
+/// - `[ -r ]` 兜住无权限/不存在的目录，busybox 的 sh 同样可跑。
+pub(crate) const IO_SCRIPT_SECTION: &str = "echo @@IO@@\ncat /proc/diskstats 2>/dev/null\necho @@IOSVC@@\nif [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi; for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do for f in \"$base\"/*/io.stat; do [ -r \"$f\" ] || continue; d=${f%/io.stat}; echo \"io:${d#/sys/fs/cgroup}\"; cat \"$f\"; done; done; else echo io:v1; if [ -d /sys/fs/cgroup/blkio ]; then echo io:units:yes; for f in /sys/fs/cgroup/blkio/*/blkio.io_service_bytes /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do [ -r \"$f\" ] || continue; d=${f%/blkio.io_service_bytes}; b=${d##*/}; case \"$b\" in *.slice) continue;; esac; echo \"io:${d#/sys/fs/cgroup/blkio}\"; awk '{ if ($2==\"Read\") r+=$3; else if ($2==\"Write\") w+=$3; else if ($2 ~ /^[0-9]+$/) lg+=$2 } END { if (lg>0 && r==0 && w==0) print \"rbytes=0 wbytes=0 legacy=\" lg; else print \"rbytes=\" r \" wbytes=\" w }' \"$f\"; done; else echo io:units:no; fi; fi\n";
 
 /// 单个整块设备的累计读写字节
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +189,8 @@ pub(crate) fn parse_diskstats(text: &str) -> Vec<DevCounters> {
 /// - 是 v2 有 systemd 层级却一个 `io.stat` 都读不到 → io 控制器没在
 ///   `cgroup.subtree_control` 里委派，采集本身失败。
 pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&'static str>) {
-    let mut supported = false;
+    // 版本标记只用来挑降级文案；「能不能按服务统计」最终由「读到服务数据」决定
+    let mut is_v2 = false;
     let mut has_units = false;
     let mut cur: Option<String> = None;
     let mut acc: HashMap<String, (u64, u64)> = HashMap::new();
@@ -192,11 +199,11 @@ pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&
         if let Some(rest) = trimmed.strip_prefix("io:") {
             match rest.trim() {
                 "v2" => {
-                    supported = true;
+                    is_v2 = true;
                     cur = None;
                 }
                 "v1" => {
-                    supported = false;
+                    is_v2 = false;
                     cur = None;
                 }
                 "units:yes" => {
@@ -220,12 +227,21 @@ pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&
         };
         let mut read = 0u64;
         let mut write = 0u64;
+        let mut legacy = false;
         for kv in trimmed.split_whitespace() {
             if let Some(v) = kv.strip_prefix("rbytes=") {
                 read = v.parse().unwrap_or(0);
             } else if let Some(v) = kv.strip_prefix("wbytes=") {
                 write = v.parse().unwrap_or(0);
+            } else if kv.starts_with("legacy=") {
+                // 老内核的 blkio.io_service_bytes 只有读写合计、不可拆分：
+                // 宁可跳过这个服务，也不能把合计当成读速率报出去
+                legacy = true;
             }
+        }
+        if legacy {
+            acc.remove(path);
+            continue;
         }
         if let Some(entry) = acc.get_mut(path) {
             entry.0 = entry.0.saturating_add(read);
@@ -239,18 +255,24 @@ pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&
     // 路径排序：同一份输入多次解析结果稳定，便于单测与跨轮差值调试
     services.sort_by(|a, b| a.path.cmp(&b.path));
 
-    // 三种降级分清：v1 / 无 systemd 层级 / io 控制器未启用
-    let reason = if !supported {
-        Some("该主机使用 cgroup v1，无服务级 IO 统计")
-    } else if !has_units {
-        Some("该主机无 systemd 服务层级（容器或非 systemd 系统）")
+    // 三种降级分清：v1 无 blkio / v2 无 systemd 层级 / io 控制器未启用
+    let reason = if !has_units {
+        Some(if is_v2 {
+            "该主机无 systemd 服务层级（容器或非 systemd 系统）"
+        } else {
+            "该主机使用 cgroup v1，未启用 blkio 控制器"
+        })
     } else if services.is_empty() {
-        Some("该主机 cgroup 未启用 io 控制器")
+        Some(if is_v2 {
+            "该主机 cgroup 未启用 io 控制器"
+        } else {
+            "该主机 cgroup v1 的 blkio 无可读数据"
+        })
     } else {
         None
     };
     // 只有真的拿到服务数据才算「支持按服务统计」
-    let supported = supported && reason.is_none();
+    let supported = reason.is_none();
     (supported, services, reason)
 }
 
@@ -266,6 +288,10 @@ pub(crate) fn io_rate(prev: u64, cur: u64, secs: f64) -> f64 {
 /// 容器 scope 形如 `docker-<64hex>.scope`、`cri-containerd-<id>.scope`、
 /// `libpod-<id>.scope`（podman），名称能从 docker 名称缓存里查到就用容器名，
 /// 查不到退 12 位短 ID（与 `docker ps` 的短 ID 一致）。
+///
+/// cgroup v1（CentOS 7 等）的容器目录是纯 64 位 hex（`/docker/<id>`），没有
+/// `docker-` 前缀也没有 `.scope` 后缀——按「纯 hex 就当容器 id」识别，
+/// 否则会被当成 systemd 单元显示成裸 id 名字。
 fn service_label(path: &str, names: &HashMap<String, String>) -> (String, &'static str) {
     let last = path.rsplit('/').next().unwrap_or(path);
     if let Some(stem) = last
@@ -283,6 +309,16 @@ fn service_label(path: &str, names: &HashMap<String, String>) -> (String, &'stat
                 .unwrap_or_else(|| id.chars().take(12).collect());
             return (name, "ctr");
         }
+    }
+    // v1 的容器目录：纯 hex（12~64 位）
+    if last.len() >= 12
+        && last.len() <= 64
+        && last.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        let name = container_name_for(names, &last.to_ascii_lowercase())
+            .map(str::to_string)
+            .unwrap_or_else(|| last.chars().take(12).collect());
+        return (name, "ctr");
     }
     (last.to_string(), "svc")
 }
@@ -488,6 +524,71 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
         assert!(svcs.is_empty());
         // 原因要具体：不能只说「不支持」，用户得知道是 cgroup 版本问题
         assert!(reason.unwrap().contains("cgroup v1"));
+    }
+
+    #[test]
+    fn io_services_cgroup_v1_blkio_supported() {
+        // CentOS 7 / RHEL 7（内核 3.x）：cgroup v1，但有 blkio 控制器，
+        // 脚本把 blkio.io_service_bytes 归一成 rbytes=/wbytes=
+        let text = "\
+io:v1
+io:units:yes
+io:/system.slice/nginx.service
+rbytes=12345 wbytes=6789
+io:/docker/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+rbytes=7 wbytes=8
+";
+        let (supported, svcs, reason) = parse_io_services(text);
+        assert!(supported, "v1 + blkio 也应支持，原因：{reason:?}");
+        assert!(reason.is_none());
+        assert_eq!(svcs.len(), 2);
+        let nginx = svcs
+            .iter()
+            .find(|s| s.path.ends_with("nginx.service"))
+            .expect("nginx");
+        assert_eq!(nginx.read, 12345);
+        assert_eq!(nginx.write, 6789);
+        // v1 的容器目录是纯 hex：应识别成容器并查到名称
+        let mut names = HashMap::new();
+        names.insert(
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string(),
+            "my-app".to_string(),
+        );
+        let ctr = svcs
+            .iter()
+            .find(|s| s.path.starts_with("/docker/"))
+            .expect("docker dir");
+        let (name, kind) = service_label(&ctr.path, &names);
+        assert_eq!(kind, "ctr");
+        assert_eq!(name, "my-app");
+    }
+
+    #[test]
+    fn io_services_cgroup_v1_legacy_format_skipped() {
+        // 老内核的 blkio.io_service_bytes 只有读写合计、不可拆分 → 跳过该服务，
+        // 宁可少列也不能把合计当成读速率
+        let text = "\
+io:v1
+io:units:yes
+io:/system.slice/old.service
+rbytes=0 wbytes=0 legacy=19134
+io:/system.slice/new.service
+rbytes=100 wbytes=200
+";
+        let (supported, svcs, reason) = parse_io_services(text);
+        assert!(supported);
+        assert!(reason.is_none());
+        assert_eq!(svcs.len(), 1);
+        assert!(svcs[0].path.ends_with("new.service"));
+    }
+
+    #[test]
+    fn io_services_cgroup_v1_without_blkio() {
+        // v1 但没挂 blkio 控制器 → 不支持
+        let (supported, svcs, reason) = parse_io_services("io:v1\nio:units:no\n");
+        assert!(!supported);
+        assert!(svcs.is_empty());
+        assert!(reason.unwrap().contains("blkio"));
     }
 
     #[test]
