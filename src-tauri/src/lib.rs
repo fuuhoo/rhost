@@ -18,6 +18,57 @@ mod store;
 mod sysmon;
 mod toolbox;
 
+/// 磁盘 IO 采集的 e2e 辅助接口（供集成测试在真实主机上跑采集脚本）。
+/// 内部模块 `metrics` 是私有的，集成测试拿不到脚本与解析函数，这里开两个薄封装。
+/// 只读、无副作用：只是把常量和纯函数暴露出来。
+pub mod test_helpers {
+    use crate::metrics::io;
+
+    /// 采集到的单个服务的累计字节（对外结构，不暴露内部类型）
+    #[derive(Debug, Clone)]
+    pub struct IoServiceSample {
+        /// cgroup 路径
+        pub path: String,
+        /// 累计读字节
+        pub read: u64,
+        /// 累计写字节
+        pub write: u64,
+    }
+
+    /// 磁盘 IO 采集脚本（与采集器用的同一段）
+    pub fn io_script_for_test() -> String {
+        io::IO_SCRIPT_SECTION.to_string()
+    }
+
+    /// 解析 IO 采集脚本的输出，返回
+    /// `(能否按服务统计, 服务列表, 降级原因, 数据来源)`
+    pub fn parse_io_services_for_test(
+        raw: &str,
+    ) -> (
+        bool,
+        Vec<IoServiceSample>,
+        Option<&'static str>,
+        &'static str,
+    ) {
+        let (supported, services, reason, source) = io::parse_io_services(raw);
+        let services = services
+            .into_iter()
+            .map(|s| IoServiceSample {
+                path: s.path,
+                read: s.read,
+                write: s.write,
+            })
+            .collect();
+        (supported, services, reason, source)
+    }
+
+    /// 从系统钥匙串读某台主机保存的密码（e2e 用：免得手工往环境变量里塞密码）。
+    /// 复用应用真实的凭据存储路径，顺带验证「密码存在钥匙串」这条链路。
+    pub fn stored_password_for_test(host_id: &str) -> Option<String> {
+        crate::store::keyring_get(host_id).ok().flatten()
+    }
+}
+
 use applog::events as ev;
 use ssh::manager::SessionManager;
 use tauri::{Manager, RunEvent, WebviewUrl, webview::WebviewWindowBuilder};
