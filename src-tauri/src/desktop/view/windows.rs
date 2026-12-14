@@ -599,8 +599,7 @@ fn set_clipboard_file_list(paths: &[std::path::PathBuf]) -> bool {
 }
 
 /// 处理一次文件拖放：写剪贴板 + 通知前端
-fn handle_file_drop(hdrop: HDROP) {
-    let paths = dropped_paths(hdrop);
+fn handle_file_drop(hdrop: HDROP) {    let paths = dropped_paths(hdrop);
     unsafe {
         DragFinish(hdrop);
     }
@@ -1104,7 +1103,29 @@ fn register_class() {
 }
 
 /// 窗口过程
+/// 窗口过程
+///
+/// **panic 不能跨出这个函数**：它是 `extern "system"`，panic 越过 FFI 边界会
+/// 直接终止整个进程（退出码 0xc000041d），连带把用户所有会话一起带走。
+/// 这里用 `catch_unwind` 兜住：窗口过程里出错，最多这一次消息不处理。
 unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        window_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            log::error!("窗口过程处理消息 0x{msg:X} 时出错，已拦下（否则整个应用会被拖死）");
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
