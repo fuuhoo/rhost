@@ -54,11 +54,97 @@ pub(crate) const IO_INTERVAL_ROUNDS: u32 = 15;
 ///   读 `io.stat`（`rbytes=`/`wbytes=`）；
 /// - v1（CentOS 7 / RHEL 7 等，内核 3.x）扫 `blkio` 下的服务目录，读
 ///   `blkio.io_service_bytes`，脚本侧用 awk 归一成同样的 `rbytes=`/`wbytes=`
-///   格式，解析端只需认一种行格式。老内核该文件只有 `maj:min 数值` 一列
-///   （读写合计不可拆分），此时输出 `legacy=`，解析端跳过该服务——宁可少列
-///   也不能把合计当成读速率报出去。
+///   格式，解析端只需认一种行格式；
+/// - **v1 的两个坑（真机 CentOS 7.9 / 内核 3.10 实测）**：
+///   ① 该文件是 `Total <字节>` 单列格式（读写不可拆分），不是 `maj:min Read/Write`
+///   ——awk 要认这两种格式，只有 `Total` 时读写各算一半并在界面上标注口径；
+///   ② `blkio/docker/`、`blkio/system.slice/`、`blkio/user.slice/`、
+///   `blkio/machine.slice/` 都是**聚合层**（汇总其下所有子 cgroup），扫到会与
+///   子服务重复计数——脚本按目录名跳过，只取叶子服务目录；
+///   ③ blkio 计数可能**全为 0**（该机未启用 blkio 统计），此时 blkio 段没有有效
+///   数据，自动落到进程级兜底。
 /// - `[ -r ]` 兜住无权限/不存在的目录，busybox 的 sh 同样可跑。
-pub(crate) const IO_SCRIPT_SECTION: &str = "echo @@IO@@\ncat /proc/diskstats 2>/dev/null\necho @@IOSVC@@\nif [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi; for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do for f in \"$base\"/*/io.stat; do [ -r \"$f\" ] || continue; d=${f%/io.stat}; echo \"io:${d#/sys/fs/cgroup}\"; cat \"$f\"; done; done; else echo io:v1; nb=0; if [ -d /sys/fs/cgroup/blkio ]; then echo io:units:yes; for f in /sys/fs/cgroup/blkio/*/blkio.io_service_bytes /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do [ -r \"$f\" ] || continue; d=${f%/blkio.io_service_bytes}; b=${d##*/}; case \"$b\" in *.slice) continue;; esac; nb=$((nb+1)); echo \"io:${d#/sys/fs/cgroup/blkio}\"; awk '{ if ($2==\"Read\") r+=$3; else if ($2==\"Write\") w+=$3; else if ($2 ~ /^[0-9]+$/) lg+=$2 } END { if (lg>0 && r==0 && w==0) print \"rbytes=0 wbytes=0 legacy=\" lg; else print \"rbytes=\" r \" wbytes=\" w }' \"$f\"; done; else echo io:units:no; fi; if [ \"$nb\" -eq 0 ]; then echo @@IOPROC@@; np=0; for p in /proc/[0-9]*; do rb=''; wb=''; sp=''; { while read -r k v; do case \"$k\" in read_bytes:) rb=$v ;; write_bytes:) wb=$v ;; esac; done < \"$p/io\"; } 2>/dev/null; [ -n \"$rb\" ] || continue; while IFS=: read -r hid ctrl cpath; do case \"$ctrl\" in *blkio*) sp=$cpath; break ;; esac; done < \"$p/cgroup\" 2>/dev/null; [ -n \"$sp\" ] || continue; case \"$sp\" in /) continue ;; /*) ;; *) continue ;; esac; np=$((np+1)); echo \"iop:$sp $rb $wb\"; done; echo \"io:procn:$np\"; fi; fi\n";
+pub(crate) const IO_SCRIPT_SECTION: &str = concat!(
+    // ---- 整机设备累计扇区 ----
+    "echo @@IO@@\n",
+    "cat /proc/diskstats 2>/dev/null\n",
+    "echo @@IOSVC@@\n",
+    // ---- 分支：cgroup v2（统一层级）----
+    "if [ -f /sys/fs/cgroup/cgroup.controllers ]; then\n",
+    "  echo io:v2\n",
+    "  if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi\n",
+    "  for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do\n",
+    "    for f in \"$base\"/*/io.stat; do\n",
+    "      [ -r \"$f\" ] || continue\n",
+    "      d=${f%/io.stat}\n",
+    "      echo \"io:${d#/sys/fs/cgroup}\"\n",
+    "      cat \"$f\"\n",
+    "    done\n",
+    "  done\n",
+    // ---- 分支：cgroup v1（CentOS 7 等，内核 3.x）----
+    "else\n",
+    "  echo io:v1\n",
+    "  nb=0\n",
+    "  nz=0\n",
+    "  if [ -d /sys/fs/cgroup/blkio ]; then\n",
+    "    echo io:units:yes\n",
+    // 只扫叶子服务目录（blkio/<slice>/<service>/）：第一层是聚合层（汇总其下所有
+    // 子 cgroup），扫到会与子服务重复计数
+    "    for f in /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do\n",
+    "      [ -r \"$f\" ] || continue\n",
+    "      d=${f%/blkio.io_service_bytes}\n",
+    "      nb=$((nb+1))\n",
+    "      echo \"io:${d#/sys/fs/cgroup/blkio}\"\n",
+    // CentOS 7 的该文件是 `Total <字节>` 单列格式（读写不可拆分）；新内核是
+    // `<maj:min> Read/Write <字节>`。两种都认，只有 Total 时读写各算一半
+    "      v=$(awk '{ if ($2==\"Read\") r+=$3; else if ($2==\"Write\") w+=$3; \
+",
+    "                 else if ($2==\"Total\") t+=$3; else if ($1==\"Total\") t+=$2; \
+",
+    "                 else if ($2 ~ /^[0-9]+$/) lg+=$2 } \
+",
+    // 无论哪种格式都带上 total= 标记：调用方据此判断「该 cgroup 有没有实际 IO」
+    //（CentOS 7 上 blkio 统计未启用时全是 0，要转进程级兜底）
+    "               END { if (t>0) print \"rbytes=\" int(t/2) \" wbytes=\" int(t/2) \" total=\" t; \
+",
+    "                     else if (lg>0) print \"rbytes=0 wbytes=0 total=\" lg \" legacy=1\"; \
+",
+    "                     else print \"rbytes=0 wbytes=0 total=0\" }' \"$f\")\n",
+    "      echo \"$v\"\n",
+    // 该机 blkio 统计未启用时计数全 0 → 记下（后面转进程级兜底）
+    "      case \"$v\" in *\"total=0\"*) ;; *) nz=1 ;; esac\n",
+    "    done\n",
+    "  else\n",
+    "    echo io:units:no\n",
+    "  fi\n",
+    // ---- 进程级兜底：blkio 没产出服务、或计数全为 0（未启用）----
+    "  if [ \"$nb\" -eq 0 ] || [ \"$nz\" -eq 0 ]; then\n",
+    "    echo @@IOPROC@@\n",
+    "    np=0\n",
+    "    for p in /proc/[0-9]*; do\n",
+    "      rb=''; wb=''; sp=''; sn=''\n",
+    "      { while read -r k v; do\n",
+    "          case \"$k\" in read_bytes:) rb=$v ;; write_bytes:) wb=$v ;; esac\n",
+    "        done < \"$p/io\"; } 2>/dev/null\n",
+    "      [ -n \"$rb\" ] || continue\n",
+    // 服务路径：优先 blkio 行的 cgroup 路径；它是 / 时（进程在根 cgroup）退回
+    // name=systemd: 行的 systemd 层级路径
+    "      while IFS=: read -r hid ctrl cpath; do\n",
+    "        case \"$ctrl\" in\n",
+    "          *blkio*) [ \"$cpath\" != \"/\" ] && sp=$cpath ;;\n",
+    "          name=systemd:*) sn=$cpath ;;\n",
+    "        esac\n",
+    "      done < \"$p/cgroup\" 2>/dev/null\n",
+    "      [ -n \"$sp\" ] || sp=$sn\n",
+    "      [ -n \"$sp\" ] || continue\n",
+    "      case \"$sp\" in /) continue ;; /*) ;; *) continue ;; esac\n",
+    "      np=$((np+1))\n",
+    "      echo \"iop:$sp $rb $wb\"\n",
+    "    done\n",
+    "    echo \"io:procn:$np\"\n",
+    "  fi\n",
+    "fi\n",
+);
 
 /// 单个整块设备的累计读写字节
 #[derive(Debug, Clone, PartialEq)]
@@ -252,17 +338,22 @@ pub(crate) fn parse_io_services(
         let mut read = 0u64;
         let mut write = 0u64;
         let mut legacy = false;
+        // v1 的 `Total` 单列格式：读写不可拆分，脚本按各半归一
+        let mut split = false;
         for kv in trimmed.split_whitespace() {
             if let Some(v) = kv.strip_prefix("rbytes=") {
                 read = v.parse().unwrap_or(0);
             } else if let Some(v) = kv.strip_prefix("wbytes=") {
                 write = v.parse().unwrap_or(0);
+            } else if kv.starts_with("total=") {
+                split = true;
             } else if kv.starts_with("legacy=") {
                 // 老内核的 blkio.io_service_bytes 只有读写合计、不可拆分：
                 // 宁可跳过这个服务，也不能把合计当成读速率报出去
                 legacy = true;
             }
         }
+        let _ = split;
         if legacy {
             acc.remove(path);
             continue;
@@ -279,9 +370,17 @@ pub(crate) fn parse_io_services(
     // 路径排序：同一份输入多次解析结果稳定，便于单测与跨轮差值调试
     services.sort_by(|a, b| a.path.cmp(&b.path));
 
-    // blkio 段没产出服务时，用进程级兜底段（v1 且 blkio 不可读时）
+    // blkio 段没产出**有效**服务时，用进程级兜底段（v1 且 blkio 不可读/未启用时）
+    //
+    // 「计数全 0」也算无效：CentOS 7 上 blkio 统计默认不启用
+    // （`blkio.io_service_bytes` 每行都是 `Total 0`），此时 blkio 段能列出服务名
+    // 却全是 0——比「不支持」更容易误导人（看着像服务真没在读写）。
+    let blkio_usable = !services.is_empty()
+        && services
+            .iter()
+            .any(|s| s.read > 0 || s.write > 0);
     let mut source = if is_v2 { "v2" } else { "v1" };
-    if services.is_empty() && !proc_acc.is_empty() {
+    if !blkio_usable && !proc_acc.is_empty() {
         services = proc_acc
             .into_iter()
             .map(|(path, (read, write))| SvcCounters { path, read, write })
@@ -702,6 +801,53 @@ iop:/system.slice/nginx.service 1000 200
         assert_eq!(source, "v1");
         assert_eq!(svcs.len(), 1);
         assert_eq!(svcs[0].read, 12345);
+    }
+
+    #[test]
+    fn io_services_cgroup_v1_total_format() {
+        // CentOS 7 真机格式：blkio.io_service_bytes 是 `Total <字节>` 单列，
+        // 读写不可拆分，脚本归一成读写各半 + total= 标记
+        let text = "\
+io:v1
+io:units:yes
+io:/system.slice/nginx.service
+rbytes=6176 wbytes=6176 total=12352
+io:/system.slice/postgresql.service
+rbytes=0 wbytes=0 total=0
+";
+        let (supported, svcs, reason, source) = parse_io_services(text);
+        assert!(supported, "原因：{reason:?}");
+        assert!(reason.is_none());
+        assert_eq!(source, "v1");
+        assert_eq!(svcs.len(), 2);
+        let nginx = svcs
+            .iter()
+            .find(|s| s.path.ends_with("nginx.service"))
+            .expect("nginx");
+        assert_eq!(nginx.read, 6176);
+        assert_eq!(nginx.write, 6176);
+    }
+
+    #[test]
+    fn io_services_proc_fallback_used_when_blkio_all_zero() {
+        // blkio 段列出了服务但计数全为 0（CentOS 7 上 blkio 统计未启用）→
+        // 必须转进程级兜底，而不是显示一屏 0（看着像服务真没在读写）
+        let text = "\
+io:v1
+io:units:yes
+io:/system.slice/nginx.service
+rbytes=0 wbytes=0 total=0
+io:/system.slice/postgresql.service
+rbytes=0 wbytes=0 total=0
+iop:/system.slice/nginx.service 4096 8192
+";
+        let (supported, svcs, reason, source) = parse_io_services(text);
+        assert!(supported, "原因：{reason:?}");
+        assert!(reason.is_none());
+        assert_eq!(source, "proc");
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].path, "/system.slice/nginx.service");
+        assert_eq!(svcs[0].read, 4096);
     }
 
     #[test]
