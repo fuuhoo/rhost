@@ -127,6 +127,12 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    # 拖放：DragAcceptFiles / DragQueryFileW / DragFinish（WM_DROPFILES）
+    "Win32_UI_Shell",
+    # 剪贴板：OpenClipboard / EmptyClipboard / SetClipboardData（CF_HDROP）
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
 ] }
 
 # Linux：GtkOverlay + cairo 绘制

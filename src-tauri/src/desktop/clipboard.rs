@@ -65,10 +65,60 @@ pub enum ClipboardNotice {
         /// 递增序号：前端靠它判断「又来了一批」，同名文件重复传输也能再次提示
         seq: u64,
     },
+    /// 本机把文件拖进了画面：文件已放进本机剪贴板，远端按 Ctrl+V 即可取到
+    LocalFilesDropped {
+        /// 文件名（本机拖进来的）
+        names: Vec<String>,
+        /// 递增序号：与 `RemoteFiles` 共用计数，前端靠它判断「又来了一批」
+        seq: u64,
+    },
 }
 
 /// 剪贴板事件通道（后端 → 命令层 → 前端）
 pub type NoticeSender = tokio::sync::mpsc::Sender<ClipboardNotice>;
+
+/* ============================================================
+ *  通知槽：把「本机拖入文件」告诉前端
+ *
+ *  macOS 的文件通知走剪贴板桥自己的 NOTICE 槽（thread_local，桥在主线程）；
+ *  Windows 没有桥（ironrdp-client 自己接原生后端），拖放通知从这里走。
+ * ============================================================ */
+
+/// 全局通知槽：命令层建会话时放进来，拖放时取用
+static NOTICE_SLOT: std::sync::OnceLock<std::sync::Mutex<Option<NoticeSender>>> =
+    std::sync::OnceLock::new();
+
+fn notice_slot() -> &'static std::sync::Mutex<Option<NoticeSender>> {
+    NOTICE_SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 登记会话的通知通道（命令层建会话时调用）
+pub fn set_notice_sender(tx: NoticeSender) {
+    if let Ok(mut slot) = notice_slot().lock() {
+        *slot = Some(tx);
+    }
+}
+
+/// 通知序号：前端靠它判断「又来了一批」
+static NOTICE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 通知前端：本机有文件被拖进了画面
+pub fn notify_local_files_dropped(names: Vec<String>) {
+    let seq = NOTICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let tx = {
+        let Ok(slot) = notice_slot().lock() else {
+            return;
+        };
+        slot.clone()
+    };
+    let Some(tx) = tx else {
+        log::debug!("没有会话通知通道，拖入文件的提示略过");
+        return;
+    };
+    if let Err(e) = tx.try_send(ClipboardNotice::LocalFilesDropped { names, seq }) {
+        log::debug!("拖入文件通知入队失败: {e}");
+    }
+}
 
 /// 当前平台是否需要自建剪贴板桥
 ///

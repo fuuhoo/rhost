@@ -112,14 +112,14 @@ function isNative(id: string | null): boolean {
 
 /** 远端剪贴板文本 */
 const remoteClip = computed(() => (activeId.value ? remoteClipboards.get(activeId.value) ?? '' : ''))
-/** 远端发来的剪贴板文件（共享剪贴板时，远端复制的文件会落到本机剪贴板） */
+/** 剪贴板文件批次（远端复制来的 / 本机拖进画面的） */
 const remoteFiles = computed(() => {
   const id = activeId.value
   return id ? remoteClipFiles.get(id) ?? null : null
 })
-/** 已经提示过的远端文件批次（会话 id → seq）：换标签页时不重复提示旧批次 */
+/** 已经提示过的文件批次（会话 id → seq）：换标签页时不重复提示旧批次 */
 const fileNoticeSeq = new Map<string, number>()
-/** 远端发来新文件 → 提示（在访达里 ⌘V 即可保存到本机） */
+/** 新一批剪贴板文件 → 提示 */
 watch(() => remoteFiles.value?.seq, seq => {
   const id = activeId.value
   const files = remoteFiles.value
@@ -127,6 +127,15 @@ watch(() => remoteFiles.value?.seq, seq => {
   if ((fileNoticeSeq.get(id) ?? -1) >= seq) return
   fileNoticeSeq.set(id, seq)
   const names = files.names
+  if (files.direction === 'local') {
+    // 本机拖进画面的文件：已放进本机剪贴板，远端按 Ctrl+V 即可取到
+    toast(
+      `已把 ${names.length} 个文件放进剪贴板：${names.join('、')}（在远端按 Ctrl+V 即可粘贴）`,
+      'ok',
+      4500,
+    )
+    return
+  }
   toast(
     `远端复制了 ${names.length} 个文件到本机剪贴板：${names.join('、')}（在访达中按 ⌘V 即可保存）`,
     'ok',
@@ -785,10 +794,10 @@ const rdpClipShared = computed(() => !!activeSession.value?.host.rdpClipboard)
 /** 说明 RDP 共享剪贴板的行为（点一下说明，比两个一次性按钮更有用） */
 function explainRdpClipboard() {
   if (!rdpClipShared.value) {
-    toast('本主机未开启「共享剪贴板」：在主机设置里打开后重连，才能与远端互传文本与文件', 'warn', 3200)
+    toast('本主机未开启「共享剪贴板」：在主机设置 →「剪贴板与联动」里打开后重连，才能与远端互传文本与文件', 'warn', 3600)
     return
   }
-  toast('共享剪贴板已开启：远端复制的文本/文件直接落在本机剪贴板；本机复制的文件可在远端粘贴', 'ok', 3200)
+  toast('共享剪贴板已开启：远端复制的文本/文件直接落在本机剪贴板；本机复制的文件可在远端粘贴；把文件拖进画面也会进剪贴板', 'ok', 3600)
 }
 
 /**

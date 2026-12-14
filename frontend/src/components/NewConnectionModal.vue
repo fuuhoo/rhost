@@ -218,6 +218,35 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
         ],
       },
       {
+        id: 'clipboard', title: '剪贴板与联动', icon: 'globe',
+        desc: '共享剪贴板让本机与远端互传文本和文件；拖入画面的文件也走这条通路。',
+        summary: v => [
+          v.rdpClipboard === 'on' ? '共享剪贴板' : '剪贴板不共享',
+          v.rdpRtt === 'on' ? '显示链路延迟' : '不显示延迟',
+          v.rdpAllMonitors === 'on' ? '全屏铺多屏' : '单屏',
+        ].join(' · '),
+        fields: [
+          { label: '共享剪贴板', name: 'rdpClipboard', span: 1, type: 'segmented', value: 'off',
+            options: [
+              { v: 'off', t: '关闭' },
+              { v: 'on', t: '开启' },
+            ],
+            hint: '开启后：远端复制的文本与文件落到本机剪贴板，本机复制的文件可在远端粘贴；把文件拖进画面也靠它（改后需重连）' },
+          { label: '显示链路延迟', name: 'rdpRtt', span: 1, type: 'segmented', value: 'off',
+            options: [
+              { v: 'off', t: '不显示' },
+              { v: 'on', t: '显示' },
+            ],
+            hint: '服务端自报的 RTT，显示在画面右上角（改后需重连）' },
+          { label: '全屏铺多屏', name: 'rdpAllMonitors', span: 1, type: 'segmented', value: 'off',
+            options: [
+              { v: 'off', t: '单屏' },
+              { v: 'on', t: '铺满本机所有显示器' },
+            ],
+            hint: '进系统全屏时把远端铺到本机全部显示器（改后需重连）' },
+        ],
+      },
+      {
         id: 'network', title: '网络与跳板', icon: 'globe',
         desc: '桌面服务器常在内网：配一条跳板路由即可经跳板机连接（流量走 SSH 通道，不再裸奔）。',
         summary: v => v.jumpHost ? '经跳板机' : '直连',

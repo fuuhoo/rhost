@@ -205,11 +205,14 @@ export const infos = reactive(new Map<string, DesktopInfo>())
 export const remoteClipboards = reactive(new Map<string, string>())
 
 /**
- * 远端发来的剪贴板文件（会话 id → 文件名 + 递增序号）
+ * 剪贴板文件批次（会话 id → 文件名 + 递增序号 + 方向）
  *
  * seq 用来识别「又来了一批」：同名文件重复传输时 names 一样，只看名字不会再次提示。
+ * direction：`remote` = 远端复制到本机；`local` = 本机拖进画面（远端可粘贴）。
  */
-export const remoteClipFiles = reactive(new Map<string, { names: string[]; seq: number }>())
+export const remoteClipFiles = reactive(
+  new Map<string, { names: string[]; seq: number; direction: 'remote' | 'local' }>(),
+)
 
 /* ============================================================
  *  连接过程轨迹
@@ -414,16 +417,22 @@ export function applyDesktopClipboard(id: string, payload: Uint8Array) {
 }
 
 /**
- * 处理远端发来的剪贴板文件帧
+ * 处理剪贴板文件帧
  *
- * payload 为 JSON `{"names":["a.txt"],"seq":1}`。
+ * payload 为 JSON `{"names":["a.txt"],"seq":1,"direction":"remote"|"local"}`。
+ * direction 缺省按 `remote`（旧版后端只发远端来的文件）。
  */
 export function applyDesktopClipboardFiles(id: string, payload: Uint8Array) {
   try {
-    const data = JSON.parse(textDecoder.decode(payload)) as { names?: string[]; seq?: number }
+    const data = JSON.parse(textDecoder.decode(payload)) as {
+      names?: string[]
+      seq?: number
+      direction?: string
+    }
     const names = Array.isArray(data.names) ? data.names.filter(n => typeof n === 'string') : []
     if (!names.length) return
-    remoteClipFiles.set(id, { names, seq: data.seq ?? 0 })
+    const direction = data.direction === 'local' ? 'local' : 'remote'
+    remoteClipFiles.set(id, { names, seq: data.seq ?? 0, direction })
   } catch {
     // 单帧解析失败不影响会话
   }

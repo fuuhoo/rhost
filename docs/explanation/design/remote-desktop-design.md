@@ -432,6 +432,12 @@ VNC 的线路格式是 BGRA、RDP 是 0x00RRGGBB，都由各自后端转成 RGBA
 | 画质 | 高清 / 均衡 | `with_lossy_compression` | 均衡=开启有损压缩：带宽省、画质略损 |
 | 远端缩放 | 100% / 匹配显示器 | `with_device_scale_factor` | 匹配显示器时传本机显示缩放（Retina 为 200），文字最清晰 |
 | 远端分辨率 | 固定 / 跟随窗口 | `RdpInputEvent::Resize` | 跟随窗口：面板尺寸变化时经 display control 通道请求远端改分辨率 |
+| 共享剪贴板 | 开 / 关 | `with_clipboard` | **握手参数**：决定建不建 CLIPRDR 通道，改后要重连才生效 |
+| 显示链路延迟 | 开 / 关 | 服务端自报 RTT | 画面右上角显示 RTT |
+| 全屏铺多屏 | 开 / 关 | `RdpInputEvent::MonitorLayout` | 进系统全屏时把远端铺到本机全部显示器 |
+
+> 这三个开关是**握手参数**，只能在建连时生效，改完必须重连。UI 在连接表单的
+> 「剪贴板与联动」分组里。
 
 ### 13.1 与 motty 对齐的补充能力
 
@@ -526,7 +532,66 @@ Rhost 的分层与之对应：协议栈用 `ironrdp-client`（Rust 生态里同�
   两条并发会让服务端把先建的那条踢掉；
 - 断线的会话再点主机应当重连，而不是只聚焦一个死会话。
 
-## 14. 分期与未覆盖
+## 14. 拖放上传：把本地文件拖进画面
+
+### 14.1 协议边界：RDP 本身传不了拖放
+
+RDP 的鼠标事件（fast-path `MouseEvent`）只带坐标与按键沿，**不携带 OLE 拖放
+数据**。所以「把本地文件拖进远端窗口」在协议层面做不到——Windows 自带的
+mstsc 也一样不支持，它只能让你在远端用 Ctrl+V 粘贴。
+
+能做的最接近的事：**画面弹窗是本机窗口**（Windows 上是独立的 `WS_POPUP`
+顶层窗口 `RhostDesktopView`），拖放这一侧可以由我们自己接。
+
+### 14.2 实现：拖入 → 本机剪贴板 → 远端粘贴即得
+
+```
+本机资源管理器拖文件
+   ↓（OLE 拖放，落在本机画面弹窗上）
+WM_DROPFILES
+   ↓ DragQueryFileW 取路径
+写进本机剪贴板（CF_HDROP）
+   ↓ 剪贴板内容变了
+ironrdp 的 Windows 剪贴板后端收到 WM_CLIPBOARDUPDATE
+   ↓ 发现剪贴板里有文件（CF_HDROP）
+SendInitiateFileCopy：把文件列表通告给远端（CLIPRDR）
+   ↓
+远端按 Ctrl+V → 远端发起 FileContentsRequest 向本机逐段取内容
+   ↓
+文件落到远端
+```
+
+关键点：
+
+- **CLIPRDR 的文件内容流是双向的**。协议栈的 `ClipboardMessage` 里有
+  `SendInitiateFileCopy`（本机文件列表通告给远端）与
+  `on_file_contents_request`（远端来要文件内容），Windows 后端
+  （`ironrdp-cliprdr-native/src/windows/clipboard_impl.rs`）都实现了。
+  所以「本机文件 → 远端」不需要额外的协议支持。
+- **前提是主机开了「共享剪贴板」**：CLIPRDR 通道是握手时决定的
+  （`with_clipboard`），没开就没有这条通路。
+- **RDP 不传拖放目标**：我们不知道文件被拖到了远端哪个程序上，远端只能
+  粘到当前焦点窗口。要做到「拖到某个具体窗口并自动粘贴」，得在远端配一个
+  助手程序。
+
+### 14.3 各平台的实现要点
+
+| 平台 | 状态 | 要点 |
+|---|---|---|
+| Windows | **已实现** | 原生视图 `DragAcceptFiles(hwnd, true)` 接受拖放；`window_proc` 处理 `WM_DROPFILES`（`DragQueryFileW` 取路径、`DragFinish` 收尾）；把路径按 `DROPFILES` 头 + UTF-16 路径列表的格式写进剪贴板（`OpenClipboard`/`EmptyClipboard`/`SetClipboardData(CF_HDROP)`，内存用 `GlobalAlloc(GMEM_MOVEABLE)`） |
+| macOS | **未实现** | 原生视图是 `NSView`（`desktop/view/macos.rs`），要走 AppKit 的拖放：在视图上实现 `NSDraggingDestination`（`registerForDraggedTypes:` + `draggingEntered:`/`performDragOperation:`），从 `NSDraggingInfo` 的 pasteboard 取 `public.file-url` 列表；拿到路径后同样要写进**本机**剪贴板（`NSPasteboard` 的 `fileURL` 类型），交给 `ironrdp-cliprdr-native` 的 `MacClipboard` 通告给远端。注意 macOS 的剪贴板桥在主线程（`ClipboardBridge`），写剪贴板与通知都要切到主线程 |
+| Linux | **未实现** | 原生视图是 GTK 绘制区（`desktop/view/linux.rs`），要用 `gtk::DragSource`（读 `gdk::FileList`，`gdk::ContentProvider` 的 `gdk::FileList::from_uris`）+ `gtk::DropTarget`，拿到 `gdk::File` 的 URI 后转成本机路径，写进剪贴板（GTK 4 的 `gdk::Clipboard::set_files`）再由 Linux CLIPRDR 后端通告 |
+
+三端的共同后半段是现成的：**只要本机剪贴板里出现了文件，协议栈就会通告给
+远端**。平台差异只在「怎么把拖进来的文件变成剪贴板里的文件」。
+
+### 14.4 提示
+
+拖入后前端弹一条 toast：「已把 N 个文件放进剪贴板（在远端按 Ctrl+V 即可粘贴）」。
+通知走剪贴板事件通道（`ClipboardNotice::LocalFilesDropped`，`direction: "local"`），
+与「远端复制文件到本机」的方向相反，前端按 direction 给不同文案。
+
+## 15. 分期与未覆盖
 
 | 期 | 内容 | 状态 |
 |---|---|---|

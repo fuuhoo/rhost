@@ -315,7 +315,7 @@ pub async fn connect_desktop(
                     opts,
                     frame_tx,
                     clip_tx,
-                    notice_tx,
+                    notice_tx.clone(),
                     rtt_tx,
                     pointer_tx,
                     exit_tx,
@@ -423,13 +423,18 @@ pub async fn connect_desktop(
         }
     });
 
-    // 剪贴板事件 → 前端（RDP 远端发来文件时，提示「已就位，可粘贴保存」）
+    // 剪贴板事件 → 前端（RDP 远端发来文件时，提示「已就位，可粘贴保存」；
+    // 本机把文件拖进画面时，提示「已放进剪贴板，远端可粘贴」）
     let notice_channel = channel.clone();
-    tauri::async_runtime::spawn(async move {
+    // 登记全局通知槽：Windows 的拖放通知从这里走（没有剪贴板桥）
+    crate::desktop::clipboard::set_notice_sender(notice_tx.clone());    tauri::async_runtime::spawn(async move {
         while let Some(notice) = notice_rx.recv().await {
             let payload = match notice {
                 crate::desktop::clipboard::ClipboardNotice::RemoteFiles { names, seq } => {
-                    serde_json::json!({ "names": names, "seq": seq }).to_string()
+                    serde_json::json!({ "names": names, "seq": seq, "direction": "remote" }).to_string()
+                }
+                crate::desktop::clipboard::ClipboardNotice::LocalFilesDropped { names, seq } => {
+                    serde_json::json!({ "names": names, "seq": seq, "direction": "local" }).to_string()
                 }
             };
             if notice_channel

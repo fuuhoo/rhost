@@ -19,21 +19,27 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tauri::{AppHandle, WebviewWindow};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, COLORONCOLOR, CreateBitmap,
     CreateDIBSection, DIB_RGB_COLORS, DeleteObject, EndPaint, GetDC, HALFTONE, HBITMAP, HGDIOBJ,
     InvalidateRect, PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY, STRETCH_BLT_MODE, SetStretchBltMode,
     StretchDIBits,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::UI::Shell::{DROPFILES, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyWindow,
     GetClientRect, GetCursorPos, HCURSOR, HTCLIENT, HC_ACTION, ICONINFO, IDC_ARROW, LoadCursorW,
     MSLLHOOKSTRUCT, RegisterClassExW, SetCursor, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_DROPFILES,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -483,9 +489,155 @@ fn refresh_cursor(inner: &Arc<Inner>, set_now: bool) {
     drop(retired);
 }
 
+/* ============================================================
+ *  拖入文件 → 本机剪贴板 → 远端可粘贴
+ *
+ *  RDP 本身不传 OLE 拖放数据（鼠标事件里没有文件），所以 mstsc 也做不到
+ *  「把本地文件拖进远端窗口」。但画面弹窗是**本机**窗口（WS_POPUP），
+ *  拖放这一侧我们自己接：把拖入的文件写进本机剪贴板（CF_HDROP）。
+ *
+ *  之后的事交给已有的 CLIPRDR 通路：ironrdp 的 Windows 后端监听着
+ *  `WM_CLIPBOARDUPDATE`，发现剪贴板里有文件就会把文件列表通告给远端，
+ *  远端按 Ctrl+V 时再向本机逐段取内容。于是「拖进来 → 远端粘贴即得」。
+ *
+ *  前提：该主机开了「共享剪贴板」（握手参数，决定建不建 CLIPRDR 通道）。
+ * ============================================================ */
+
+/// 取出这次拖放带进来的文件路径
+fn dropped_paths(hdrop: HDROP) -> Vec<std::path::PathBuf> {
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        // 第一次调用问长度，第二次带缓冲区取内容
+        let len = unsafe { DragQueryFileW(hdrop, i, None) };
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+        if got == 0 {
+            continue;
+        }
+        buf.truncate(got as usize);
+        let s = String::from_utf16_lossy(&buf);
+        if !s.is_empty() {
+            out.push(std::path::PathBuf::from(s));
+        }
+    }
+    out
+}
+
+/// 构造 CF_HDROP 的字节：`DROPFILES` 头 + UTF-16 路径列表
+///
+/// Windows 收不认这个结构就完全没有拖放，所以单独拆出来直接测格式：
+/// - 头的 `pFiles` 是路径列表相对结构起点的偏移（= `sizeof(DROPFILES)`）；
+/// - `fWide` 为真表示路径是 UTF-16；
+/// - 路径列表每个路径以一个 NUL 结束，整体再以一个 NUL 收尾（双 NUL）。
+fn build_dropfiles_blob(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut blob: Vec<u8> = Vec::new();
+    for p in paths {
+        let mut units: Vec<u16> = p.as_os_str().encode_wide().collect();
+        units.push(0);
+        for u in units {
+            blob.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    // 整体结束的双 NUL
+    blob.extend_from_slice(&[0, 0]);
+    blob
+}
+
+/// 把文件列表写进本机剪贴板（CF_HDROP）
+///
+/// 写完剪贴板内容变了，ironrdp 的 Windows 剪贴板后端会收到
+/// `WM_CLIPBOARDUPDATE`，把文件列表通告给远端。
+fn set_clipboard_file_list(paths: &[std::path::PathBuf]) -> bool {
+    let blob = build_dropfiles_blob(paths);
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let total = header_size + blob.len();
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, total) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let dst = ptr as *mut u8;
+        let header = DROPFILES {
+            // 文件列表相对本结构起点的偏移
+            pFiles: header_size as u32,
+            pt: POINT::default(),
+            fNC: false.into(),
+            // 路径是 Unicode
+            fWide: true.into(),
+        };
+        std::ptr::copy_nonoverlapping(
+            &header as *const DROPFILES as *const u8,
+            dst,
+            header_size,
+        );
+        std::ptr::copy_nonoverlapping(blob.as_ptr(), dst.add(header_size), blob.len());
+        let _ = GlobalUnlock(hglobal);
+        // 所有权交给系统：成功之后不能再 GlobalFree
+        let ok = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hglobal.0))).is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// 处理一次文件拖放：写剪贴板 + 通知前端
+fn handle_file_drop(hdrop: HDROP) {
+    let paths = dropped_paths(hdrop);
+    unsafe {
+        DragFinish(hdrop);
+    }
+    if paths.is_empty() {
+        return;
+    }
+    publish_dropped_files(paths);
+}
+
+/// 把拖入的文件放进本机剪贴板并通知前端
+///
+/// 与 `WM_DROPFILES` 的处理分开，是为了能单独测「写剪贴板」这一步
+/// （`WM_DROPFILES` 只能由 OLE 拖放机制投递，脚本用 `PostMessage` 模拟不了：
+/// USER32 会拦下这类消息）。
+fn publish_dropped_files(paths: Vec<std::path::PathBuf>) {
+    let names: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string())
+        })
+        .collect();
+    if !set_clipboard_file_list(&paths) {
+        log::warn!("拖入的文件没能写进本机剪贴板：{}", names.join("、"));
+        return;
+    }
+    log::info!(
+        "拖入 {} 个文件，已放进本机剪贴板（远端按 Ctrl+V 即可取到）：{}",
+        names.len(),
+        names.join("、")
+    );
+    crate::desktop::clipboard::notify_local_files_dropped(names);
+}
+
 /// 窗口过程要用的状态
-struct Inner {
-    shared: Arc<Shared>,
+struct Inner {    shared: Arc<Shared>,
     dib: Mutex<Option<Dib>>,
     /// 当前按下的鼠标键位掩码
     buttons: Mutex<u8>,
@@ -686,6 +838,11 @@ impl PlatformView {
             .unwrap()
             .insert(hwnd.0 as isize, inner.clone());
         *inner.hwnd.lock().unwrap() = Some(Win(hwnd));
+        // 接受文件拖放：RDP 不传 OLE 拖放数据，但画面弹窗是**本机**窗口，
+        // 这一侧我们自己接（拖入的文件写进本机剪贴板，远端 Ctrl+V 即得）
+        unsafe {
+            DragAcceptFiles(hwnd, true);
+        }
         let this = Self {
             app: app.clone(),
             shared,
@@ -963,6 +1120,11 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_DROPFILES => {
+            // 文件拖进画面：写进本机剪贴板，远端按 Ctrl+V 即可取到
+            handle_file_drop(HDROP(lparam.0 as *mut core::ffi::c_void));
+            LRESULT(0)
+        }
         WM_SETCURSOR => {
             // 光标进入画面区：这个窗口必须自己设光标。
             // 窗口类没设类光标（`hCursor` 是 NULL），不回这一条的话系统会
@@ -1128,6 +1290,7 @@ fn paint(hwnd: HWND, inner: &Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::ffi::OsStrExt;
 
     #[test]
     fn 完全一对一用最近邻() {
@@ -1160,6 +1323,95 @@ mod tests {
     fn 尺寸非法时退回半色调() {
         assert_eq!(stretch_mode(0, 0, 100, 100), HALFTONE);
         assert_eq!(stretch_mode(100, 100, 0, 0), HALFTONE);
+    }
+
+    /* ---------- 拖放：CF_HDROP 格式 ---------- */
+
+    #[test]
+    fn 拖放数据是双nul结尾的utf16路径列表() {
+        let paths = vec![
+            std::path::PathBuf::from(r"C:\a.txt"),
+            std::path::PathBuf::from(r"C:\dir\b.bin"),
+        ];
+        let blob = build_dropfiles_blob(&paths);
+        // 路径部分：每个路径 UTF-16LE + NUL，整体再一个 NUL
+        let mut expected: Vec<u8> = Vec::new();
+        for p in &paths {
+            let mut units: Vec<u16> = p
+                .as_os_str()
+                .encode_wide()
+                .collect();
+            units.push(0);
+            for u in units {
+                expected.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        expected.extend_from_slice(&[0, 0]);
+        assert_eq!(blob, expected);
+        // 末尾必须是双 NUL（整体结束标记）
+        assert_eq!(&blob[blob.len() - 2..], &[0, 0]);
+    }
+
+    #[test]
+    fn 拖放路径按_utf16_解码能还原() {
+        let paths = vec![std::path::PathBuf::from(r"C:\资料\报告.docx")];
+        let blob = build_dropfiles_blob(&paths);
+        // 去掉整体结束的双 NUL 与路径自己的 NUL，按 UTF-16 读回来
+        let units: Vec<u16> = blob[..blob.len() - 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        assert_eq!(text.trim_end_matches('\0'), r"C:\资料\报告.docx");
+    }
+
+    #[test]
+    fn 拖放数据头指向路径列表起点() {
+        // 头长 20 字节（DWORD + POINT + 2×BOOL），路径列表紧跟其后
+        assert_eq!(
+            std::mem::size_of::<DROPFILES>(),
+            20,
+            "DROPFILES 结构大小变了，偏移算法要跟着改"
+        );
+        let path = std::path::PathBuf::from("x");
+        let blob = build_dropfiles_blob(&[path]);
+        // blob 只是路径列表部分：路径字节 + 路径自己的 NUL + 整体结束的双 NUL
+        assert_eq!(blob.len(), 2 + 2 + 2);
+    }
+
+    /// 真调系统：写进剪贴板的文件列表必须能被 Windows 读回来
+    ///
+    /// 这是整条拖放链路最容易出错的地方——格式不对时 Windows 静默拒绝，
+    /// 剪贴板里什么都没有，远端永远拿不到文件。
+    #[test]
+    fn 写进剪贴板的文件列表能被读回() {
+        use windows::Win32::System::DataExchange::GetClipboardData;
+        use windows::Win32::System::Ole::CF_HDROP;
+        use windows::Win32::UI::Shell::DragQueryFileW;
+
+        let path = std::path::PathBuf::from(r"C:\rhost-drop-test\样本.txt");
+        let ok = set_clipboard_file_list(&[path.clone()]);
+        assert!(ok, "写剪贴板应当成功");
+
+        // 读回：CF_HDROP 的内容里应当能取到同一个路径
+        unsafe {
+            assert!(
+                OpenClipboard(None).is_ok(),
+                "打开剪贴板应当成功（可能被别的进程占着，稍后重试）"
+            );
+            let h = GetClipboardData(CF_HDROP.0 as u32).expect("剪贴板里应有 CF_HDROP");
+            let hdrop = windows::Win32::UI::Shell::HDROP(h.0);
+            assert!(h.0 != std::ptr::null_mut(), "剪贴板里应有 CF_HDROP");
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            assert_eq!(count, 1, "应有 1 个文件");
+            let len = DragQueryFileW(hdrop, 0, None);
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = DragQueryFileW(hdrop, 0, Some(&mut buf));
+            buf.truncate(got as usize);
+            let text = String::from_utf16_lossy(&buf);
+            let _ = CloseClipboard();
+            assert_eq!(text, path.to_string_lossy());
+        }
     }
 
     /* ---------- 远端指针形状 ---------- */
