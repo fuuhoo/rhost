@@ -35,7 +35,7 @@
 | 静态 | 系统信息 | 连接时 **1 次** | `/etc/os-release`（PRETTY_NAME）、`uname -srm`、`nproc`、`/proc/cpuinfo`（model name 去重）、`/proc/uptime`、`date +%z %Z`、默认路由 iface/IP（MOTD 已有）、GPU 能力探测 |
 | 动态 | CPU/内存/Swap、GPU、网络、进程 | 2–3s | `/proc/stat`（两次差值）、`/proc/loadavg`、`/proc/meminfo`（MemTotal/**MemAvailable**/SwapTotal/SwapFree）、`/proc/net/dev`（字节差值算速率）、遍历 `/proc/[0-9]*/stat`、`nvidia-smi --query-gpu`（AMD 回退 `rocm-smi`） |
 | 低频 | 磁盘（挂载路径表） | 60s（每 30 轮夹带一次，默认 2s 间隔） | `df -PkT`（GNU/busybox 支持时附文件系统类型列，失败回退 `df -Pk`；POSIX、KB 精确值），仅滤零容量内核伪 fs 与容器注入单文件挂载，tmpfs/devtmpfs/overlay 全保留（全挂载点列表，对齐 FinalShell） |
-| 动态（按需） | 磁盘读写速率（整机 + 按服务） | 与主轮同频，**仅「磁盘」页签可见时夹带** | `/proc/diskstats`（整块盘累计扇区）、cgroup v2 `/sys/fs/cgroup/system.slice/*/io.stat`（各 systemd 单元与容器 scope 的累计字节），见 §10 |
+| 动态（按需、低频） | 磁盘读写速率（整机 + 按服务） | **约 30s 一次**（每 15 轮夹带一次，默认 2s 间隔），**仅「磁盘」页签可见时** | `/proc/diskstats`（整块盘累计扇区）、cgroup v2 `/sys/fs/cgroup/system.slice/*/io.stat` 与 `user.slice/*/io.stat`（各 systemd 单元与容器 scope 的累计字节），见 §10 |
 
 口径要点：
 
@@ -308,7 +308,9 @@ const activeMetrics = computed(() => metricsMap.value.get(activeSessionId.value)
 | 首轮无 prev 快照 | CPU/网络速率/进程 CPU 显示 0 或「—」，第二轮起正常 |
 | exec 连续失败 3 轮 | 自动降级 10s 慢轮询并继续重试 |
 | WebView 崩溃/刷新 | 9s 心跳超时，后端自动停止采集 |
-| 非 cgroup v2（cgroup v1 / 容器内无 `system.slice`） | `services_supported=false`：磁盘页签只显示整机速率并注明「该主机不支持按服务统计」，不拿 0 假装服务空闲 |
+| cgroup v1 且无 blkio 控制器 | `services_supported=false` + 原因「该主机使用 cgroup v1，未启用 blkio 控制器」；磁盘页签只显示整机速率（v1 有 blkio 时照常可用，见 §10.2.2） |
+| cgroup v2 但无 systemd 层级（容器内 namespace 隔离 / 非 systemd 发行版） | 原因「该主机无 systemd 服务层级（容器或非 systemd 系统）」；只显示整机速率 |
+| cgroup v2 有 systemd 层级但 io 控制器未委派 | 原因「该主机 cgroup 未启用 io 控制器」；只显示整机速率 |
 | 设备计数器回退（容器重建、cgroup 被清） | 该服务/设备速率记 0，不出现负值；服务消失即从榜上移除 |
 
 ## 8. 落地阶段
@@ -371,12 +373,44 @@ cgroup v2 的 `/sys/fs/cgroup/system.slice/<unit>/io.stat` 是 `-r--r--r--`
 （任何用户可读），且**天然按子树汇总**，systemd 单元与 docker/podman 容器 scope
 都在同一层，一次 glob 就能全部拿到。
 
+### 10.2.1 能力判定：三种降级要分清
+
+「能否按服务统计」不能用「`system.slice` 目录存在与否」判定——那会把三类完全
+不同的主机显示成同一句「不支持」，用户无从判断是主机不支持还是采集失败：
+
+| 环境 | 判据 | 界面显示 |
+|---|---|---|
+| cgroup v2 且能读到 `io.stat` | `cgroup.controllers` 存在 + 至少一个 `io.stat` | 正常显示服务榜 |
+| cgroup v2 但无 systemd 层级 | 有 `cgroup.controllers`、无 `system.slice` | 「该主机无 systemd 服务层级（容器或非 systemd 系统）」 |
+| cgroup v2 有 systemd 层级但 io 控制器未委派 | 有 `system.slice` 却读不到任何 `io.stat` | 「该主机 cgroup 未启用 io 控制器」 |
+| cgroup v1 且无 blkio 控制器 | 无 `cgroup.controllers`、无 `/sys/fs/cgroup/blkio` | 「该主机使用 cgroup v1，未启用 blkio 控制器」 |
+
+版本判定看 `/sys/fs/cgroup/cgroup.controllers` 是否存在（cgroup v2 统一层级的
+标志），**不看** `system.slice` 目录——容器内 cgroup namespace 隔离后看不到它，
+非 systemd 发行版也没有，据此判定会把两者误判成 v1。`unsupported_reason`
+随帧下发，界面直接显示原文。
+
+### 10.2.2 cgroup v1 也要能用（CentOS 7 / RHEL 7）
+
+4.3 呼和浩特（CentOS 7，内核 3.10）最初被判成「不支持」——它只有 cgroup v1，
+没有 v2 统一层级。但 v1 的 **blkio 控制器**同样记录每服务的读写字节，丢掉它
+等于白扔一半的生产机。v1 分支读 `/sys/fs/cgroup/blkio/<service>/blkio.io_service_bytes`：
+
+- 该文件是「设备号 + 方向 + 字节数」的多行文本（`8:0 Read 12345` / `8:0 Write 6789`），
+  脚本侧用 awk 归一成与 v2 一致的 `rbytes=`/`wbytes=`，解析端只认一种行格式；
+- 老内核该文件只有 `maj:min 字节数` 一列（读写合计不可拆分），脚本输出
+  `legacy=` 标记，解析端**跳过该服务**——宁可少列，也不能把合计当成读速率报出去；
+- v1 的容器目录是纯 64 位 hex（`/docker/<id>`，无 `docker-` 前缀无 `.scope` 后缀），
+  按「纯 hex 即容器 id」识别，名称同样查 `docker ps` 缓存；
+- `*.slice` 目录是聚合层（`system.slice` 汇总其下所有服务），扫到会与子服务
+  重复计数，脚本按目录名跳过。
+
 ### 10.3 数据源与口径
 
 | 指标 | 数据源 | 口径 |
 |---|---|---|
 | 整机读/写速率 | `/proc/diskstats` 第 3 / 第 7 列（`sectors read` / `sectors written`）× 512 | 只累加**整块物理盘**（`sd*`/`hd*`/`vd*`/`xvd*`/`nvmeXnY`/`mmcblkX`），排除分区与 `loop*`/`ram*`/`dm-*`/`md*`：否则同一笔 IO 会被「盘 + 分区」或「dm + 底层盘」重复计入 |
-| 按服务读/写速率 | `system.slice/*/io.stat` 的 `rbytes`/`wbytes` | 同一 cgroup 多设备按路径累加；速率 = 与上一采集轮的差值 ÷ 真实墙钟差；容器 scope（`docker-`/`cri-containerd-`/`libpod-`）名称优先取 `docker ps` 缓存，查不到退 12 位短 ID，与进程页签的容器徽标一致 |
+| 按服务读/写速率 | v2：`system.slice/*/io.stat` 与 `user.slice/*/io.stat` 的 `rbytes`/`wbytes`；v1：`blkio/*/blkio.io_service_bytes`（awk 归一） | 同一 cgroup 多设备按路径累加；速率 = 与上一采集轮的差值 ÷ 真实墙钟差；容器 scope（`docker-`/`cri-containerd-`/`libpod-`）或 v1 的纯 hex 目录，名称优先取 `docker ps` 缓存，查不到退 12 位短 ID，与进程页签的容器徽标一致。`user.slice` 一并扫：用户级 systemd 服务与 rootless podman 的 scope 在这层，只扫 `system.slice` 会漏 |
 | 服务榜 | 后端 | 按合计降序截断到 **12 条**（`TOP_IO_SERVICES`，「长名字 + 大速率」最坏约 1.5KB，守住 4KB 帧红线，单测 `payload_stays_within_frame_budget` 钉住）；合计相同按读降序、再按名称升序，帧间不抖 |
 
 ### 10.4 按需订阅（成本边界）
@@ -385,34 +419,50 @@ cgroup v2 的 `/sys/fs/cgroup/system.slice/<unit>/io.stat` 是 `-r--r--r--`
 
 ```sh
 echo @@IO@@;     cat /proc/diskstats
-echo @@IOSVC@@;  if [ -d /sys/fs/cgroup/system.slice ]; then echo io:v2; \
-                   for f in /sys/fs/cgroup/system.slice/*/io.stat; do [ -r "$f" ] || continue; \
-                     d=${f%/io.stat}; echo "io:${d#/sys/fs/cgroup}"; cat "$f"; done; \
+echo @@IOSVC@@;  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; \
+                   if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi; \
+                   for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do \
+                     for f in "$base"/*/io.stat; do [ -r "$f" ] || continue; \
+                       d=${f%/io.stat}; echo "io:${d#/sys/fs/cgroup}"; cat "$f"; done; done; \
                  else echo io:v1; fi
 ```
 
 - 开关存在 `SshSession` 上（不是 collector 句柄上）：左栏折叠会让 collector 重启，
   开关若随任务丢弃，重新展开时页签还在却采不到数据；
-- 成本是「一次 glob + 每服务一次小文件读」量级，与进程段同级；未订阅时脚本里
-  连 marker 都没有，采集开销为 0；
+- **低频夹带**（`IO_INTERVAL_ROUNDS = 15` 轮，默认 2s 间隔下约 30s 一次）：
+  `io.stat` 是逐服务读小文件（systemd 主机几十个服务就是几十次 open/read），
+  每轮都采在服务多的主机上是实打实的远端开销；而「谁在读写」变化很慢，
+  30s 一次足够发现问题。速率按两次采样的**真实墙钟差**换算，低频不影响正确性；
+  非夹带轮沿用上一次结果继续下发，界面不闪空；
+- 未订阅时脚本里连 marker 都没有，采集开销为 0；
 - `io` 字段在未订阅的帧里整个缺省（`skip_serializing_if`），老前端读不到就当没有，
   向后兼容；`raw.io` 为 `None` 时 collector 连 `prev` 都不动，重新订阅后的首帧用
   真实墙钟差换算，不会算出离谱速率。
 
 ### 10.5 前端
 
-「磁盘」页签（`MonitorPane.vue`，与网络/进程同区）：
+「磁盘 IO」页签（`MonitorPane.vue`，与网络/进程同区）：
 
 - 顶部：整机 `读 / 写` 速率（`fmtRate`，带 `KB/s`/`MB/s`）；
 - 表头四列：`服务` / `读/s` / `写/s` / `合计`，点表头排序（合计默认降序，
   名称默认升序，同列再点翻转）；单元格用紧凑单位（`K`/`M`），0 显示 `—`；
-- 服务名前带徽标：`服务`（systemd 单元）/ `容器`（scope）；
-- `services_supported=false` 时只留整机速率，并注明「该主机不支持按服务统计」。
+- 服务名前带徽标：只有容器带 `容器` 徽标（systemd 单元名以 `.service` 结尾已能
+  区分，没必要每行都占位）；
+- `services_supported=false` 时只留整机速率，并显示后端给的 `unsupported_reason`
+  原文（见 §10.2.1 三种降级）。
+
+页签右上角有展开按钮（同进程页签），点开是 **磁盘 IO 弹窗**（`DiskIoModal.vue`）：
+
+- 全量服务表（不受侧栏 12 条榜单截断）：全量列表由 `metrics_io_full` 按需订阅，
+  打开期间下发、关闭即退订，常态帧体积不受影响；
+- 弹窗速率用**显式单位**（`B/s`、`KB/s`、`MB/s`、`GB/s`），侧栏的紧凑写法在宽空间
+  里反而难读；
+- 表头 `服务` / `读取速率` / `写入速率` / `合计` 同样可点排序；服务名可点击复制。
 
 ### 10.6 验收与已知边界
 
 - 单测：`metrics::io::tests::*`（整盘过滤、真实 6.18 diskstats 列序、真实 cgroup v2
-  行、计数器回退、top-N 截断、容器命名回退）；
+  行、三种降级各自的原因、计数器回退、top-N 截断、容器命名回退、帧体积预算）；
 - 采集段在真机 Linux（WSL2 / 6.18 / cgroup v2，含 docker scope）跑通，marker 与
   `io.stat` 路径格式已核对；
 - 未做（后续可选）：K8s 等更深层嵌套 slice（当前只列 `system.slice` 下一层，
