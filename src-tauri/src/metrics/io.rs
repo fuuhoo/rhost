@@ -86,7 +86,11 @@ pub(crate) struct IoPayload {
     /// 整机写速率 bytes/s
     pub write_rate: f64,
     /// 按服务读写的速率榜（合计降序，最多 [`TOP_IO_SERVICES`] 条）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<IoServicePayload>,
+    /// 全量服务列表：仅磁盘 IO 弹窗订阅期间下发（常态为空、不占带宽）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<IoServicePayload>,
     /// 主机能否按服务统计；false 时前端只显示整机速率并注明原因
     pub services_supported: bool,
 }
@@ -240,11 +244,15 @@ fn service_label(path: &str, names: &HashMap<String, String>) -> (String, &'stat
 /// 无上一轮（首帧）时速率全 0，与 CPU/网络「首帧无差值」口径一致；服务榜按
 /// 合计降序截断到 [`TOP_IO_SERVICES`]，排序键稳定（合计 → 读 → 名称），
 /// 相同速率时不会每帧抖动。
+///
+/// `full` 为真时不下发截断后的榜单，而是把全部服务放进 `all`（磁盘 IO 弹窗
+/// 打开期间订阅用，沿用进程全量列表的按需下发模式）。
 pub(crate) fn build_io_payload(
     cur: &IoRaw,
     prev: Option<&(Instant, IoRaw)>,
     now: Instant,
     docker_names: &HashMap<String, String>,
+    full: bool,
 ) -> IoPayload {
     let secs = prev
         .map(|(at, _)| now.saturating_duration_since(*at).as_secs_f64())
@@ -290,12 +298,23 @@ pub(crate) fn build_io_payload(
             .then_with(|| b.read.partial_cmp(&a.read).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.name.cmp(&b.name))
     });
-    services.truncate(TOP_IO_SERVICES);
+
+    // 弹窗订阅期间下发全量：榜单字段留空、all 带全部服务（前端弹窗读 all）；
+    // 未订阅时只留截断后的榜单，all 不出现，帧体积维持常态红线内
+    let all = if full {
+        std::mem::take(&mut services)
+    } else {
+        Vec::new()
+    };
+    if !full {
+        services.truncate(TOP_IO_SERVICES);
+    }
 
     IoPayload {
         read_rate,
         write_rate,
         services,
+        all,
         services_supported: cur.services_supported,
     }
 }
@@ -472,7 +491,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             }],
             services_supported: true,
         };
-        let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new());
+        let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new(), false);
         assert_eq!(p.read_rate, 0.0);
         assert_eq!(p.write_rate, 0.0);
         assert_eq!(p.services.len(), 1);
@@ -524,7 +543,13 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             ],
             services_supported: true,
         };
-        let p = build_io_payload(&cur, Some(&(base, prev)), base + Duration::from_secs(2), &HashMap::new());
+        let p = build_io_payload(
+            &cur,
+            Some(&(base, prev)),
+            base + Duration::from_secs(2),
+            &HashMap::new(),
+            false,
+        );
         // 2 秒内 sda 读 1024 扇区 = 512KB → 256KB/s；写 1MB → 512KB/s
         assert!((p.read_rate - 256.0 * 1024.0).abs() < 1.0);
         assert!((p.write_rate - 512.0 * 1024.0).abs() < 1.0);
@@ -554,7 +579,13 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             services: svcs.into_iter().map(|mut s| { s.read = 0; s }).collect(),
             services_supported: true,
         };
-        let p = build_io_payload(&cur, Some(&(base, prev)), base + Duration::from_secs(1), &HashMap::new());
+        let p = build_io_payload(
+            &cur,
+            Some(&(base, prev)),
+            base + Duration::from_secs(1),
+            &HashMap::new(),
+            false,
+        );
         assert_eq!(p.services.len(), TOP_IO_SERVICES);
         // 最大的留下
         assert_eq!(p.services[0].name, format!("s{:02}.service", TOP_IO_SERVICES + 4));
@@ -567,9 +598,44 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             services: Vec::new(),
             services_supported: false,
         };
-        let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new());
+        let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new(), false);
         assert!(!p.services_supported);
         assert!(p.services.is_empty());
+    }
+
+    #[test]
+    fn build_payload_full_mode_keeps_all_services() {
+        // 弹窗订阅模式：榜单字段留空、全量进 all，且不截断
+        let base = Instant::now();
+        let n = TOP_IO_SERVICES + 8;
+        let svcs: Vec<SvcCounters> = (0..n)
+            .map(|i| SvcCounters {
+                path: format!("/system.slice/s{i:02}.service"),
+                read: i as u64 * 100,
+                write: 0,
+            })
+            .collect();
+        let cur = IoRaw {
+            devs: Vec::new(),
+            services: svcs.clone(),
+            services_supported: true,
+        };
+        let prev = IoRaw {
+            devs: Vec::new(),
+            services: svcs.into_iter().map(|mut s| { s.read = 0; s }).collect(),
+            services_supported: true,
+        };
+        let p = build_io_payload(
+            &cur,
+            Some(&(base, prev)),
+            base + Duration::from_secs(1),
+            &HashMap::new(),
+            true,
+        );
+        assert!(p.services.is_empty());
+        assert_eq!(p.all.len(), n);
+        // 全量同样按合计降序
+        assert_eq!(p.all[0].name, format!("s{:02}.service", n - 1));
     }
 
     #[test]
@@ -589,6 +655,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
             read_rate: 999_999_999.0,
             write_rate: 999_999_999.0,
             services,
+            all: Vec::new(),
             services_supported: true,
         };
         let json = serde_json::to_vec(&payload).expect("serialize");

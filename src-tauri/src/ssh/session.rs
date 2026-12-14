@@ -895,6 +895,8 @@ pub struct SshSession {
     /// cgroup io.stat）。存在会话上而非 collector 上——左栏折叠会让 collector
     /// 重启，开关若随任务丢弃，重新展开时页签还在却采不到数据
     metrics_io_on: AtomicBool,
+    /// 磁盘 IO 弹窗订阅开关：打开才随帧附全量服务列表（常态只发截断榜单）
+    metrics_io_full: AtomicBool,
     /// SFTP 子系统长驻会话（懒加载；远端文件面板列目录使用）
     pub(super) sftp: SftpState,
     /// Shell 当前工作目录：由 merge_task 解析 PTY 中的 OSC 6667 序列更新，
@@ -1810,6 +1812,7 @@ impl SshSession {
                 metrics: StdMutex::new(None),
                 metrics_cpu: StdMutex::new(crate::metrics::CpuSampleState::default()),
                 metrics_io_on: AtomicBool::new(false),
+                metrics_io_full: AtomicBool::new(false),
                 sftp,
                 cwd,
                 cd_strip,
@@ -2156,6 +2159,22 @@ impl SshSession {
     /// 磁盘 IO 段是否订阅（collector 每轮现读，切换页签下一轮即生效）
     pub fn io_on(&self) -> bool {
         self.metrics_io_on.load(Ordering::Relaxed)
+    }
+
+    /// 磁盘 IO 弹窗是否已订阅（collector 启动时继承，避免重启后退化）
+    pub fn io_full(&self) -> bool {
+        self.metrics_io_full.load(Ordering::Relaxed)
+    }
+
+    /// 磁盘 IO 弹窗订阅开关：打开才随帧附全量服务列表
+    pub fn set_metrics_io_full(&self, on: bool) {
+        self.metrics_io_full.store(on, Ordering::Relaxed);
+        // collector 重启（面板折叠）后开关会丢，这里顺手同步给在跑的 handle
+        if let Ok(guard) = self.metrics.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.set_io_full(on);
+        }
     }
 
     /// 前端心跳续约：刷新采集任务的 TTL
