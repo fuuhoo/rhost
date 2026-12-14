@@ -21,9 +21,9 @@ use crate::applog;
 use crate::applog::events as ev;
 use crate::metrics::{
     CpuMetricsPayload, CpuSampleState, DISK_INTERVAL_ROUNDS, DiskMetrics, DockerScanScope,
-    GpuItemPayload, MemMetrics, MetricsPayload, NetCounters, NetMetricsPayload, ProcsPayload,
-    RawMetrics, advance_cpu, build_procs_payload, byte_rate, container_name_for, metrics_script,
-    parse_metrics_output,
+    GpuItemPayload, IoPayload, IoRaw, MemMetrics, MetricsPayload, NetCounters, NetMetricsPayload,
+    ProcsPayload, RawMetrics, advance_cpu, build_io_payload, build_procs_payload, byte_rate,
+    container_name_for, metrics_script, parse_metrics_output,
 };
 use crate::ssh::frame::{FrameType, encode_frame};
 use crate::ssh::session::SshSession;
@@ -193,6 +193,12 @@ async fn run(
     // 已确认有卡后单轮空输出视为瞬态失败，沿用缓存、不改判，避免驱动抖动导致区块闪没。
     let mut gpu_supported: Option<bool> = None;
     let mut gpus_cache: Vec<GpuItemPayload> = Vec::new();
+    // 磁盘读写速率：上一轮累计值（做差算速率）与最近一帧结果（本轮未采时沿用）。
+    // 段只在磁盘 IO 页签可见时夹带，未订阅的轮次 prev_io 保持不动：重新订阅后的
+    // 首帧差值跨度偏大，仍按真实墙钟差换算，不会算出离谱速率
+    let mut prev_io: Option<(Instant, IoRaw)> = None;
+    let mut io_cache: Option<IoPayload> = None;
+
     // 连续 exec 失败计数：成功即清零；计满 FAILURE_BACKOFF_THRESHOLD 轮降为慢轮询
     let mut consecutive_failures: u32 = 0;
     // 是否曾有过成功采集：用于区分「环境不支持」（无 procfs 的主机，首轮即失败，
@@ -222,6 +228,9 @@ async fn run(
         tick = tick.wrapping_add(1);
         // 未判定无卡前轮轮带段（首轮探测 + 已确认有卡后的常态采集）
         let with_gpu = gpu_supported != Some(false);
+        // 磁盘读写速率段：磁盘 IO 页签可见才夹带（开关在会话上，面板折叠重启
+        // collector 后仍按上次订阅状态继续采）。每轮现读，切换页签下一轮即生效
+        let with_io = session.io_on();
         // docker 归属：首帧/周期全量，其余轮只扫上一轮之后新出现的 PID；
         // 名称映射仅在首次、未知容器、周期兜底时查询（docker ps 不随每轮走）。
         let full_docker = round.is_multiple_of(DOCKER_FULL_SCAN_ROUNDS);
@@ -254,7 +263,7 @@ async fn run(
         // （不发帧、沿用上一帧），绝不把 0%/N/A 的坏帧推给界面。
         let round_result: Result<RawMetrics, String> = match session
             .exec_collect(
-                &metrics_script(with_disk, with_gpu, docker_scope, with_docker_names),
+                &metrics_script(with_disk, with_io, with_gpu, docker_scope, with_docker_names),
                 ROUND_TIMEOUT,
             )
             .await
@@ -439,6 +448,20 @@ async fn run(
                     }
                 }
 
+                // 磁盘读写速率：本轮带段才更新（未订阅的轮次 raw.io 为 None，
+                // 保留 prev 与缓存不动），速率 = 与上一采集轮的字节差 ÷ 真实间隔。
+                // 容器名要等 docker 名称缓存合并后才有，故放在 docker 处理之后
+                if let Some(cur_io) = raw.io.take() {
+                    let payload_io = build_io_payload(
+                        &cur_io,
+                        prev_io.as_ref(),
+                        sampled_at,
+                        &docker_names,
+                    );
+                    prev_io = Some((sampled_at, cur_io));
+                    io_cache = Some(payload_io);
+                }
+
                 seq += 1;
 
                 let payload = MetricsPayload {
@@ -454,6 +477,8 @@ async fn run(
                         all: Vec::new(),
                     }),
                     gpus: gpus_cache.clone(),
+                    // 退订后不再下发，避免界面上留一份不再更新的「假实时」速率
+                    io: if with_io { io_cache.clone() } else { None },
                 };
                 let json = serde_json::to_vec(&payload).unwrap_or_default();
                 // 帧接收端关闭（连接终结）：任务退出

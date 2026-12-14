@@ -891,6 +891,10 @@ pub struct SshSession {
     /// CPU 快照与上次利用率：跨采集任务保留，切换会话/暂停后重启 collector
     /// 首帧仍能算出真实差值，不会因「没有上一次」而显示 0%
     metrics_cpu: StdMutex<crate::metrics::CpuSampleState>,
+    /// 磁盘 IO 段订阅开关：磁盘 IO 页签可见才夹带（整机 diskstats + 各服务
+    /// cgroup io.stat）。存在会话上而非 collector 上——左栏折叠会让 collector
+    /// 重启，开关若随任务丢弃，重新展开时页签还在却采不到数据
+    metrics_io_on: AtomicBool,
     /// SFTP 子系统长驻会话（懒加载；远端文件面板列目录使用）
     pub(super) sftp: SftpState,
     /// Shell 当前工作目录：由 merge_task 解析 PTY 中的 OSC 6667 序列更新，
@@ -1805,6 +1809,7 @@ impl SshSession {
                 frame_tx: metrics_frame_tx,
                 metrics: StdMutex::new(None),
                 metrics_cpu: StdMutex::new(crate::metrics::CpuSampleState::default()),
+                metrics_io_on: AtomicBool::new(false),
                 sftp,
                 cwd,
                 cd_strip,
@@ -2139,6 +2144,18 @@ impl SshSession {
         {
             handle.set_procs_full(on);
         }
+    }
+
+    /// 磁盘 IO 页签订阅开关：打开后每轮夹带磁盘读写速率段。
+    /// 状态存在会话上（不随 collector 重启丢弃），采集未启动时置位也保留，
+    /// 下次启动即按订阅采集；未订阅时该段零开销。
+    pub fn set_metrics_io_on(&self, on: bool) {
+        self.metrics_io_on.store(on, Ordering::Relaxed);
+    }
+
+    /// 磁盘 IO 段是否订阅（collector 每轮现读，切换页签下一轮即生效）
+    pub fn io_on(&self) -> bool {
+        self.metrics_io_on.load(Ordering::Relaxed)
     }
 
     /// 前端心跳续约：刷新采集任务的 TTL

@@ -541,7 +541,31 @@ export interface ProcsMetricsData {
   all?: ProcMetricsData[]
 }
 
-/** 主机动态指标（0x06 帧；cpu.util/load + mem/swap + net + disks + procs + gpus） */
+/** 单个服务的磁盘读写速率（与后端 IoServicePayload 对应） */
+export interface IoServiceData {
+  /** 服务名：systemd 单元名（含 .service）或容器名（查不到名称时 12 位短 ID） */
+  name: string
+  /** `svc` = systemd 单元；`ctr` = 容器 scope */
+  kind: 'svc' | 'ctr'
+  /** 读速率 bytes/s */
+  read: number
+  /** 写速率 bytes/s */
+  write: number
+}
+
+/** 磁盘 IO 区块：整机速率 + 按服务速率榜（0x06 io 字段，仅页签可见时下发） */
+export interface IoMetricsData {
+  /** 整机读速率 bytes/s（只累加整块物理盘，不含分区/loop/dm） */
+  read_rate: number
+  /** 整机写速率 bytes/s */
+  write_rate: number
+  /** 服务榜（后端按合计降序截断到 12 条） */
+  services: IoServiceData[]
+  /** 主机能否按服务统计（需 cgroup v2 + system.slice）；false 时只显示整机速率 */
+  services_supported: boolean
+}
+
+/** 主机动态指标（0x06 帧；cpu.util/load + mem/swap + net + disks + procs + gpus + io） */
 export interface MetricsData {
   /** 后端采集序号，从 1 递增 */
   seq: number
@@ -556,6 +580,8 @@ export interface MetricsData {
   procs: ProcsMetricsData
   /** GPU 卡列表（无 GPU 主机为空数组，侧栏区块隐藏） */
   gpus: GpuMetricsData[]
+  /** 磁盘读写速率；仅在磁盘 IO 页签订阅期间存在，退订后字段消失 */
+  io?: IoMetricsData
 }
 
 /** 每会话最新一帧动态指标。shallowRef：每帧整体替换 value 字段，
@@ -2170,4 +2196,14 @@ export function metricsHeartbeat(backendId: string) {
 export function metricsProcsFull(backendId: string, on: boolean) {
   if (!isTauri) return
   void invoke('metrics_procs_full', { sessionId: backendId, on }).catch(() => {})
+}
+
+/**
+ * 磁盘 IO 页签订阅开关：打开后每轮多夹带一段 `diskstats` + cgroup `io.stat`，
+ * 关闭即回到零开销（见后端 metrics_io_on）。开关状态存在后端会话上，
+ * 面板折叠导致采集重启后仍按上次订阅继续采。
+ */
+export function metricsIoOn(backendId: string, on: boolean) {
+  if (!isTauri) return
+  void invoke('metrics_io_on', { sessionId: backendId, on }).catch(() => {})
 }

@@ -425,6 +425,7 @@ pub fn run() {
             ipc::stop_metrics,
             ipc::metrics_heartbeat,
             ipc::metrics_procs_full,
+            ipc::metrics_io_on,
             ipc::test_ssh_connection,
             ipc::load_connections,
             ipc::save_connection,

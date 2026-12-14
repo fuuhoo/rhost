@@ -35,6 +35,7 @@
 | 静态 | 系统信息 | 连接时 **1 次** | `/etc/os-release`（PRETTY_NAME）、`uname -srm`、`nproc`、`/proc/cpuinfo`（model name 去重）、`/proc/uptime`、`date +%z %Z`、默认路由 iface/IP（MOTD 已有）、GPU 能力探测 |
 | 动态 | CPU/内存/Swap、GPU、网络、进程 | 2–3s | `/proc/stat`（两次差值）、`/proc/loadavg`、`/proc/meminfo`（MemTotal/**MemAvailable**/SwapTotal/SwapFree）、`/proc/net/dev`（字节差值算速率）、遍历 `/proc/[0-9]*/stat`、`nvidia-smi --query-gpu`（AMD 回退 `rocm-smi`） |
 | 低频 | 磁盘（挂载路径表） | 60s（每 30 轮夹带一次，默认 2s 间隔） | `df -PkT`（GNU/busybox 支持时附文件系统类型列，失败回退 `df -Pk`；POSIX、KB 精确值），仅滤零容量内核伪 fs 与容器注入单文件挂载，tmpfs/devtmpfs/overlay 全保留（全挂载点列表，对齐 FinalShell） |
+| 动态（按需） | 磁盘读写速率（整机 + 按服务） | 与主轮同频，**仅「磁盘」页签可见时夹带** | `/proc/diskstats`（整块盘累计扇区）、cgroup v2 `/sys/fs/cgroup/system.slice/*/io.stat`（各 systemd 单元与容器 scope 的累计字节），见 §10 |
 
 口径要点：
 
@@ -90,7 +91,7 @@
 | 文本行 | `运行 <主机开机时长>`、`负载 <1/5/15 分钟>` | 纯文本行，不占用进度条位置 |
 | 资源横条 | CPU / 内存 / 交换 各一行 | 标签在条外左侧，百分比在条内左、用量在条内右；填充半透明以保证条内文字对比；`SwapTotal=0` 时交换整行隐藏 |
 | GPU | 每卡「利用率 + 显存」两条同款横条 | 温度/功耗作为条内右侧附注（温度语义色向强文本混合，避免压在填充上看不清）；无 GPU 主机整块隐藏 |
-| 页签区 | 「网络」/「进程 · N」两页签 | 网络=上传/下载双序列面积曲线（28 点环形数组、共用一个纵轴刻度、网卡名标在右上、0 落在图底）；进程=CPU Top 5 表 |
+| 页签区 | 「网络」/「进程 · N」/「磁盘」三页签 | 网络=上传/下载双序列面积曲线（28 点环形数组、共用一个纵轴刻度、网卡名标在右上、0 落在图底）；进程=CPU Top 5 表；磁盘=整机读写速率 + 按服务速率表（可点表头排序，见 §10） |
 | 磁盘表 | `路径 \| 可用 / 大小 \| 使用%` 密集表格 | 挂载点可达数十条（每容器一条 overlay），表体自身滚动（≤232px）不把面板撑长；使用率 ≥65% 黄、≥85% 红 |
 
 ## 3. 总体架构
@@ -234,7 +235,15 @@ struct MetricsCollector {
   "gpus": [
     { "index": 0, "util": 34, "memUsed": 8413184, "memTotal": 25769803776,
       "temp": 56, "power": 182, "powerLimit": 450 }
-  ]
+  ],
+  // 仅「磁盘」页签可见时出现（见 §10），未订阅则整个字段缺省
+  "io": {
+    "read_rate": 1048576.0, "write_rate": 524288.0, "services_supported": true,
+    "services": [
+      { "name": "postgresql.service", "kind": "svc", "read": 917504.0, "write": 393216.0 },
+      { "name": "my-app", "kind": "ctr", "read": 131072.0, "write": 65536.0 }
+    ]
+  }
 }
 ```
 
@@ -245,6 +254,8 @@ Tauri 命令（注册于 `lib.rs` 的 `invoke_handler`，经 SessionManager 按 
 | `start_metrics(session_id, opts)` | 启动/重置该会话 collector（幂等），opts 含 intervalMs |
 | `stop_metrics(session_id)` | 停止并释放 collector |
 | `metrics_heartbeat(session_id)` | 续约 last_heartbeat |
+| `metrics_procs_full(session_id, on)` | 进程弹窗订阅：打开才随帧推全量进程 |
+| `metrics_io_on(session_id, on)` | 磁盘页签订阅：打开才夹带 `@@IO@@`/`@@IOSVC@@` 段（状态存在会话上，面板折叠重启 collector 后仍生效） |
 
 ## 5. 前端设计
 
@@ -297,6 +308,8 @@ const activeMetrics = computed(() => metricsMap.value.get(activeSessionId.value)
 | 首轮无 prev 快照 | CPU/网络速率/进程 CPU 显示 0 或「—」，第二轮起正常 |
 | exec 连续失败 3 轮 | 自动降级 10s 慢轮询并继续重试 |
 | WebView 崩溃/刷新 | 9s 心跳超时，后端自动停止采集 |
+| 非 cgroup v2（cgroup v1 / 容器内无 `system.slice`） | `services_supported=false`：磁盘页签只显示整机速率并注明「该主机不支持按服务统计」，不拿 0 假装服务空闲 |
+| 设备计数器回退（容器重建、cgroup 被清） | 该服务/设备速率记 0，不出现负值；服务消失即从榜上移除 |
 
 ## 8. 落地阶段
 
@@ -332,3 +345,76 @@ const activeMetrics = computed(() => metricsMap.value.get(activeSessionId.value)
 - `docker/debian-sshd`（rhost-test-sshd-debian，127.0.0.1:2223，test/rhost123）：完整 procfs + lastlog；
 - 建议新增 Alpine 容器：验证 busybox/无 GPU/无 lastlog 降级路径；
 - e2e 入口：`src-tauri/tests/ssh_e2e.rs`，新增采集帧序、断连清理用例。
+
+## 10. 磁盘读写速率（2026-12-14 扩展）
+
+> status: 已落地（整机 + 按服务），单测覆盖解析/差值/截断；真机 Linux（6.18 / cgroup v2）验证过采集段输出
+>
+> scope: 左栏「磁盘」页签的整机读写速率与按服务排序表；数据源、口径、按需订阅与降级
+
+### 10.1 目标
+
+| 目标 | 口径 |
+|---|---|
+| 看得到盘在读写 | 整机读/写速率（bytes/s），与网络曲线同一「两次采样差值」口径 |
+| 看得到谁在读写 | 按 **systemd 服务 / 容器** 归并的速率表，可点表头按 读 / 写 / 合计 / 名称 排序 |
+| 不违背安全与成本红线 | 零 sudo、零远端落盘、普通用户可读；**只在页签可见时**多采一段，常态零开销 |
+
+### 10.2 为什么不用 `/proc/<pid>/io`
+
+`/proc/pid/io` 走 ptrace 语义鉴权：普通登录用户读**别人的**进程一律
+`Permission denied`（实测 WSL Ubuntu / yama=1：读 `/proc/1/io` 被拒，读自己派生的
+子进程可读）。而 nginx / postgres / docker 守护进程恰恰都是 root 或其专用用户跑的，
+按进程聚合会把「服务读写」做成一屏 0，正好毁掉「按服务排序」这个诉求。
+
+cgroup v2 的 `/sys/fs/cgroup/system.slice/<unit>/io.stat` 是 `-r--r--r--`
+（任何用户可读），且**天然按子树汇总**，systemd 单元与 docker/podman 容器 scope
+都在同一层，一次 glob 就能全部拿到。
+
+### 10.3 数据源与口径
+
+| 指标 | 数据源 | 口径 |
+|---|---|---|
+| 整机读/写速率 | `/proc/diskstats` 第 3 / 第 7 列（`sectors read` / `sectors written`）× 512 | 只累加**整块物理盘**（`sd*`/`hd*`/`vd*`/`xvd*`/`nvmeXnY`/`mmcblkX`），排除分区与 `loop*`/`ram*`/`dm-*`/`md*`：否则同一笔 IO 会被「盘 + 分区」或「dm + 底层盘」重复计入 |
+| 按服务读/写速率 | `system.slice/*/io.stat` 的 `rbytes`/`wbytes` | 同一 cgroup 多设备按路径累加；速率 = 与上一采集轮的差值 ÷ 真实墙钟差；容器 scope（`docker-`/`cri-containerd-`/`libpod-`）名称优先取 `docker ps` 缓存，查不到退 12 位短 ID，与进程页签的容器徽标一致 |
+| 服务榜 | 后端 | 按合计降序截断到 **12 条**（`TOP_IO_SERVICES`，「长名字 + 大速率」最坏约 1.5KB，守住 4KB 帧红线，单测 `payload_stays_within_frame_budget` 钉住）；合计相同按读降序、再按名称升序，帧间不抖 |
+
+### 10.4 按需订阅（成本边界）
+
+磁盘读写段是**可选段**：`metrics_io_on(session_id, on)` 打开后采集脚本才追加
+
+```sh
+echo @@IO@@;     cat /proc/diskstats
+echo @@IOSVC@@;  if [ -d /sys/fs/cgroup/system.slice ]; then echo io:v2; \
+                   for f in /sys/fs/cgroup/system.slice/*/io.stat; do [ -r "$f" ] || continue; \
+                     d=${f%/io.stat}; echo "io:${d#/sys/fs/cgroup}"; cat "$f"; done; \
+                 else echo io:v1; fi
+```
+
+- 开关存在 `SshSession` 上（不是 collector 句柄上）：左栏折叠会让 collector 重启，
+  开关若随任务丢弃，重新展开时页签还在却采不到数据；
+- 成本是「一次 glob + 每服务一次小文件读」量级，与进程段同级；未订阅时脚本里
+  连 marker 都没有，采集开销为 0；
+- `io` 字段在未订阅的帧里整个缺省（`skip_serializing_if`），老前端读不到就当没有，
+  向后兼容；`raw.io` 为 `None` 时 collector 连 `prev` 都不动，重新订阅后的首帧用
+  真实墙钟差换算，不会算出离谱速率。
+
+### 10.5 前端
+
+「磁盘」页签（`MonitorPane.vue`，与网络/进程同区）：
+
+- 顶部：整机 `读 / 写` 速率（`fmtRate`，带 `KB/s`/`MB/s`）；
+- 表头四列：`服务` / `读/s` / `写/s` / `合计`，点表头排序（合计默认降序，
+  名称默认升序，同列再点翻转）；单元格用紧凑单位（`K`/`M`），0 显示 `—`；
+- 服务名前带徽标：`服务`（systemd 单元）/ `容器`（scope）；
+- `services_supported=false` 时只留整机速率，并注明「该主机不支持按服务统计」。
+
+### 10.6 验收与已知边界
+
+- 单测：`metrics::io::tests::*`（整盘过滤、真实 6.18 diskstats 列序、真实 cgroup v2
+  行、计数器回退、top-N 截断、容器命名回退）；
+- 采集段在真机 Linux（WSL2 / 6.18 / cgroup v2，含 docker scope）跑通，marker 与
+  `io.stat` 路径格式已核对；
+- 未做（后续可选）：K8s 等更深层嵌套 slice（当前只列 `system.slice` 下一层，
+  `kubepods.slice/...` 这类不会单独成行）；按设备（`sda`/`nvme0n1`）分列；
+  服务榜溢出 12 条后的「全部服务」弹窗（可复用 `ProcModal` 模式）。

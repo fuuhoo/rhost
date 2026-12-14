@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 pub mod collector;
+pub mod io;
+
+pub(crate) use io::{IoPayload, IoRaw, build_io_payload, parse_diskstats, parse_io_services};
 
 /// 无法采集时的展示占位（与 MOTD 口径一致）
 const NA: &str = "N/A";
@@ -371,13 +374,16 @@ fn docker_cgroup_pids_section(pids: &[u32]) -> String {
 }
 
 /// 构造单轮采集脚本：一次 exec 取回全部数据，marker 行分段。
-/// `with_disk` 时夹带 `df -Pk` 段；`docker` 指定 cgroup 扫描范围
+/// `with_disk` 时夹带 `df -Pk` 段；`with_io` 时夹带磁盘读写速率段
+/// （整机 `/proc/diskstats` + 各服务 cgroup `io.stat`，见
+/// [`io::IO_SCRIPT_SECTION`]）；`docker` 指定 cgroup 扫描范围
 /// （行协议见 DOCKER_MAP_PREFIX/CGPID_PREFIX）；`with_docker_names` 时夹带
 /// 容器名查询段（需同时带 `@@DOCKER@@` 标记，故 scope 不能为 Off）；
 /// `with_gpu` 时夹带 nvidia-smi 段。
 /// 由 `/bin/sh -c` 执行，busybox 兼容。
 pub(crate) fn metrics_script(
     with_disk: bool,
+    with_io: bool,
     with_gpu: bool,
     docker: DockerScanScope<'_>,
     with_docker_names: bool,
@@ -385,6 +391,9 @@ pub(crate) fn metrics_script(
     let mut s = String::from(METRICS_SCRIPT_BASE);
     if with_disk {
         s.push_str(DISK_SCRIPT_SECTION);
+    }
+    if with_io {
+        s.push_str(io::IO_SCRIPT_SECTION);
     }
     match docker {
         DockerScanScope::Off => {}
@@ -1030,6 +1039,9 @@ pub(crate) struct RawMetrics {
     /// GPU 段仅支持的主机夹带；None=本轮未带段，Some(vec![])=带段但无卡/命令失败，
     /// Some(非空)=正常卡列表。collector 据 Some(空) 永久关闭后续 GPU 段
     pub gpus: Option<Vec<GpuItemPayload>>,
+    /// 磁盘读写速率段仅「磁盘 IO 页签可见」的轮次夹带；None=本轮未采（collector
+    /// 不推 io 字段），Some=本轮快照（可能与上一轮做差值）
+    pub io: Option<IoRaw>,
 }
 
 /// 解析 [`metrics_script`] 的输出：扫描 marker 行确定分段，再分别解析。
@@ -1049,6 +1061,9 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
     let mut docker_names_present = false;
     let mut gpu_lines = String::new();
     let mut gpu_present = false;
+    let mut io_dev_lines = String::new();
+    let mut io_svc_lines = String::new();
+    let mut io_present = false;
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1074,6 +1089,13 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
                 section = "gpu";
                 gpu_present = true;
             }
+            // 磁盘读写速率段：@@IO@@ 整机 diskstats，@@IOSVC@@ 各服务 cgroup io.stat。
+            // 两段都由 io 订阅开关控制，未订阅的轮次根本没有 marker（不是空段）
+            "@@IO@@" => {
+                section = "io";
+                io_present = true;
+            }
+            "@@IOSVC@@" => section = "iosvc",
             "@@END@@" => section = "",
             _ if section == "stat" && cpu.is_none() => {
                 if let Some(t) = CpuTimes::parse(trimmed) {
@@ -1109,6 +1131,14 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
                 gpu_lines.push_str(line);
                 gpu_lines.push('\n');
             }
+            _ if section == "io" => {
+                io_dev_lines.push_str(line);
+                io_dev_lines.push('\n');
+            }
+            _ if section == "iosvc" => {
+                io_svc_lines.push_str(line);
+                io_svc_lines.push('\n');
+            }
             _ => {}
         }
     }
@@ -1140,6 +1170,18 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
     } else {
         None
     };
+    // IO 段：marker 存在即本轮采过（哪怕读不到任何设备），交由 collector 做跨轮差值与
+    // 沿缓存；未订阅的轮次为 None，collector 据此不推 io 字段
+    let io = if io_present {
+        let (services_supported, services) = parse_io_services(&io_svc_lines);
+        Some(IoRaw {
+            devs: parse_diskstats(&io_dev_lines),
+            services,
+            services_supported,
+        })
+    } else {
+        None
+    };
 
     RawMetrics {
         cpu,
@@ -1151,11 +1193,13 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
         procs,
         docker,
         gpus,
+        io,
     }
 }
 
 /// 0x06 帧 payload：动态指标 JSON（snake_case 紧凑序列化）。
-/// 当前含 cpu(util/load)/mem(含 swap)/net/disks/procs，Step 7 向后兼容扩展 gpus。
+/// 当前含 cpu(util/load)/mem(含 swap)/net/disks/procs，Step 7 向后兼容扩展 gpus，
+/// 之后扩展 io（磁盘读写速率，仅在磁盘 IO 页签可见时下发）。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct MetricsPayload {
     /// 采集序号，从 1 递增；首帧 CPU/网络因无前置快照差值为 0
@@ -1172,6 +1216,10 @@ pub(crate) struct MetricsPayload {
     pub procs: ProcsPayload,
     /// GPU 卡列表（无 GPU 主机为空数组，前端整块隐藏）
     pub gpus: Vec<GpuItemPayload>,
+    /// 磁盘读写速率（整机 + 按服务）；未订阅磁盘 IO 页签时不带该字段，
+    /// 老前端读不到就当没有，向后兼容
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io: Option<IoPayload>,
 }
 
 /// 进程区动态值：全量进程数 + CPU 占用 Top [`TOP_PROCS`]
@@ -1838,6 +1886,7 @@ mod metrics_dynamic_tests {
         let base = metrics_script(
             false,
             false,
+            false,
             DockerScanScope::Off,
             false,
         );
@@ -1849,6 +1898,7 @@ mod metrics_dynamic_tests {
         assert!(!base.contains("cgpid:"));
         let with_script = metrics_script(
             true,
+            false,
             true,
             DockerScanScope::All,
             true,
@@ -1864,6 +1914,7 @@ mod metrics_dynamic_tests {
         // 只开 GPU 不带磁盘/docker
         let gpu_only = metrics_script(
             false,
+            false,
             true,
             DockerScanScope::Off,
             false,
@@ -1874,10 +1925,32 @@ mod metrics_dynamic_tests {
     }
 
     #[test]
+    fn io_section_presence_and_script_builder() {
+        // 未订阅：默认脚本里没有磁盘 IO 两段，零开销
+        let off = metrics_script(false, false, false, DockerScanScope::Off, false);
+        assert!(!off.contains("@@IO@@"));
+        assert!(!off.contains("@@IOSVC@@"));
+
+        // 订阅：整机 diskstats + system.slice 下的 io.stat 枚举，且在 @@END@@ 之前
+        let on = metrics_script(false, true, false, DockerScanScope::Off, false);
+        let dev_pos = on.find("@@IO@@").expect("io marker");
+        let svc_pos = on.find("@@IOSVC@@").expect("iosvc marker");
+        let end_pos = on.find("@@END@@").expect("end marker");
+        assert!(dev_pos < svc_pos);
+        assert!(svc_pos < end_pos);
+        assert!(on.contains("/proc/diskstats"));
+        assert!(on.contains("/sys/fs/cgroup/system.slice/*/io.stat"));
+        // 段内用 io:v2 / io:v1 标记本机能否按服务统计
+        assert!(on.contains("io:v2"));
+        assert!(on.contains("io:v1"));
+    }
+
+    #[test]
     fn docker_incremental_script_scans_only_given_pids() {
         // 增量轮只 grep 指定 PID 的 cgroup，绝不出现 /proc/[0-9]* 全量通配
         let pids = [123u32, 456];
         let s = metrics_script(
+            false,
             false,
             false,
             DockerScanScope::Pids(&pids),
@@ -1893,6 +1966,7 @@ mod metrics_dynamic_tests {
         let names = metrics_script(
             false,
             false,
+            false,
             DockerScanScope::NamesOnly,
             true,
         );
@@ -1901,7 +1975,7 @@ mod metrics_dynamic_tests {
         assert!(!names.contains("cgpid:"));
         assert!(!names.contains("/proc/[0-9]*/cgroup"));
         // Off + 名称要求：名称段必须被忽略（没有 @@DOCKER@@ 标记会丢行）
-        let off = metrics_script(false, false, DockerScanScope::Off, true);
+        let off = metrics_script(false, false, false, DockerScanScope::Off, true);
         assert!(!off.contains("@@DOCKERNAMES@@"));
     }
 

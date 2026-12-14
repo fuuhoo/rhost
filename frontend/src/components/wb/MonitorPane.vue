@@ -5,7 +5,7 @@ import { copyText } from '../../stores/keys'
 import {
   METRICS_HEARTBEAT_MS, activeHost, activeHostInfo, activeMetrics, activeNetHist,
   activeReconnectAttempt, activeSession, isDesktopSession, isExternalSession, monitorVisible,
-  connected, disconnectSession, metricsHeartbeat, openDock, reconnectTick,
+  connected, disconnectSession, metricsHeartbeat, metricsIoOn, openDock, reconnectTick,
   startMetrics, stopMetrics, clearNetHist,
 } from '../../stores/session'
 import { savedSettings } from '../../stores/settings'
@@ -112,8 +112,8 @@ async function copyProc(text: string, label: string) {
 /* ---------- 展开态与图表页签 ---------- */
 /** 系统信息默认收起：头部只留状态/地址/账号，点「系统信息」再看发行版、内核等 */
 const sysinfoOpen = ref(false)
-/** 图表区页签：网络曲线（默认）/ CPU Top 进程 */
-const chartTab = ref<'net' | 'proc'>('net')
+/** 图表区页签：网络曲线（默认）/ CPU Top 进程 / 磁盘读写 */
+const chartTab = ref<'net' | 'proc' | 'io'>('net')
 
 /* ---------- 资源监控：CPU / 内存 / Swap ---------- */
 /** 逻辑核数取真实 nproc（0x05），未到达前不显示具体数字 */
@@ -379,6 +379,70 @@ const procModal = ref(false)
 const liveGpus = computed(() =>
   connected.value ? activeMetrics.value?.gpus ?? [] : [],
 )
+
+/* ---------- 磁盘读写速率（0x06 Metrics.io；仅磁盘 IO 页签订阅期间下发） ---------- */
+const liveIo = computed(() => (connected.value ? activeMetrics.value?.io ?? null : null))
+/** 整机读写速率（只累加整块物理盘；首帧无差值为 0） */
+const ioReadRate = computed(() => liveIo.value?.read_rate ?? 0)
+const ioWriteRate = computed(() => liveIo.value?.write_rate ?? 0)
+/** 能否按服务统计：false 时（cgroup v1 / 无 system.slice）只显示整机速率 */
+const ioSvcSupported = computed(() => liveIo.value?.services_supported ?? false)
+
+/** 服务榜排序键：合计（默认）/ 名称 / 读 / 写，点表头切换 */
+const ioSortedBy = ref<'total' | 'name' | 'read' | 'write'>('total')
+/** 降序标记：合计/读/写默认降序（谁最忙在最上面），名称默认升序 */
+const ioDesc = ref(true)
+
+/** 点表头：同列再点一次翻转方向；换列回到该列的默认方向 */
+function sortIoBy(key: 'total' | 'name' | 'read' | 'write') {
+  if (ioSortedBy.value === key) {
+    ioDesc.value = !ioDesc.value
+    return
+  }
+  ioSortedBy.value = key
+  ioDesc.value = key !== 'name'
+}
+
+/** 排序后的服务行（后端按合计降序截断，这里只在前端重排已下发的行） */
+const ioRows = computed(() => {
+  const rows = [...(liveIo.value?.services ?? [])]
+  const dir = ioDesc.value ? -1 : 1
+  rows.sort((a, b) => {
+    if (ioSortedBy.value === 'name') return a.name.localeCompare(b.name) * dir
+    const va = ioSortedBy.value === 'read' ? a.read : ioSortedBy.value === 'write' ? a.write : a.read + a.write
+    const vb = ioSortedBy.value === 'read' ? b.read : ioSortedBy.value === 'write' ? b.write : b.read + b.write
+    return (va === vb ? a.name.localeCompare(b.name) : va - vb) * dir
+  })
+  return rows
+})
+
+/** 服务榜的紧凑速率文本：窄栏里三列并排，一律不带 `/s`（列头已标），
+ * 0 显示破折号避免整屏「0.0 KB/s」噪声 */
+function fmtIoSpeed(bps: number) {
+  if (!bps || bps < 1) return '—'
+  if (bps < 1024) return `${Math.round(bps)}B`
+  if (bps < 1024 * 1024) return `${Math.round(bps / 1024)}K`
+  const mb = bps / (1024 * 1024)
+  return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)}M`
+}
+
+/**
+ * 订阅开关：只有磁盘 IO 页签可见时才让后端夹带速率段（否则零开销）。
+ * 切换会话先退订旧会话，避免旧会话一直多跑一段采集。
+ */
+watch(
+  () => [chartTab.value, activeSession.value?.backendId] as const,
+  ([tab, id], old) => {
+    const oldId = old?.[1]
+    if (oldId && oldId !== id) metricsIoOn(oldId, false)
+    if (id) metricsIoOn(id, tab === 'io')
+  },
+  { immediate: true },
+)
+onUnmounted(() => {
+  const id = activeSession.value?.backendId
+  if (id) metricsIoOn(id, false)
+})
 
 /* ---------- 系统信息（0x05 HostInfo；未到达前发行版回退主机配置） ---------- */
 const NA = 'N/A'
@@ -690,12 +754,13 @@ async function onDisconnect() {
         </div>
       </div>
 
-      <!-- ⑤ 图表区：网络速率曲线 / CPU Top 进程 两页签 -->
+      <!-- ⑤ 图表区：网络速率曲线 / CPU Top 进程 / 磁盘读写 三页签 -->
       <div class="ri-tabs">
         <button class="ri-tab" :class="{ on: chartTab === 'net' }" @click="chartTab = 'net'">网络</button>
         <button class="ri-tab" :class="{ on: chartTab === 'proc' }" @click="chartTab = 'proc'">
           进程 · {{ procTotal }}
         </button>
+        <button class="ri-tab" :class="{ on: chartTab === 'io' }" @click="chartTab = 'io'">磁盘 IO</button>
         <button
           v-if="chartTab === 'proc'" class="ri-proc-expand" title="展开全部进程（可排序）"
           @click="procModal = true"
@@ -738,7 +803,7 @@ async function onDisconnect() {
           </svg>
         </div>
       </div>
-      <div v-else class="ri-proc">
+      <div v-else-if="chartTab === 'proc'" class="ri-proc">
         <div class="ri-proc-head">
           <span>进程</span><span>CPU</span><span>内存</span>
         </div>
@@ -760,6 +825,49 @@ async function onDisconnect() {
             {{ p.cpu.toFixed(1) }}
           </span>
           <span class="num mem">{{ fmtBytes(p.rss) }}</span>
+        </div>
+      </div>
+
+      <!-- 磁盘读写：整机速率 + 按服务（systemd 单元/容器）排序表 -->
+      <div v-else class="ri-io">
+        <div class="ri-io-top">
+          <span class="ri-io-kpi"><i class="k">读</i>{{ fmtRate(ioReadRate) }}</span>
+          <span class="ri-io-kpi"><i class="k">写</i>{{ fmtRate(ioWriteRate) }}</span>
+        </div>
+        <div class="ri-io-head">
+          <button
+            type="button" class="ri-io-h" :class="{ on: ioSortedBy === 'name' }"
+            title="按服务名排序" @click="sortIoBy('name')"
+          >服务<i v-if="ioSortedBy === 'name'" class="arr">{{ ioDesc ? '↓' : '↑' }}</i></button>
+          <button
+            type="button" class="ri-io-h num" :class="{ on: ioSortedBy === 'read' }"
+            title="按读速率排序（B/K/M 每秒）" @click="sortIoBy('read')"
+          >读/s<i v-if="ioSortedBy === 'read'" class="arr">{{ ioDesc ? '↓' : '↑' }}</i></button>
+          <button
+            type="button" class="ri-io-h num" :class="{ on: ioSortedBy === 'write' }"
+            title="按写速率排序（B/K/M 每秒）" @click="sortIoBy('write')"
+          >写/s<i v-if="ioSortedBy === 'write'" class="arr">{{ ioDesc ? '↓' : '↑' }}</i></button>
+          <button
+            type="button" class="ri-io-h num" :class="{ on: ioSortedBy === 'total' }"
+            title="按读写合计排序" @click="sortIoBy('total')"
+          >合计<i v-if="ioSortedBy === 'total'" class="arr">{{ ioDesc ? '↓' : '↑' }}</i></button>
+        </div>
+        <div v-if="!liveIo" class="ri-empty">等待采集…</div>
+        <div v-else-if="!ioSvcSupported" class="ri-empty" title="按服务统计需要 cgroup v2（system.slice 下的 io.stat）">
+          该主机不支持按服务统计
+        </div>
+        <div v-else-if="ioRows.length === 0" class="ri-empty">当前无服务读写</div>
+        <div v-else class="ri-io-body">
+          <div v-for="s in ioRows" :key="s.kind + s.name" class="ri-io-row">
+            <span class="sname">
+              <!-- 只有容器带徽标：systemd 单元是常态，名称本身以 .service 结尾已能区分 -->
+              <i v-if="s.kind === 'ctr'" class="kind ctr">容器</i>
+              <span class="sn" :title="s.name">{{ s.name }}</span>
+            </span>
+            <span class="num r">{{ fmtIoSpeed(s.read) }}</span>
+            <span class="num w">{{ fmtIoSpeed(s.write) }}</span>
+            <span class="num t">{{ fmtIoSpeed(s.read + s.write) }}</span>
+          </div>
         </div>
       </div>
 
@@ -1675,6 +1783,153 @@ html[data-theme="light"] .ri-proc-row .pname .cname {
 }
 .ri-proc-row .num.mem {
   color: var(--muted);
+}
+
+/* ============ 磁盘读写页签 ============ */
+.ri-io {
+  margin-top: 8px;
+  padding: 6px 4px 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--panel-card);
+}
+/* 整机速率：两个 KPI 一行，读/写各一个 */
+.ri-io-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 5px 6px;
+  font-family: var(--ui);
+  font-size: 11.5px;
+  color: var(--text);
+}
+.ri-io-kpi {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+.ri-io-kpi .k {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--muted);
+}
+/* 不支持按服务统计时的说明走表体的 .ri-empty，顶部只留两个 KPI */
+.ri-io-head,
+.ri-io-row {
+  display: grid;
+  /* 左栏默认 300px、最小 240px：数值列压到 34/34/38，把余量留给服务名 */
+  grid-template-columns: minmax(0, 1fr) 34px 34px 38px;
+  gap: 4px;
+  align-items: center;
+  padding: 0 5px;
+  font-size: 11.5px;
+}
+.ri-io-head {
+  background: #3e7fc0;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-radius: 3px 3px 0 0;
+}
+/* 表头是按钮：可点排序，视觉上仍像表头 */
+.ri-io-h {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 1px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.ri-io-h.num {
+  justify-content: flex-end;
+}
+.ri-io-h:hover {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+.ri-io-h.on {
+  color: #fff;
+}
+.ri-io-h .arr {
+  font-style: normal;
+  font-size: 9px;
+  line-height: 1;
+}
+.ri-io-h:focus-visible {
+  outline: 1px solid #fff;
+  outline-offset: 1px;
+}
+.ri-io-row {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.ri-io-row:nth-child(even) {
+  background: rgba(94, 156, 214, 0.12);
+}
+.ri-io-row .sname {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-family: var(--ui);
+  color: var(--text);
+  overflow: hidden;
+  white-space: nowrap;
+}
+/* 服务/容器徽标：与进程页签的容器徽标同款，窄栏优先截断名称 */
+.ri-io-row .kind {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-style: normal;
+  font-size: 9.5px;
+  line-height: 14px;
+  background: rgba(94, 156, 214, 0.16);
+  color: #5b9bd5;
+}
+.ri-io-row .kind.ctr {
+  background: rgba(126, 200, 130, 0.18);
+  color: #6cbf75;
+}
+html[data-theme="light"] .ri-io-row .kind {
+  background: #eaf3fb;
+  color: #3e7fc0;
+}
+html[data-theme="light"] .ri-io-row .kind.ctr {
+  background: #e8f6ea;
+  color: #3f8f4a;
+}
+.ri-io-row .sn {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ri-io-row .num {
+  text-align: right;
+  font-family: var(--ui);
+  font-size: 11px;
+  color: var(--muted);
+}
+.ri-io-row .num.t {
+  color: var(--text);
+}
+.ri-io-body {
+  max-height: 200px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 </style>

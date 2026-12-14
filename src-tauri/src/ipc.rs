@@ -895,6 +895,21 @@ pub async fn metrics_procs_full(
         .map_err(|e| e.to_string())
 }
 
+/// 磁盘 IO 页签订阅开关：打开时每轮夹带 `@@IO@@`/`@@IOSVC@@` 段（整机读写速率 +
+/// 各 systemd 服务/容器 cgroup 速率）；切走页签或面板隐藏时关闭，回到零开销
+#[tauri::command]
+pub async fn metrics_io_on(
+    session_id: &str,
+    on: bool,
+    manager: State<'_, SessionManager>,
+) -> Result<(), String> {
+    slow_span!("metrics_io_on");
+    manager
+        .set_metrics_io_on(session_id, on)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// 测试连接返回：成功时附带 TCP→认证全链路耗时
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
