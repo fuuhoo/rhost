@@ -1013,6 +1013,8 @@ async fn run_session(
     let mut degraded = false;
     // 剪贴板桥（macOS 需要自建）：守护对象在会话结束时自动回主线程拆桥
     let mut bridge: Option<crate::desktop::clipboard::ClipboardBridge> = None;
+    // ironrdp 内部的日志走 tracing：接上我们自己的 log，查协议栈行为时看得见
+    crate::desktop::trace_bridge::init_from_env();
     loop {
         let config = match build_config(host, port, username, password, opts) {
             Ok(c) => c,

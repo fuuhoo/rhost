@@ -87,6 +87,11 @@ ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2
 # （它已经打开了 openh264-bundled）
 ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP.git", rev = "04bc2feee339750e88d4592b110fcf4a4ac49c12" }
 smallvec = "1.15"
+# ironrdp 内部用 tracing 打日志；我们自写一个极简 Subscriber 把它们接到自己的
+# log 上（desktop/trace_bridge.rs），查协议栈行为时看得见。不引 tracing-subscriber
+# 是为了不把依赖树拖大。
+tracing = "0.1"
+tracing-core = "0.1"
 # 本机显示器枚举（全屏时把远端铺到所有显示器：RDPEDISP 显示器布局）
 display-info = "0.5"
 # 远端显示器布局（RDPEDISP 全屏铺多屏）：与客户端同源，避免两份类型不通用

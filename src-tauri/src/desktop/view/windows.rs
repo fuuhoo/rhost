@@ -1115,7 +1115,7 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        window_proc_inner(hwnd, msg, wparam, lparam)
+        unsafe { window_proc_inner(hwnd, msg, wparam, lparam) }
     })) {
         Ok(result) => result,
         Err(_) => {
