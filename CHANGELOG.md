@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.18.1] - 2026-12-14
+
+### Fixed
+
+- **The desktop picture stretched and then snapped back when entering a remote session**: before the first frame arrived the canvas showed a "fill the picture area" placeholder, and the native render view pushed the whole buffer into its client area **without preserving the aspect ratio**, stretching it by 5.9% vertically (the native window measured 1800×983 and only settled at 1792×928 after 266ms). The HUD band above the picture now takes its measured height instead of a constant fallback, and the native view is not mounted until the remote size is known
+- **The picture snapped back in a single frame when the toolbar panel collapsed**: the panel content was unmounted as soon as the state changed, leaving the `max-height` transition nothing to shrink, so the scale went from 0.9617 to 1.0 within one frame while the panel was still closing. The panel content now unmounts 260ms later, keeping the collapse independent of the picture
+- **Going fullscreen hid the SSH session toolbox too**: the title bar and tab strip were hidden based only on "is the window fullscreen", regardless of session type, while both escape hatches (F11 and the floating toolbar) live inside the remote-desktop pane alone. A terminal session had no way back to Docker / firewall / ports / network, leaving an inescapable dead end. They are now hidden only when the active session is a remote desktop, so terminal sessions keep their title bar and tab strip fullscreen (design doc §7.6 updated)
+
+### Changed
+
+- **The toolbar panel now sits inside the toolbar row**: the picture-quality / resolution / tab panels used to push the picture area down, scaling the whole screen by 3.8% when opening and closing. They now float inside the toolbar row (`position: absolute; top: 0`); across an open-to-close recording of 341 frames, the `.dt-stage` and `.dt-canvas` rectangles did not change in a single sample. The trade-off is that an open panel covers the toolbar and is dismissed with its own × (design doc §13.6 / §13.7 rewritten for the new behaviour)
+
 ## [2.18.0] - 2026-12-11
 
 ### Added
