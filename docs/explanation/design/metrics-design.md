@@ -405,6 +405,22 @@ cgroup v2 的 `/sys/fs/cgroup/system.slice/<unit>/io.stat` 是 `-r--r--r--`
 - `*.slice` 目录是聚合层（`system.slice` 汇总其下所有服务），扫到会与子服务
   重复计数，脚本按目录名跳过。
 
+**blkio 也读不到时的进程级兜底**：blkio 段一个服务都没产出时，改用进程级统计
+（`@@IOPROC@@` 段）：
+
+- **PID → 服务映射不 fork `systemctl`**：`systemctl status <PID>` 每次都要
+  D-Bus 往返、且 PID 会漂移；直接读 `/proc/<pid>/cgroup` 的 blkio 行，v1 下它
+  直接给出 `/system.slice/nginx.service` 这样的路径，任何用户可读；
+- **IO 口径取 `read_bytes`/`write_bytes`**（物理 IO，和 `/proc/diskstats` 同
+  口径），不用 `rchar`/`wchar`（含页缓存，量级会虚高好几倍）；
+- 同一服务有多个进程（nginx master + workers）时按路径累加；
+- **口径局限要在界面上说明**：`/proc/<pid>/io` 按 ptrace 语义鉴权，普通用户读
+  别人的进程一律 `Permission denied`，所以进程级统计**只能覆盖当前登录用户
+  可见的进程**，root 服务（nginx/postgres 以 root 跑的那些）读不到。界面上
+  标注「进程级统计」并给出悬浮说明，不让用户误以为看到的是全量。
+
+这三条路径的优先级：`v2 io.stat` > `v1 blkio` > 进程级兜底。
+
 ### 10.3 数据源与口径
 
 | 指标 | 数据源 | 口径 |

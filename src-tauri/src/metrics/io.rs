@@ -58,7 +58,7 @@ pub(crate) const IO_INTERVAL_ROUNDS: u32 = 15;
 ///   （读写合计不可拆分），此时输出 `legacy=`，解析端跳过该服务——宁可少列
 ///   也不能把合计当成读速率报出去。
 /// - `[ -r ]` 兜住无权限/不存在的目录，busybox 的 sh 同样可跑。
-pub(crate) const IO_SCRIPT_SECTION: &str = "echo @@IO@@\ncat /proc/diskstats 2>/dev/null\necho @@IOSVC@@\nif [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi; for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do for f in \"$base\"/*/io.stat; do [ -r \"$f\" ] || continue; d=${f%/io.stat}; echo \"io:${d#/sys/fs/cgroup}\"; cat \"$f\"; done; done; else echo io:v1; if [ -d /sys/fs/cgroup/blkio ]; then echo io:units:yes; for f in /sys/fs/cgroup/blkio/*/blkio.io_service_bytes /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do [ -r \"$f\" ] || continue; d=${f%/blkio.io_service_bytes}; b=${d##*/}; case \"$b\" in *.slice) continue;; esac; echo \"io:${d#/sys/fs/cgroup/blkio}\"; awk '{ if ($2==\"Read\") r+=$3; else if ($2==\"Write\") w+=$3; else if ($2 ~ /^[0-9]+$/) lg+=$2 } END { if (lg>0 && r==0 && w==0) print \"rbytes=0 wbytes=0 legacy=\" lg; else print \"rbytes=\" r \" wbytes=\" w }' \"$f\"; done; else echo io:units:no; fi; fi\n";
+pub(crate) const IO_SCRIPT_SECTION: &str = "echo @@IO@@\ncat /proc/diskstats 2>/dev/null\necho @@IOSVC@@\nif [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; if [ -d /sys/fs/cgroup/system.slice ]; then echo io:units:yes; else echo io:units:no; fi; for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do for f in \"$base\"/*/io.stat; do [ -r \"$f\" ] || continue; d=${f%/io.stat}; echo \"io:${d#/sys/fs/cgroup}\"; cat \"$f\"; done; done; else echo io:v1; nb=0; if [ -d /sys/fs/cgroup/blkio ]; then echo io:units:yes; for f in /sys/fs/cgroup/blkio/*/blkio.io_service_bytes /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do [ -r \"$f\" ] || continue; d=${f%/blkio.io_service_bytes}; b=${d##*/}; case \"$b\" in *.slice) continue;; esac; nb=$((nb+1)); echo \"io:${d#/sys/fs/cgroup/blkio}\"; awk '{ if ($2==\"Read\") r+=$3; else if ($2==\"Write\") w+=$3; else if ($2 ~ /^[0-9]+$/) lg+=$2 } END { if (lg>0 && r==0 && w==0) print \"rbytes=0 wbytes=0 legacy=\" lg; else print \"rbytes=\" r \" wbytes=\" w }' \"$f\"; done; else echo io:units:no; fi; if [ \"$nb\" -eq 0 ]; then echo @@IOPROC@@; np=0; for p in /proc/[0-9]*; do rb=''; wb=''; sp=''; { while read -r k v; do case \"$k\" in read_bytes:) rb=$v ;; write_bytes:) wb=$v ;; esac; done < \"$p/io\"; } 2>/dev/null; [ -n \"$rb\" ] || continue; while IFS=: read -r hid ctrl cpath; do case \"$ctrl\" in *blkio*) sp=$cpath; break ;; esac; done < \"$p/cgroup\" 2>/dev/null; [ -n \"$sp\" ] || continue; case \"$sp\" in /) continue ;; /*) ;; *) continue ;; esac; np=$((np+1)); echo \"iop:$sp $rb $wb\"; done; echo \"io:procn:$np\"; fi; fi\n";
 
 /// 单个整块设备的累计读写字节
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +86,8 @@ pub(crate) struct IoRaw {
     pub services_supported: bool,
     /// 不能按服务统计的原因（供界面直接说明，不让用户猜）
     pub unsupported_reason: Option<&'static str>,
+    /// 服务级数据来源：`v2` / `v1`（blkio）/ `proc`（进程级兜底）
+    pub services_source: &'static str,
 }
 
 /// 单个服务的速率（bytes/s）
@@ -117,6 +119,10 @@ pub(crate) struct IoPayload {
     /// 不能按服务统计的具体原因（supported 为 true 时为空串，前端直接显示）
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unsupported_reason: String,
+    /// 服务级数据来源：`v2` = cgroup v2 io.stat，`v1` = cgroup v1 blkio，
+    /// `proc` = 进程级兜底（v1 且 blkio 不可读时，只能覆盖当前用户可见的进程）
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub services_source: String,
 }
 
 fn is_num(s: &str) -> bool {
@@ -181,21 +187,39 @@ pub(crate) fn parse_diskstats(text: &str) -> Vec<DevCounters> {
 /// `io.stat` 形如 `8:0 rbytes=… wbytes=… rios=… wios=…`，同一 cgroup 可能有多块设备，
 /// 按路径累加。
 ///
-/// 返回 `(能否按服务统计, 服务列表, 不能的原因)`。三种降级要分清，否则界面只能说
-/// 一句「不支持」，用户无从判断是主机不支持还是采集没成功：
-/// - 非 cgroup v2（`cgroup.controllers` 不存在）→ 主机用 cgroup v1，没有 `io.stat`；
+/// 返回 `(能否按服务统计, 服务列表, 不能的原因, 数据来源)`。三种降级要分清，
+/// 否则界面只能说一句「不支持」，用户无从判断是主机不支持还是采集没成功：
+/// - 非 cgroup v2（`cgroup.controllers` 不存在）→ 主机用 cgroup v1，读 blkio；
 /// - 是 v2 但没有 systemd 服务层级（`system.slice` 不存在）→ 容器内 namespace
 ///   隔离或非 systemd 发行版，服务级统计无从谈起；
 /// - 是 v2 有 systemd 层级却一个 `io.stat` 都读不到 → io 控制器没在
 ///   `cgroup.subtree_control` 里委派，采集本身失败。
-pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&'static str>) {
+pub(crate) fn parse_io_services(
+    text: &str,
+) -> (bool, Vec<SvcCounters>, Option<&'static str>, &'static str) {
     // 版本标记只用来挑降级文案；「能不能按服务统计」最终由「读到服务数据」决定
     let mut is_v2 = false;
     let mut has_units = false;
     let mut cur: Option<String> = None;
     let mut acc: HashMap<String, (u64, u64)> = HashMap::new();
+    // 进程级兜底段（@@IOPROC@@）：`iop:<cgroup路径> <read_bytes> <write_bytes>`
+    // 同一服务有多个进程时按路径累加
+    let mut proc_acc: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut proc_count = 0usize;
     for line in text.lines() {
         let trimmed = line.trim();
+        // 进程级兜底行：`iop:/system.slice/nginx.service 12345 6789`
+        if let Some(rest) = trimmed.strip_prefix("iop:") {
+            let mut it = rest.split_whitespace();
+            let Some(path) = it.next() else { continue };
+            let r: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let w: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let e = proc_acc.entry(path.to_string()).or_insert((0, 0));
+            e.0 = e.0.saturating_add(r);
+            e.1 = e.1.saturating_add(w);
+            proc_count += 1;
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("io:") {
             match rest.trim() {
                 "v2" => {
@@ -255,6 +279,18 @@ pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&
     // 路径排序：同一份输入多次解析结果稳定，便于单测与跨轮差值调试
     services.sort_by(|a, b| a.path.cmp(&b.path));
 
+    // blkio 段没产出服务时，用进程级兜底段（v1 且 blkio 不可读时）
+    let mut source = if is_v2 { "v2" } else { "v1" };
+    if services.is_empty() && !proc_acc.is_empty() {
+        services = proc_acc
+            .into_iter()
+            .map(|(path, (read, write))| SvcCounters { path, read, write })
+            .collect();
+        services.sort_by(|a, b| a.path.cmp(&b.path));
+        source = "proc";
+    }
+    let _ = proc_count;
+
     // 三种降级分清：v1 无 blkio / v2 无 systemd 层级 / io 控制器未启用
     let reason = if !has_units {
         Some(if is_v2 {
@@ -273,7 +309,7 @@ pub(crate) fn parse_io_services(text: &str) -> (bool, Vec<SvcCounters>, Option<&
     };
     // 只有真的拿到服务数据才算「支持按服务统计」
     let supported = reason.is_none();
-    (supported, services, reason)
+    (supported, services, reason, source)
 }
 
 /// 区间速率：累计值回退（容器重建/cgroup 重建）与非法间隔都返回 0，不出负值
@@ -401,6 +437,7 @@ pub(crate) fn build_io_payload(
         all,
         services_supported: cur.services_supported,
         unsupported_reason: cur.unsupported_reason.unwrap_or("").to_string(),
+        services_source: cur.services_source.to_string(),
     }
 }
 
@@ -449,7 +486,7 @@ io:/system.slice/chrony.service
 io:/system.slice/docker-c14344ab07ed960f4155b5dbf42886177c79f983dd8f90404104b12ff93f37d1.scope
 8:48 rbytes=59793408 wbytes=114688 rios=831 wios=38 dbytes=0 dios=0
 ";
-        let (supported, svcs, reason) = parse_io_services(text);
+        let (supported, svcs, reason, _src) = parse_io_services(text);
         assert!(supported);
         assert!(reason.is_none());
         assert_eq!(svcs.len(), 2);
@@ -503,7 +540,7 @@ io:/system.slice/nginx.service
 io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.scope
 8:0 rbytes=7 wbytes=8 rios=1 wios=1 dbytes=0 dios=0
 ";
-        let (supported, svcs, reason) = parse_io_services(text);
+        let (supported, svcs, reason, _src) = parse_io_services(text);
         assert!(supported);
         assert!(reason.is_none());
         assert_eq!(svcs.len(), 2);
@@ -519,7 +556,7 @@ io:/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01
 
     #[test]
     fn io_services_v1_unsupported() {
-        let (supported, svcs, reason) = parse_io_services("io:v1\n");
+        let (supported, svcs, reason, _src) = parse_io_services("io:v1\n");
         assert!(!supported);
         assert!(svcs.is_empty());
         // 原因要具体：不能只说「不支持」，用户得知道是 cgroup 版本问题
@@ -538,7 +575,7 @@ rbytes=12345 wbytes=6789
 io:/docker/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 rbytes=7 wbytes=8
 ";
-        let (supported, svcs, reason) = parse_io_services(text);
+        let (supported, svcs, reason, _src) = parse_io_services(text);
         assert!(supported, "v1 + blkio 也应支持，原因：{reason:?}");
         assert!(reason.is_none());
         assert_eq!(svcs.len(), 2);
@@ -575,7 +612,7 @@ rbytes=0 wbytes=0 legacy=19134
 io:/system.slice/new.service
 rbytes=100 wbytes=200
 ";
-        let (supported, svcs, reason) = parse_io_services(text);
+        let (supported, svcs, reason, _src) = parse_io_services(text);
         assert!(supported);
         assert!(reason.is_none());
         assert_eq!(svcs.len(), 1);
@@ -585,7 +622,7 @@ rbytes=100 wbytes=200
     #[test]
     fn io_services_cgroup_v1_without_blkio() {
         // v1 但没挂 blkio 控制器 → 不支持
-        let (supported, svcs, reason) = parse_io_services("io:v1\nio:units:no\n");
+        let (supported, svcs, reason, _src) = parse_io_services("io:v1\nio:units:no\n");
         assert!(!supported);
         assert!(svcs.is_empty());
         assert!(reason.unwrap().contains("blkio"));
@@ -594,7 +631,7 @@ rbytes=100 wbytes=200
     #[test]
     fn io_services_v2_without_systemd_slice() {
         // 容器内 cgroup namespace 隔离 / 非 systemd 发行版：v2 但没有服务层级
-        let (supported, svcs, reason) = parse_io_services("io:v2\nio:units:no\n");
+        let (supported, svcs, reason, _src) = parse_io_services("io:v2\nio:units:no\n");
         assert!(!supported);
         assert!(svcs.is_empty());
         assert!(reason.unwrap().contains("systemd"));
@@ -603,7 +640,7 @@ rbytes=100 wbytes=200
     #[test]
     fn io_services_v2_without_io_controller() {
         // 有 systemd 层级但 io 控制器没委派：一个 io.stat 都读不到
-        let (supported, svcs, reason) = parse_io_services("io:v2\nio:units:yes\n");
+        let (supported, svcs, reason, _src) = parse_io_services("io:v2\nio:units:yes\n");
         assert!(!supported);
         assert!(svcs.is_empty());
         assert!(reason.unwrap().contains("io 控制器"));
@@ -611,10 +648,60 @@ rbytes=100 wbytes=200
 
     #[test]
     fn io_services_empty_output() {
-        let (supported, svcs, reason) = parse_io_services("");
+        let (supported, svcs, reason, _src) = parse_io_services("");
         assert!(!supported);
         assert!(svcs.is_empty());
         assert!(reason.is_some());
+    }
+
+    #[test]
+    fn io_services_proc_fallback_used_when_blkio_unavailable() {
+        // v1 且 blkio 段没产出服务 → 用进程级兜底段（@@IOPROC@@）：
+        // 格式 `iop:<cgroup路径> <read_bytes> <write_bytes>`，同一服务多进程要累加
+        let text = "\
+io:v1
+io:units:yes
+iop:/system.slice/nginx.service 1000 200
+iop:/system.slice/nginx.service 500 100
+iop:/system.slice/postgresql.service 7000 300
+io:procn:3
+";
+        let (supported, svcs, reason, source) = parse_io_services(text);
+        assert!(supported, "进程级兜底也应支持，原因：{reason:?}");
+        assert!(reason.is_none());
+        assert_eq!(source, "proc");
+        assert_eq!(svcs.len(), 2);
+        let nginx = svcs
+            .iter()
+            .find(|s| s.path.ends_with("nginx.service"))
+            .expect("nginx");
+        // 两个进程要累加
+        assert_eq!(nginx.read, 1500);
+        assert_eq!(nginx.write, 300);
+        let pg = svcs
+            .iter()
+            .find(|s| s.path.ends_with("postgresql.service"))
+            .expect("pg");
+        assert_eq!(pg.read, 7000);
+        assert_eq!(pg.write, 300);
+    }
+
+    #[test]
+    fn io_services_proc_fallback_not_used_when_blkio_has_data() {
+        // blkio 有数据时优先用它，进程级段不参与（否则会重复计数）
+        let text = "\
+io:v1
+io:units:yes
+io:/system.slice/nginx.service
+rbytes=12345 wbytes=6789
+iop:/system.slice/nginx.service 1000 200
+";
+        let (supported, svcs, reason, source) = parse_io_services(text);
+        assert!(supported);
+        assert!(reason.is_none());
+        assert_eq!(source, "v1");
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].read, 12345);
     }
 
     #[test]
@@ -662,6 +749,7 @@ rbytes=100 wbytes=200
             }],
             services_supported: true,
             unsupported_reason: None,
+            services_source: "v2",
         };
         let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new(), false);
         assert_eq!(p.read_rate, 0.0);
@@ -694,6 +782,7 @@ rbytes=100 wbytes=200
             ],
             services_supported: true,
             unsupported_reason: None,
+            services_source: "v2",
         };
         let cur = IoRaw {
             devs: vec![DevCounters {
@@ -716,6 +805,7 @@ rbytes=100 wbytes=200
             ],
             services_supported: true,
             unsupported_reason: None,
+            services_source: "v2",
         };
         let p = build_io_payload(
             &cur,
@@ -748,12 +838,14 @@ rbytes=100 wbytes=200
             services: svcs.clone(),
             services_supported: true,
             unsupported_reason: None,
+            services_source: "v2",
         };
         let prev = IoRaw {
             devs: Vec::new(),
             services: svcs.into_iter().map(|mut s| { s.read = 0; s }).collect(),
             services_supported: true,
             unsupported_reason: None,
+            services_source: "v2",
         };
         let p = build_io_payload(
             &cur,
@@ -774,6 +866,7 @@ rbytes=100 wbytes=200
             services: Vec::new(),
             services_supported: false,
             unsupported_reason: Some("该主机使用 cgroup v1，无服务级 IO 统计"),
+            services_source: "",
         };
         let p = build_io_payload(&raw, None, Instant::now(), &HashMap::new(), false);
         assert!(!p.services_supported);
@@ -797,12 +890,14 @@ rbytes=100 wbytes=200
             services: svcs.clone(),
             services_supported: true,
             unsupported_reason: None,
+            services_source: "v2",
         };
         let prev = IoRaw {
             devs: Vec::new(),
             services: svcs.into_iter().map(|mut s| { s.read = 0; s }).collect(),
             services_supported: true,
             unsupported_reason: None,
+            services_source: "v2",
         };
         let p = build_io_payload(
             &cur,
@@ -837,6 +932,7 @@ rbytes=100 wbytes=200
             all: Vec::new(),
             services_supported: true,
             unsupported_reason: String::new(),
+            services_source: String::new(),
         };
         let json = serde_json::to_vec(&payload).expect("serialize");
         assert!(

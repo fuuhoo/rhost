@@ -392,6 +392,8 @@ const ioWriteRate = computed(() => liveIo.value?.write_rate ?? 0)
 const ioSvcSupported = computed(() => liveIo.value?.services_supported ?? false)
 /** 不能按服务统计的具体原因（后端给的原文，直接显示，别让用户猜） */
 const ioUnsupportedReason = computed(() => liveIo.value?.unsupported_reason || '')
+/** 服务级数据来源：`proc` = 进程级兜底，只覆盖当前用户可见的进程，需说明口径 */
+const ioProcFallback = computed(() => liveIo.value?.services_source === 'proc')
 
 /** 服务榜排序键：合计（默认）/ 名称 / 读 / 写，点表头切换 */
 const ioSortedBy = ref<'total' | 'name' | 'read' | 'write'>('total')
@@ -848,6 +850,10 @@ async function onDisconnect() {
         <div class="ri-io-top">
           <span class="ri-io-kpi"><i class="k">读</i>{{ fmtRate(ioReadRate) }}</span>
           <span class="ri-io-kpi"><i class="k">写</i>{{ fmtRate(ioWriteRate) }}</span>
+          <span
+            v-if="ioProcFallback" class="ri-io-hint"
+            title="该主机的 cgroup v1 未启用 blkio 控制器，改用进程级统计：只能看到当前登录用户可读的进程（其他用户的进程因权限不足不计入）"
+          >进程级统计</span>
         </div>
         <div class="ri-io-head">
           <button
@@ -1832,6 +1838,17 @@ html[data-theme="light"] .ri-proc-row .pname .cname {
   color: var(--muted);
 }
 /* 不支持按服务统计时的说明走表体的 .ri-empty，顶部只留两个 KPI */
+/* 进程级兜底时的口径说明：靠右，别和 KPI 挤在一起 */
+.ri-io-hint {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--muted-2);
+  cursor: help;
+}
 .ri-io-head,
 .ri-io-row {
   display: grid;
