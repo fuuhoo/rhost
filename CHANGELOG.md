@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 [中文](./CHANGELOG.zh-CN.md) · **English**
 
+## [2.20.0] - 2026-12-15
+
+### Changed
+
+- **The first RDP screen no longer paints in a row of coarse tiles, and later scrolling or window dragging is no longer capped at 10 fps**: frame batching now has two tiers — normal interaction flushes 3 ms after the last update and waits at most 16 ms; the initial-screen phase (within 8 s of connecting or a resize, or until the full screen has been shown and then quiet for 300 ms) waits 12 ms and at most 100 ms, and flushes on the short cadence as soon as accumulated dirty rectangles cover 85%. The initial phase no longer ends early just because the first update is a full-screen snapshot; it ends only after the full screen has been presented and gone quiet for 300 ms. The 5-second statistics timer no longer cuts a pending batching window short; when the send channel is full, the pending frame is retried after 5 ms instead of sitting in the frame buffer; and if the server has not resent the screen within 300 ms of a resolution change, the blank screen is flushed as a fallback so the view does not stay on stale content
+- **Windows scaling switched from GDI HALFTONE to a custom multithreaded bilinear pass**: a scaled blit used to go through `StretchDIBits` HALFTONE and occupy the UI thread for about 28 ms per frame; now each row is split across up to 4 threads into a cached client-sized DIB and then blitted 1:1 to the window, with the sampling tables reused across frames by size. While dragging the window the DIB only grows (25% headroom) instead of being recreated every frame, and `WM_PAINT` with a matching scaling cache also blits 1:1. HALFTONE is only used as a fallback when the cache cannot be created
+- **Faster H.264 YUV→RGBA conversion**: chroma terms now come from a compile-time constant lookup table with 32-bit packing, removing per-pixel recomputation and intermediate slice copies
+- **macOS presentation reuses `CGColorSpace`** instead of creating one per frame
+- **Dev builds are optimized**: `[profile.dev]` sets `opt-level = 2` and `opt-level = 3` for dependencies, so per-pixel loops such as scaling and conversion no longer run unoptimized under `tauri dev`
+- **Windows-only code is now covered by CI**: a new workflow runs a Windows-target compile check and the pure-logic desktop unit tests on `windows-latest`
+
+### Fixed
+
+- **Dirty-rectangle merging could leave overlapping rectangles**: a merged bounding box could extend backwards into an earlier rectangle; the old forward-only scan missed it, so dirty coverage double-counted the overlap and could consider the full screen complete too early. It now scans the whole list, with two regression tests
+- **Overflow and out-of-bounds writes on very large window sizes**: Windows DIB dimensions and byte sizes now use `i32` with `checked_mul` instead of being truncated to `u16`, and dirty-block copying and rectangle merging compute bounds in `u32`, avoiding out-of-bounds writes and debug overflow panics
+- **Removed an unreachable decoding branch**: `Avc420Only::decode_yuv420_into` was never called on the AVC420 path and has been deleted; the platform decoder's `decode_yuv420_into` is unchanged
+
 ## [2.19.0] - 2026-12-14
 
 ### Added
