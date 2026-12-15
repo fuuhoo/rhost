@@ -97,6 +97,12 @@ impl Subscriber for TraceSubscriber {
         if ENABLED.load(Ordering::Relaxed) == 0 {
             return false;
         }
+        // 认证相关（NTLM / CredSSP）的事件会带原始令牌与握手数据，属于凭据材料，
+        // 不落到我们的日志里；查剪贴板、画面、通道也用不到它们
+        let target = metadata.target();
+        if target.starts_with("sspi") || target.starts_with("ironrdp_connector::credssp") {
+            return false;
+        }
         level_rank(metadata.level()) >= LEVEL.load(Ordering::Relaxed)
     }
 
