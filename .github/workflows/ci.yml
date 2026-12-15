@@ -1,0 +1,56 @@
+# Windows 编译检查：桌面原生视图（`src-tauri/src/desktop/view/windows.rs`）
+# 只能在 Windows 目标编译，本机 macOS 交叉编译过不了外部依赖（aws-lc-sys 需要
+# Windows SDK），所以用 CI 至少把编译错误拦在合并前。
+# 只做编译检查与不依赖系统接口的桌面逻辑单测，不跑打包。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # tauri-build 在编译期校验 frontendDist（../frontend/dist）存在，先把前端构建出来
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Cargo check (Windows)
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+      - name: Desktop logic tests (Windows)
+        working-directory: src-tauri
+        run: |
+          cargo test --lib desktop::tests
+          cargo test --lib desktop::rdp::tests
+          cargo test --lib desktop::view::scale::tests
