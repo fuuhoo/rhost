@@ -4,6 +4,15 @@
 //! `WinClipboard`（带文件传输）、Linux 用 `LinuxClipboard`、macOS 落到
 //! `StubClipboard`（空实现，剪贴板与文件都不通）。
 //!
+//! Windows 上还要额外接一层桥：ironrdp-client 自己的 WinClipboard 是在
+//! `RdpClient::run()` 里建的，跑在 RDP 会话线程上，没有 Windows 消息循环。
+//! WinClipboard 的隐藏监听窗口收不到任何消息（剪贴板变化、远端 PDU 回调都
+//! 卡在那里），表现就是「远端复制文字，本机剪贴板里没有」。官方 viewer 的
+//! 做法是在主线程（GUI / 消息循环线程）建 WinClipboard，再把
+//! `backend_factory()` 用 `with_cliprdr_backend_factory` 交给客户端；这里
+//! 的 `windows` 模块同样这么做（还顺手打开 `announce_while_active`，否则
+//! 本应用窗口在前台时，拖放上传写的 CF_HDROP 会被焦点抑制、不通告给远端）。
+//!
 //! macOS 上要真正能用剪贴板与文件传输，得自己接 ironrdp-cliprdr-native 的
 //! `MacClipboard`。它有两个硬约束：
 //!
@@ -122,9 +131,14 @@ pub fn notify_local_files_dropped(names: Vec<String>) {
 
 /// 当前平台是否需要自建剪贴板桥
 ///
-/// ironrdp-client 在 Windows/Linux 上会自己接原生后端（Windows 的 WinClipboard
-/// 还自带文件传输），macOS 上却只给空实现，必须自己接 MacClipboard。
-pub const NEEDS_NATIVE_BRIDGE: bool = cfg!(target_os = "macos");
+/// - macOS：ironrdp-client 只给空实现（StubClipboard），必须自己接 MacClipboard。
+/// - Windows：ironrdp-client 会在 `RdpClient::run()` 里自己建 WinClipboard，但那个
+///   位置跑在 RDP 会话线程上——没有 Windows 消息循环。WinClipboard 靠一个隐藏监听
+///   窗口收 `WM_CLIPBOARDUPDATE` / `WM_CLIPRDR_BACKEND_EVENT`，消息没人抽，剪贴板
+///   就整个哑掉（连握手都停在 Initialization）。所以必须自己在主线程建
+///   WinClipboard，再把 `backend_factory()` 交给客户端。
+/// - 其它平台（Linux）：由 ironrdp-client 自己接原生后端，不需要桥。
+pub const NEEDS_NATIVE_BRIDGE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 /// macOS 实现：主线程桥 + CLIPRDR 代理 + 文件到达通知
 #[cfg(target_os = "macos")]
@@ -805,11 +819,148 @@ mod macos {
     }
 }
 
-/// 非 macOS 平台：不需要自建剪贴板桥
+/// Windows 实现：主线程监听窗口 + CLIPRDR 代理
 ///
-/// Windows 与 Linux 的原生后端由 ironrdp-client 自己接（Windows 甚至自带
-/// 文件传输），这里只提供空实现，让调用方写平台无关的代码。
-#[cfg(not(target_os = "macos"))]
+/// 为什么要自建：ironrdp-client 是在 `RdpClient::run()` 里建的 WinClipboard，
+/// 那是在 RDP 会话线程上——没有 Windows 消息循环。WinClipboard 靠一个隐藏
+/// 监听窗口收 `WM_CLIPBOARDUPDATE` / `WM_CLIPRDR_BACKEND_EVENT`，消息没人抽，
+/// 剪贴板就整个哑掉（连握手都停在 Initialization）。而且会话线程是 MTA，远端
+/// 文件也贴不进资源管理器（日志里的 `APPTYPE(1)` 警告）。
+///
+/// 所以照官方 viewer 的做法：在**主线程**（Tauri 的消息循环线程）建 WinClipboard，
+/// 把 `backend_factory()` 交给客户端（`with_cliprdr_backend_factory`，客户端就
+/// 不再在自己那条线程上建）。监听窗口、剪贴板通知、后端事件全靠主线程的消息
+/// 循环派发，不需要另起轮询。
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ::windows::Win32::System::Ole::OleInitialize;
+    use ironrdp_cliprdr::backend::{
+        ClipboardMessage, ClipboardMessageProxy, CliprdrBackendFactory,
+    };
+    use ironrdp_cliprdr_native::WinClipboard;
+    use tauri::AppHandle;
+
+    use super::NoticeSender;
+
+    // 主线程持有的监听对象（WinClipboard 不是 Send，只能放线程局部存储）
+    thread_local! {
+        static BRIDGE: RefCell<Option<WinClipboard>> = RefCell::new(None);
+    }
+
+    /// 建桥时等主线程响应的上限（毫秒）：主线程被占住就放弃剪贴板，不拖住握手
+    const BRIDGE_TIMEOUT_MS: u64 = 5_000;
+
+    /// CLIPRDR 消息代理：把监听窗口线程产生的消息投给协议栈
+    struct RdpClipboardProxy {
+        input: ironrdp_client::rdp::RdpInputSender,
+    }
+
+    impl std::fmt::Debug for RdpClipboardProxy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RdpClipboardProxy").finish_non_exhaustive()
+        }
+    }
+
+    impl ClipboardMessageProxy for RdpClipboardProxy {
+        fn send_clipboard_message(&self, message: ClipboardMessage) {
+            // 记一笔：CLIPRDR 通道是「静默」的，不记日志的话出问题时无从查起
+            match &message {
+                ClipboardMessage::SendInitiateCopy(formats) => {
+                    log::info!(
+                        "RDP 剪贴板：本机内容已变化，向远端通告 {} 种格式",
+                        formats.len()
+                    );
+                }
+                ClipboardMessage::SendInitiateFileCopy(files) => {
+                    log::info!("RDP 剪贴板：向远端通告 {} 个本机文件", files.len());
+                }
+                ClipboardMessage::SendInitiatePaste(format) => {
+                    log::info!(
+                        "RDP 剪贴板：远端有内容，向远端请求格式 0x{:x}",
+                        format.value()
+                    );
+                }
+                _ => {}
+            }
+            if let Err(e) = self.input.send_clipboard(message) {
+                log::warn!("RDP 剪贴板消息入队失败: {e}");
+            }
+        }
+    }
+
+    /// 在主线程上创建监听对象，返回交给协议栈的工厂
+    fn create_bridge(
+        input: ironrdp_client::rdp::RdpInputSender,
+        _notice: NoticeSender,
+    ) -> Result<Box<dyn CliprdrBackendFactory + Send>, String> {
+        if BRIDGE.with(|slot| slot.borrow().is_some()) {
+            return Err("本机剪贴板桥已被另一个 RDP 会话占用".to_string());
+        }
+        // 远端文件要贴进资源管理器需要 OLE（STA 线程）；主线程本来就有消息循环，
+        // 这里先补一次 OleInitialize（重复初始化只是引用计数 +1）。
+        // SAFETY: 在主线程（GUI 线程）调用；OleInitialize 可重入。
+        if let Err(e) = unsafe { OleInitialize(None) } {
+            log::warn!("主线程 OLE 初始化失败（远端文件无法粘贴到本机）: {e}");
+        }
+        let clipboard = WinClipboard::with_file_transfer(RdpClipboardProxy { input }, true)
+            .map_err(|e| format!("创建 Windows 剪贴板监听窗口失败: {e}"))?;
+        // 本应用窗口在前台时也要把本机剪贴板变化通告给远端：拖放上传就是
+        // 「我们的窗口在前台、由本进程写 CF_HDROP」，不开这个会被焦点抑制掉
+        // （远端粘贴不到）；远端写进来的内容由上游的 owns_clipboard 挡掉，不会来回弹。
+        clipboard.set_announce_while_active(true);
+        let factory = clipboard.backend_factory();
+        BRIDGE.with(|slot| *slot.borrow_mut() = Some(clipboard));
+        log::info!("RDP 剪贴板桥已接上（Windows 原生监听窗口，主线程）");
+        Ok(factory)
+    }
+
+    /// 在主线程创建监听对象，返回交给协议栈的工厂
+    ///
+    /// 调用方在协议栈线程上调用本函数：内部把真正的创建丢给主线程，再等结果。
+    /// 主线程迟迟不响应就放弃剪贴板（不能拖住握手）。
+    pub fn attach(
+        app: &AppHandle,
+        input: ironrdp_client::rdp::RdpInputSender,
+        notice: NoticeSender,
+    ) -> Result<Box<dyn CliprdrBackendFactory + Send>, String> {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<Result<Box<dyn CliprdrBackendFactory + Send>, String>>(
+                1,
+            );
+        app.run_on_main_thread(move || {
+            let _ = tx.send(create_bridge(input, notice));
+        })
+        .map_err(|e| format!("投递主线程任务失败: {e}"))?;
+        rx.recv_timeout(Duration::from_millis(BRIDGE_TIMEOUT_MS))
+            .map_err(|e| format!("等待主线程创建剪贴板桥失败: {e}"))?
+    }
+
+    /// Windows 的监听窗口靠消息循环驱动，不需要定时轮询
+    pub fn spawn_poller(_app: AppHandle, _stop: Arc<AtomicBool>) {}
+
+    /// 会话结束：在主线程上销毁监听对象
+    pub fn detach(app: &AppHandle) {
+        let app = app.clone();
+        if let Err(e) = app.run_on_main_thread(|| {
+            BRIDGE.with(|slot| {
+                // 赋 None 触发析构：此刻正是在主线程
+                *slot.borrow_mut() = None;
+            });
+        }) {
+            log::warn!("投递主线程任务失败: {e}");
+        }
+    }
+}
+
+/// 其余平台（Linux）：不需要自建剪贴板桥
+///
+/// 原生后端由 ironrdp-client 自己接，这里只提供空实现，让调用方写平台无关的代码。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod stub {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -834,13 +985,15 @@ mod stub {
 
 #[cfg(target_os = "macos")]
 pub use macos::{attach, detach, spawn_poller};
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub use windows::{attach, detach, spawn_poller};
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub use stub::{attach, detach, spawn_poller};
 
 /// 剪贴板桥的会话级守护对象
 ///
 /// 会话结束（正常退出、降级重连、握手失败）时自动在主线程上拆桥：
-/// `MacClipboard` 的析构要清理暂存文件与本机剪贴板的所有权。
+/// `MacClipboard` / `WinClipboard` 的析构要在创建它们的线程上做。
 pub struct ClipboardBridge {
     app: tauri::AppHandle,
     stop: Arc<AtomicBool>,

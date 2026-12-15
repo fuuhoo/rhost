@@ -1046,8 +1046,9 @@ async fn run_session(
             *slot = Some(input.clone());
         }
 
-        // 剪贴板桥：macOS 上 ironrdp-client 只给空实现（StubClipboard），剪贴板与
-        // 文件传输都不通，必须自己接原生后端；Windows/Linux 由协议栈自己接。
+        // 剪贴板桥：macOS 上 ironrdp-client 只给空实现（StubClipboard），必须自己接
+        // MacClipboard；Windows 上它自己建的 WinClipboard 落在没有消息循环的 RDP
+        // 会话线程上（隐藏监听窗口收不到消息），也必须改由主线程建。详见 clipboard.rs。
         let client = if opts.clipboard
             && bridge.is_none()
             && crate::desktop::clipboard::NEEDS_NATIVE_BRIDGE

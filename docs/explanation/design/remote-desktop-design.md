@@ -137,6 +137,8 @@ pub trait DesktopSession: Send + Sync {
 
 `ironrdp-client` 自带剪贴板后端，但三平台待遇不同：Windows 用 `WinClipboard`（带文件传输）、Linux 用 `LinuxClipboard`、macOS 落到空实现的 `StubClipboard`——macOS 上剪贴板与文件传输原本都不通。
 
+Windows 侧同样要自建一层桥（`clipboard.rs` 的 `windows` 模块），原因与 macOS 不同：上游是在 `RdpClient::run()` 里建的 `WinClipboard`，而我们的 RDP 协议栈跑在一根独立的会话线程上——**没有 Windows 消息循环**，且是 MTA。`WinClipboard` 靠一个隐藏监听窗口（`AddClipboardFormatListener`）收 `WM_CLIPBOARDUPDATE` 与后端回调事件；消息没人抽，剪贴板就整个哑掉（表现是「远端复制文字，本机剪贴板里没有」，文件也传不了；日志里还能看到 `Clipboard thread is not a single-threaded apartment` 的 MTA 警告）。因此照官方 `ironrdp-viewer` 的做法：在**主线程**（Tauri 的消息循环线程）`OleInitialize` + `WinClipboard::with_file_transfer`，打开 `announce_while_active(true)`（否则本应用窗口在前台时，拖放上传写的 `CF_HDROP` 会被焦点抑制、不通告给远端；远端写进来的内容由上游的 `owns_clipboard` 挡掉，不会来回弹），再把 `backend_factory()` 经 `with_cliprdr_backend_factory` 交给客户端（客户端就不再在自己那条线程上建）。监听窗口靠主线程的消息循环驱动，不需要轮询；重连（换尺寸/降级）时与 macOS 一样拆桥重建。
+
 macOS 侧的做法是自己接 `ironrdp-cliprdr-native` 的 `MacClipboard`（`src-tauri/src/desktop/clipboard.rs`），它有两个硬约束决定了整个实现形状：
 
 - `NSPasteboard` 只能在**主线程**用：`MacClipboard::new` 在非主线程直接 panic，轮询与析构也必须在同一线程；
@@ -463,7 +465,7 @@ VNC 的线路格式是 BGRA、RDP 是 0x00RRGGBB，都由各自后端转成 RGBA
 | 中文输入法 | ✅（隐藏输入框接 IME 组合） | ✅ | 组合结束后按 Unicode 事件发回 |
 | 远端指针形状 | ✅ | ✅ | 服务端形状按「画布 CSS 光标」与「Windows 原生 `HCURSOR`」两条路下发；远端隐藏时两条路都不显示 |
 | 剪贴板（文本） | ✅ | ✅ | CLIPRDR 通道；服务端不支持时降级重连 |
-| 剪贴板（图片/文件） | ✅ | ✅ | 系统剪贴板后端原生支持 CF_DIB 图片与文件列表；Windows 由协议栈自带后端提供，macOS 要自建桥（§6.2） |
+| 剪贴板（图片/文件） | ✅ | ✅ | 系统剪贴板后端原生支持 CF_DIB 图片与文件列表；Windows 与 macOS 都要自建桥（Windows 的 `WinClipboard` 必须在带消息循环的主线程创建，§6.2） |
 | 链路延迟 RTT | ✅（服务端自报） | ✅ | 服务端不上报时不显示 |
 | 远端 DPI 缩放 | ✅（100% / 匹配显示器） | ✅ | 匹配显示器按本机缩放请求 |
 | 远端分辨率跟随 | ✅（显示控制通道） | ✅ | 服务端不支持该通道时静默忽略 |
@@ -552,8 +554,8 @@ WM_DROPFILES
    ↓ DragQueryFileW 取路径
 写进本机剪贴板（CF_HDROP）
    ↓ 剪贴板内容变了
-ironrdp 的 Windows 剪贴板后端收到 WM_CLIPBOARDUPDATE
-   ↓ 发现剪贴板里有文件（CF_HDROP）
+主线程上的 WinClipboard 监听窗口收到 WM_CLIPBOARDUPDATE（Windows 剪贴板桥，§6.2）
+   ↓ 发现剪贴板里有文件（CF_HDROP）；announce_while_active(true) 保证窗口在前台也通告
 SendInitiateFileCopy：把文件列表通告给远端（CLIPRDR）
    ↓
 远端按 Ctrl+V → 远端发起 FileContentsRequest 向本机逐段取内容
