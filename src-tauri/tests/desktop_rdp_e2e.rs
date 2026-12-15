@@ -19,6 +19,7 @@
 
 use std::time::Duration;
 
+use rhost_lib::desktop::connect_trace::{ConnectTrace, RDP_STAGES};
 use rhost_lib::desktop::rdp::{RdpOptions, RdpSession};
 
 fn rdp_host() -> String {
@@ -63,6 +64,7 @@ async fn desktop_rdp_receives_framebuffer() {
         rtt_tx,
         pointer_tx,
         exit_tx,
+        ConnectTrace::new(RDP_STAGES, None),
     )
     .await
     {
