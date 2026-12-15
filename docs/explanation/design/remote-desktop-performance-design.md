@@ -630,6 +630,176 @@ motty 本身**没有** RDP 的分阶段计时（它的卡片是 SSH 语义的四
 `WM_SETCURSOR` + `AttachThreadInput` + `GetCursor` 交叉核对，注意附着的线程不泵消息时
 系统会把光标读成「等待」，读数要贴着取样瞬间取。
 
+## 16. 第三轮：首屏「格子刷过去」与 Windows 缩放卡顿
+
+用户反馈：Windows 上画面有卡顿感，**刚登录时尤其明显——画面像一排排大格子刷过去**。
+
+### 16.1 首屏碎块：固定 16ms 出帧会把半成品送出去
+
+服务端在登录首屏、换分辨率、整屏切页时，会把一整幅画面拆成很多批送达（登录页
+分块尤其明显）。后端原来固定「从第一块算起最多 16ms 出帧」：第 16ms 只拼好
+一部分，就发出去呈现一次，于是画面一帧只多出一排格子，连起来就是「格子刷
+过去」。
+
+改法（`rdp.rs` 的 `Batch`）：按两档节奏合并，而不是死守 16ms。
+
+| 场景 | 静默间隙 | 最大等待 | 说明 |
+|---|---|---|---|
+| 普通交互（包括滚动、拖窗口等大范围更新） | 3ms | 16ms | 最后一块后 3ms 出帧，延迟反而更低 |
+| 首屏进行中（累计脏区 <85%） | 12ms | 100ms | 多攒几批，等整屏拼得差不多 |
+| 首屏已拼完整（累计脏区 ≥85%） | 3ms | 16ms | 立刻呈现整片画面 |
+
+判据用画面缓冲的 `dirty_coverage()`（待发脏区面积 / 整屏面积）。连上、换分辨率
+时进入「首屏照料」；`DesktopSize` 与尺寸变化只清掉 resize 留下的整屏黑脏区，
+不先发黑帧（那也会闪一下）。退出首屏档的条件见 §18.1（按时间/静默判定，
+不再以单批覆盖率 ≥85% 退出）：之后即便整屏重绘（滚动、拖窗口）也走普通档，
+不会把持续的大范围更新压到 12ms 静默 / 100ms 上限（10 帧/秒）。
+
+### 16.2 Windows 缩放：不再用 GDI 的 HALFTONE
+
+`blit()` 原来在需要明显缩放时走 GDI `HALFTONE`，整幅约 **28ms**（§13.2），
+每一帧都把 UI 线程占住近 30ms，画面必然卡顿。现在：
+
+- 接近 1:1（±2%）仍走 `COLORONCOLOR` 整幅贴；
+- 需要缩放时改用 `view/scale.rs` 的 Rust 双线性缩放（按行拆给最多 4 个线程，
+  1~2ms），结果写进客户区大小的缓存 DIB，再 1:1 `SRCCOPY` 贴到窗口；
+- `present()` 只在拷贝脏块进 DIB 时持有画面状态锁，贴图放到锁外，帧转发任务
+  不会被一次贴图堵住；
+- `WM_PAINT` 命中缩放缓存时也走 1:1 贴图，不重新缩放。
+
+### 16.3 顺带的解码转码优化
+
+`Avc420Only::decode` 的 YUV→RGBA 原来逐像素算色度项与切片拷贝；改成每个
+像素对只算一次色度项、直接写出行缓冲，并用单测与逐像素参考公式逐字节比对。
+
+## 17. 对标 motty 的差距与第四轮优化
+
+第四轮先拿 motty（`github.com/t8y2/motty`）的 RDP 链路逐段比对，结论是差距主要不在
+协议栈而在**每帧要过多少遍整屏内存**和**有没有硬件解码 / GPU 纹理增量上屏**。
+
+### 17.1 逐段对比
+
+| 环节 | motty | rhost（本轮优化前） |
+|---|---|---|
+| H.264 解码 | 系统硬件解码器（macOS VideoToolbox / Windows Media Foundation / Linux VA-API），零拷贝交出解码帧 | macOS/Linux 用 bundled OpenH264 **软件解码**；Windows 走 Media Foundation 但没有 D3D 管理器，经 NV12 读回 CPU 再转 I420，再在 Rust 里逐像素转 RGBA |
+| 解码输出 | 直接 blit 进 RDP 自己的 framebuffer | 转 RGBA 落 `DecodedFrame` → ironrdp `pack_desktop_update` 逐像素换序成 BGRA → `DesktopFrame::put_rect` 拷贝 → `encode_update` 拷进载荷 → 视图 `FrameBuffer::apply` 再拷一次 |
+| 出帧节奏 | 网络线程只标脏区并唤醒；UI 线程按显示刷新率把脏区贴上屏，无人工等待 | `Batch` 合并；大范围重绘（≥8% 脏区）会走 12ms 静默 / 100ms 上限 |
+| macOS 上屏 | viva `gfx.Surface`：256px 瓦片各自是 GPU 纹理，只上传脏瓦片，缩放/合成在 GPU | 每帧 `buf.data.clone()` 整屏复制，再新建 `CGDataProvider`/`CGImage` 整幅替换 `layer.contents`（CA 每帧整张纹理重新上传） |
+| Windows 上屏 | 同上，GPU 纹理增量上传 + GPU 缩放 | UI 线程拷贝脏块进 DIB → 多线程 CPU 双线性整屏缩放 → GDI `StretchDIBits` 整幅贴 |
+| 开发构建 | Go 默认优化编译 | `cargo run`（tauri dev）是 **未优化 debug 构建**：所有逐像素循环（解码转码、缩放、帧拷贝）按 O0 跑，比 release 慢一个数量级 |
+
+### 17.2 本轮改动
+
+- **开发构建开优化**（`src-tauri/Cargo.toml`）：`[profile.dev] opt-level = 2`、
+  `debug = 1`，依赖 `opt-level = 3`。`tauri dev` 下的逐像素路径不再按 O0 跑；
+  这类「开发时比 release 卡很多」的现象先排除编译选项因素。
+- **修复出帧节奏**（`rdp.rs` 的 `Batch`）：大范围档只留给首屏照料阶段，首屏完成后
+  滚动/拖窗口等大范围更新回到 3ms 静默 / 16ms 上限，不再被压成 10 帧/秒。
+- **YUV→RGBA 转码热循环**：`Avc420Only::decode` 改为色度查表（256 项常量表）+
+  32 位打包写入。平台解码器支持 `decode_yuv420_into` 的（OpenH264）直接解进
+  复用的 scratch 平面；Media Foundation 未覆写该方法，仍走默认实现分配一份
+  YUV 平面。`Avc420Only` 自己覆写的 `decode_yuv420_into` 在
+  `supports_yuv420() == false` 时不会被协议栈调用，是死代码，已在 §18.3 删除。
+- **Windows 缩放采样表跨帧复用**（`view/scale.rs` 的 `Sampler` + `windows.rs` 的
+  `Scaled.sampler`）：尺寸不变时不再每帧重算横向/纵向采样表。
+- **macOS 色彩空间复用**：`CGColorSpace` 建视图时创建一次，不再每帧新建。
+
+### 17.3 仍需推进的大项（按收益排序）
+
+1. **macOS 硬件解码**：把 VideoToolbox 接成 `H264Decoder`，替掉 OpenH264 软件解码；
+   Windows 给 Media Foundation 挂 D3D 管理器，避免 NV12 读回与 CPU 转换。
+2. **macOS 瓦片上屏**：学 motty 的 `gfx.Surface`，把 `layer.contents` 整幅替换改成
+   按瓦片 `CALayer` 子层（或 IOSurface）只更新脏瓦片，去掉每帧整屏 `clone` 与整张
+   纹理上传。
+3. **Windows GPU 缩放/合成**：用 Direct2D/D3D11 或 DirectComposition 替代 CPU
+   双线性 + `StretchDIBits`，同时消除独立弹窗跟主窗口拖动时的不同步感。
+4. **减少 ours→view 的帧拷贝**（`DesktopFrame → 载荷 → FrameBuffer` 两次整帧拷贝，
+   原生视图在位时其实可以直接共享同一块画面缓冲，只在画布回退路径编码载荷）。
+5. **色度上采样质量**：目前 U/V 取最近邻（每个 2×2 像素共用一组色度），与硬件
+   解码器的插值上采样相比色彩边缘略硬；可在性能允许时补双线性色度上采样。
+
+## 18. 评审意见处理（第五轮）
+
+第三、四轮改动整理成评审稿（`rdp-performance-change-review.md`）由专家评审后，结论为
+「有条件通过」。以下阻塞项与顺手处理的非阻塞项均已落到代码，并补了对应单测。
+
+### 18.1 出帧节奏与首屏照料（阻塞项 1、2、5）
+
+- **统计周期不再截断合并窗口**：定时器分支先处理 5s 统计（只打日志/清零），
+  只有 `batch.flush_at` 到点才算「该出帧」（`flush_due()`）。此前统计 tick 正好
+  落在等待窗口中间时会无条件 `finish()` 并发出半成品帧。
+- **通道满时的帧不再滞留**：`pending` 帧有了独立的重试时刻 `retry_at`（5ms），
+  通道满时优先重试旧帧；送出后若这一批已到期就紧接着合成下一帧。此前满通道
+  期间新到的脏区会因 `flush_at` 被清掉而滞留在帧缓冲里，最长等到下一次更新或
+  下一个 5s 统计 tick。唤醒点取 `batch.flush_at`（无 pending 时）/ `retry_at` /
+  `blank_guard` / 统计截止四者最早，且 pending 未送出时不看 `flush_at`，避免
+  `select!` 忙等。
+- **首屏退出改为时间/静默驱动**：ironrdp 在桌面尺寸变化后第一条 `DesktopUpdate`
+  就是整屏快照（覆盖 100%），按「单批覆盖率 ≥85% 即退出首屏照料」判定会让首屏档
+  在第一条更新后就失效，登录页真正逐块到达的更新全走普通档。现在：
+  - `finish()` 只在整屏已呈现时记下 `initial_full`，**不**退出首屏照料；
+  - `note()` 在「首屏整屏已呈现且静默 ≥ `INITIAL_SETTLE`（300ms）」或
+    「距离进入首屏照料 ≥ `INITIAL_WINDOW`（8s）」时才退出；
+  - 首屏档内本批累计覆盖率达到 85% 仍立即走短静默（3ms/16ms）出帧，整片画面
+    尽快呈现；普通档仍是 3ms 静默 / 16ms 上限。
+- **首屏/换分辨率的其它漏洞**：
+  - `DesktopSize` 清掉 resize 留下的整屏空白后置 `blank_guard`（300ms）：服务端
+    迟迟不发整屏重刷时，到点把整屏空白发出去，避免一直停在旧画面/全黑；
+  - `Image`（整帧快照兜底）分支尺寸变化时同样 `resize → take_dirty →
+    restart_initial`，与 `DesktopUpdate` 分支一致；
+  - `restart_initial()` 同时丢弃上一批未发完的合并状态（旧画面的脏区已经清了）。
+
+### 18.2 Windows 上屏与缩放（阻塞项 4 + 非阻塞建议）
+
+- **DIB 尺寸改 i32 + checked 乘法**：`Dib::create(hdc, i32, i32)` 校验宽高 > 0、
+  字节数用 `checked_mul`；调用方不再把客户区尺寸 `as u16` 截断。此前客户区任一
+  边超过 65535 时，切片长度按未截断尺寸构造而 DIB 按截断尺寸分配，属于越界写；
+  `need_new` 的比较也会每帧误判重建。
+- **脏块拷贝的边界判断改 u32**：`r.x as u32 + r.w as u32 > w as u32`，消除 u16
+  相加在 debug 下 panic / release 下回绕的问题。
+- **缓存 DIB 只增不减**：`Scaled` 的 DIB 不够大时才重建，按 25% 余量扩容；
+  `Sampler::apply_with_stride` 支持写入行跨度大于目标宽度的缓存 DIB（只写每行
+  前 `dw` 个像素）。拖动窗口时客户区每帧在变，不再每帧 `CreateDIBSection`
+  新建几 MB 的 DIB + 重灌 alpha。
+- **`WM_PAINT` 不再退回 HALFTONE**：1:1 直接贴源 DIB；需要缩放时统一走
+  `blit_scaled()`（缓存表格按尺寸复用、必要时扩容，再 1:1 贴缓存），只有缓存
+  实在建不出来才退回 GDI HALFTONE。此前拖动窗口时缓存尺寸对不上，每次
+  `WM_PAINT` 都会走 28ms 的 HALFTONE。
+- **采样表缓存校验**：缓存命中以 `Sampler::matches(sw, sh, dw, dh)` 为准，不再
+  依赖可能未写入的 `src_w/src_h` 字段。
+- 移除未使用的 `Rect` 导入；缩放线程数用 `OnceLock` 缓存，不再每帧调
+  `available_parallelism()`。
+
+### 18.3 解码与其它（阻塞项 3 + 非阻塞建议）
+
+- **删除死代码**：`Avc420Only::decode_yuv420_into` 覆写在 `supports_yuv420()`
+  返回 false 时不会被协议栈调用（AVC420 走 `submit() → decode()`），已删除。
+  `decode()` 内部仍调用平台解码器的 `decode_yuv420_into`：OpenH264 覆写了它
+  （复用 `scratch`），Media Foundation 没覆写（走 trait 默认实现，仍分配一份
+  YUV 平面）——§17.2 的表述已按实际情况更正，不再宣称 Windows 上省掉整帧分配。
+- **色度定标表改为编译期常量**（`const CHROMA_TABLES`），不再每次解码重建。
+- **脏矩形合并修复**：`absorb_touching` 改为扫描全表（含合并锚点之前的元素）。
+  新矩形与第 i 个合并后包围盒可能向回延伸到与更早的矩形相交，旧实现只扫
+  `skip(i + 1)` 会留下重叠脏矩形，`dirty_coverage()` 把重叠面积重复计入、
+  提前触发「整屏拼完」。补了「脏矩形合并后两两不相交」「覆盖率不重复计重叠
+  面积」两个回归用例。
+- **u16 运算防护**：`Rect::union`、`DesktopFrame::put_rect`、`copy_rect` 与
+  `view/frame.rs` 的 `FrameBuffer::apply` 边界判断改用 u32 计算。
+- **开发构建**：`[profile.dev]` 的 `debug` 从 1 调到 2（保留 `opt-level=2`、
+  依赖 `opt-level=3`）。
+- **CI**：新增 `.github/workflows/ci.yml`，在 `windows-latest` 上构建前端后跑
+  `cargo check --all-targets` 与桌面纯逻辑单测（`desktop::tests`、
+  `desktop::rdp::tests`、`desktop::view::scale::tests`），让 Windows 专属代码
+  至少有编译检查。
+
+### 18.4 仍未完成 / 后续
+
+- Windows 真机复验仍待做：刚登录首屏呈现次数与耗时、缩放模式下的 `blit_ms`
+  均值（目标 < 3ms）、拖拽窗口时 `WM_PAINT` 耗时、通道满场景的滞留检查。
+- 评审剩下的非阻塞项里，尚未做的主要是：缩放线程池化、大比例缩小的区域平均
+  （防混叠）、`DecodedFrame` 整帧分配与 ironrdp `pack_desktop_update` 的
+  RGBA→BGRA 逐像素换序（依赖内部，收益最大但改动面也大）、Windows GPU 合成。
+
 ## 相关文档
 
 - [远程桌面（VNC / RDP）设计方案](./remote-desktop-design.md) —— 远程桌面总体设计：
