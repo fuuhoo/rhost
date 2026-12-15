@@ -13,6 +13,7 @@
 //! 建视图 → 改几何 → 提交帧 → 关闭。
 
 pub mod frame;
+pub mod scale;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

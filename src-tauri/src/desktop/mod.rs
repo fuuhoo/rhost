@@ -52,12 +52,17 @@ impl Rect {
     }
 
     /// 两个矩形的最小包围盒
+    ///
+    /// 内部用 u32 算边界：u16 的 `x + w` 在 debug 构建会 panic、release
+    /// 会回绕，越界矩形相加时结果完全不对。
     pub fn union(&self, other: &Rect) -> Rect {
-        let left = self.x.min(other.x);
-        let top = self.y.min(other.y);
-        let right = (self.x + self.w).max(other.x + other.w);
-        let bottom = (self.y + self.h).max(other.y + other.h);
-        Rect::new(left, top, right - left, bottom - top)
+        let left = self.x.min(other.x) as u32;
+        let top = self.y.min(other.y) as u32;
+        let right = (self.x as u32 + self.w as u32).max(other.x as u32 + other.w as u32);
+        let bottom = (self.y as u32 + self.h as u32).max(other.y as u32 + other.h as u32);
+        let w = (right - left).min(u16::MAX as u32) as u16;
+        let h = (bottom - top).min(u16::MAX as u32) as u16;
+        Rect::new(left as u16, top as u16, w, h)
     }
 
     /// 面积（像素数）
@@ -147,7 +152,10 @@ impl DesktopFrame {
     /// 缓冲与协议后端、原生视图同为 BGRA（见 view/frame.rs 的说明），
     /// 一路不用换通道。
     pub fn put_rect(&mut self, rect: Rect, data: &[u8]) {
-        if rect.is_empty() || rect.x + rect.w > self.width || rect.y + rect.h > self.height {
+        if rect.is_empty()
+            || rect.x as u32 + rect.w as u32 > self.width as u32
+            || rect.y as u32 + rect.h as u32 > self.height as u32
+        {
             return;
         }
         let need = rect.w as usize * rect.h as usize * 4;
@@ -168,10 +176,10 @@ impl DesktopFrame {
         if dst.is_empty() || src.is_empty() {
             return;
         }
-        if dst.x + dst.w > self.width
-            || dst.y + dst.h > self.height
-            || src.x + src.w > self.width
-            || src.y + src.h > self.height
+        if dst.x as u32 + dst.w as u32 > self.width as u32
+            || dst.y as u32 + dst.h as u32 > self.height as u32
+            || src.x as u32 + src.w as u32 > self.width as u32
+            || src.y as u32 + src.h as u32 > self.height as u32
         {
             return;
         }
@@ -245,21 +253,40 @@ impl DesktopFrame {
     }
 
     /// 把与第 i 个矩形连成一片的矩形都并进来
+    ///
+    /// **必须扫全表**（含 i 之前的元素）：新矩形与第 i 个合并后，包围盒
+    /// 可能向回延伸到与更早的矩形相交/相邻；只扫 i 之后会留下重叠矩形，
+    /// 让 `dirty_coverage` 把重叠面积重复计入、提前判定「整屏拼完」。
     fn absorb_touching(&mut self, i: usize) {
+        let mut idx = i;
         loop {
-            let target = self.dirty[i];
+            let target = self.dirty[idx];
             let hit = self
                 .dirty
                 .iter()
                 .enumerate()
-                .skip(i + 1)
-                .find(|(_, r)| r.touches(&target))
-                .map(|(k, _)| k);
+                .position(|(k, r)| k != idx && r.touches(&target));
             let Some(k) = hit else { return };
             let merged = target.union(&self.dirty[k]);
-            self.dirty.remove(k);
-            self.dirty[i] = merged;
+            if k < idx {
+                // 删掉 idx 后合并结果落在 k 上，后续继续以 k 为准
+                self.dirty[k] = merged;
+                self.dirty.remove(idx);
+                idx = k;
+            } else {
+                self.dirty[idx] = merged;
+                self.dirty.remove(k);
+            }
         }
+    }
+
+    /// 把整幅画面标记为脏（resize 后迟迟等不到真实像素时的兜底）
+    pub fn invalidate_all(&mut self) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        self.dirty.clear();
+        self.dirty.push(Rect::new(0, 0, self.width, self.height));
     }
 
     /// 取出待发送的变化：无变化返回 None
@@ -268,6 +295,21 @@ impl DesktopFrame {
             return None;
         }
         Some(std::mem::take(&mut self.dirty))
+    }
+
+    /// 当前待发送脏区占整幅画面的比例（0..=1）
+    ///
+    /// 出帧节奏靠它区分「一块小变化」与「整屏重绘进行中」：登录首屏、
+    /// 换分辨率后的整屏重刷里，服务端把整幅画面拆成很多批小块送来。
+    /// 累计比例还没拼完整时多等一会儿再出帧，画面才会整片出现，
+    /// 而不是每隔十几毫秒只多出一排格子。
+    pub fn dirty_coverage(&self) -> f64 {
+        let total = self.width as usize * self.height as usize;
+        if total == 0 {
+            return 0.0;
+        }
+        let covered: u64 = self.dirty.iter().map(|r| r.area() as u64).sum();
+        (covered as f64 / total as f64).min(1.0)
     }
 
     /// 取出一块矩形的像素（供编码帧用）
@@ -499,6 +541,78 @@ mod tests {
         f.put_rect(Rect::new(5, 5, 10, 10), &data);
         let dirty = f.take_dirty().expect("应有脏矩形");
         assert_eq!(dirty, vec![Rect::new(5, 5, 10, 10)]);
+    }
+
+    #[test]
+    fn 脏区覆盖率按面积累计() {
+        let mut f = DesktopFrame::new();
+        f.resize(100, 100);
+        let _ = f.take_dirty();
+        assert_eq!(f.dirty_coverage(), 0.0);
+        f.put_rect(Rect::new(0, 0, 50, 50), &vec![0u8; 50 * 50 * 4]);
+        assert!((f.dirty_coverage() - 0.25).abs() < 1e-9);
+        // 整屏重绘：覆盖率为 1
+        f.put_rect(Rect::new(0, 0, 100, 100), &vec![0u8; 100 * 100 * 4]);
+        assert_eq!(f.dirty_coverage(), 1.0);
+    }
+
+    /// 判断两个矩形是否真的重叠（共享面积 > 0；边/角相邻不算）
+    fn rects_overlap(a: &Rect, b: &Rect) -> bool {
+        let ax0 = a.x as u32;
+        let ay0 = a.y as u32;
+        let ax1 = ax0 + a.w as u32;
+        let ay1 = ay0 + a.h as u32;
+        let bx0 = b.x as u32;
+        let by0 = b.y as u32;
+        let bx1 = bx0 + b.w as u32;
+        let by1 = by0 + b.h as u32;
+        ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+    }
+
+    #[test]
+    fn 脏矩形合并后两两不相交() {
+        // 回归用例：A、B 不相邻；新矩形 R 先与 B 合并，合并后的包围盒
+        // 伸到了 A 的区域上——旧实现只扫 i 之后的矩形，漏掉了索引更小的 A，
+        // 留下互相重叠的两个脏矩形，覆盖率把重叠面积算了两次。
+        let mut f = DesktopFrame::new();
+        f.resize(100, 100);
+        let _ = f.take_dirty();
+        let a = Rect::new(0, 9, 4, 3);
+        let b = Rect::new(0, 0, 10, 5);
+        let r = Rect::new(5, 0, 10, 10);
+        f.put_rect(a, &vec![0u8; a.w as usize * a.h as usize * 4]);
+        f.put_rect(b, &vec![0u8; b.w as usize * b.h as usize * 4]);
+        // A、B 不相邻，先确认前提成立
+        assert!(!a.touches(&b));
+        assert!(!r.touches(&a), "R 不应直接碰到 A");
+        assert!(r.touches(&b));
+        f.put_rect(r, &vec![0u8; r.w as usize * r.h as usize * 4]);
+        // 合并成一块包围盒：x 0..15, y 0..12
+        let dirty = f.take_dirty().expect("应有脏矩形");
+        assert_eq!(dirty, vec![Rect::new(0, 0, 15, 12)]);
+        for (i, x) in dirty.iter().enumerate() {
+            for y in dirty.iter().skip(i + 1) {
+                assert!(!rects_overlap(x, y), "脏矩形不应有重叠：{x:?} / {y:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn 脏区覆盖率不重复计重叠面积() {
+        // 同上场景：合并正确时只剩一块 15×12；覆盖率 = 180 / 10000。
+        // 旧实现会留下 A(12) 与 B∪R(150)，覆盖率算成 162/10000（重叠被重复计）。
+        let mut f = DesktopFrame::new();
+        f.resize(100, 100);
+        let _ = f.take_dirty();
+        for (x, y, w, h) in [(0u16, 9u16, 4u16, 3u16), (0, 0, 10, 5), (5, 0, 10, 10)] {
+            f.put_rect(Rect::new(x, y, w, h), &vec![0u8; w as usize * h as usize * 4]);
+        }
+        let expected = (15.0 * 12.0) / (100.0 * 100.0);
+        assert!(
+            (f.dirty_coverage() - expected).abs() < 1e-9,
+            "覆盖率应为 {expected}，实际 {}",
+            f.dirty_coverage()
+        );
     }
 
     #[test]

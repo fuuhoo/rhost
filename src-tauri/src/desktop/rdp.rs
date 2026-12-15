@@ -959,6 +959,55 @@ mod tests {
         assert!(!包装().supports_yuv420());
     }
 
+    /// 奇数宽度也按像素对算：和逐像素参考公式逐字节一致
+    #[test]
+    fn 按像素对转换与参考公式一致() {
+        struct 奇宽解码器;
+        impl H264Decoder for 奇宽解码器 {
+            fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+                Err(DecoderError::msg("用不上"))
+            }
+            fn decode_yuv420(&mut self, _data: &[u8]) -> DecoderResult<Yuv420Frame> {
+                // 3×2：亮度 6 像素，色度 2×1
+                Yuv420Frame::new(
+                    3,
+                    2,
+                    vec![16, 90, 200, 235, 128, 60],
+                    3,
+                    vec![70, 200],
+                    vec![180, 90],
+                    2,
+                )
+                .map_err(|e| DecoderError::msg(format!("{e:?}")))
+            }
+            fn supports_yuv420(&self) -> bool {
+                true
+            }
+        }
+        let mut decoder = Avc420Only {
+            inner: Box::new(奇宽解码器),
+            scratch: Yuv420Frame::default(),
+        };
+        let frame = decoder.decode(b"").expect("应解出画面");
+        assert_eq!((frame.width(), frame.height()), (3, 2));
+        let got = frame.data();
+        // 用逐像素参考公式重建同一画面的期望输出
+        let luma = [16u8, 90, 200, 235, 128, 60];
+        let u = [70u8, 200];
+        let v = [180u8, 90];
+        let mut expected = Vec::new();
+        for row in 0..2usize {
+            for x in 0..3usize {
+                expected.extend_from_slice(&yuv_to_rgba(
+                    luma[row * 3 + x],
+                    u[x / 2],
+                    v[x / 2],
+                ));
+            }
+        }
+        assert_eq!(got, expected.as_slice());
+    }
+
     #[test]
     fn 色彩变换按_bt709_全范围() {
         // 纯红：MS-RDPEGFX 3.3.8.3.1 的 BT.709 全范围公式给出 (255, 0, 0)
@@ -982,6 +1031,147 @@ mod tests {
         assert_eq!(physical_size_mm(1280, 200), 169);
         // 缩放为 0 时不给出尺寸
         assert_eq!(physical_size_mm(1280, 0), 0);
+    }
+
+    #[test]
+    fn 首屏碎块等拼完整再出帧() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        // 第一块只占 5%：还在首屏，按大范围重绘等待（最后一块后 12ms）
+        b.note(t0 + Duration::from_millis(2), 0.05);
+        assert_eq!(
+            b.flush_at,
+            Some(t0 + Duration::from_millis(14)),
+            "碎块到达后应多等一会儿，别 3ms 就成半成品帧"
+        );
+        // 陆续拼到 30%：仍然按大范围重绘等待
+        b.note(t0 + Duration::from_millis(4), 0.30);
+        assert_eq!(b.flush_at, Some(t0 + Duration::from_millis(16)));
+        // 拼到 90%（整屏基本完整）：改走短静默，尽快呈现整片画面
+        b.note(t0 + Duration::from_millis(6), 0.90);
+        assert_eq!(b.flush_at, Some(t0 + Duration::from_millis(9)));
+    }
+
+    #[test]
+    fn 大范围重绘也有最大等待上限() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        // 每 5ms 来一块、始终只拼到一半：第 100ms 必须兜底出帧，不能无限等
+        for i in 0..20 {
+            b.note(t0 + Duration::from_millis(5 * i), 0.5);
+        }
+        assert_eq!(
+            b.flush_at,
+            Some(t0 + Duration::from_millis(100)),
+            "大范围重绘不能超过 100ms 还不呈现"
+        );
+    }
+
+    #[test]
+    fn 首屏整屏呈现后立刻来的碎块仍按首屏节奏() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        // 尺寸变化后第一条更新往往就是整屏快照：呈现完它只记下「整屏呈现过」
+        b.note(t0, 1.0);
+        b.finish();
+        assert!(
+            b.initial_pending,
+            "单凭一批覆盖整屏不能退出首屏照料（否则后续碎块全走普通档）"
+        );
+        // 紧接着到达的碎块（同一次首屏绘制的后续部分）仍按大合并窗口
+        let t1 = t0 + Duration::from_millis(10);
+        b.note(t1, 0.1);
+        assert_eq!(b.flush_at, Some(t1 + LARGE_QUIET_GAP));
+    }
+
+    #[test]
+    fn 首屏呈现后静默一段时间再来的变化走普通节奏() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        b.note(t0, 1.0);
+        b.finish();
+        // 静默超过 INITIAL_SETTLE 后的更新属于普通交互
+        let t1 = t0 + INITIAL_SETTLE + Duration::from_millis(100);
+        b.note(t1, 0.5);
+        assert!(!b.initial_pending, "首屏呈现且静默后应退出照料");
+        assert_eq!(b.flush_at, Some(t1 + QUIET_GAP));
+    }
+
+    #[test]
+    fn 首屏照料有兜底窗口() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        let t1 = t0 + INITIAL_WINDOW + Duration::from_millis(1);
+        b.note(t1, 0.02);
+        assert!(!b.initial_pending, "超过兜底窗口后不再按首屏合并");
+        assert_eq!(b.flush_at, Some(t1 + QUIET_GAP));
+    }
+
+    #[test]
+    fn 首屏完成后大范围更新也走短节奏() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        b.note(t0, 1.0);
+        b.finish();
+        // 首屏整屏呈现后静默 400ms：之后滚动/拖窗口属于普通交互
+        let base = t0 + Duration::from_millis(400);
+        for i in 0..6 {
+            b.note(base + Duration::from_millis(2 * i), 0.5);
+        }
+        assert!(!b.initial_pending);
+        // 第一块在 base，最近一块在 base+10ms：静默到 base+13ms，上限 base+16ms
+        assert_eq!(
+            b.flush_at,
+            Some(base + Duration::from_millis(13)),
+            "普通大范围更新应按短静默快出帧"
+        );
+    }
+
+    #[test]
+    fn 首屏完成后小变化恢复短静默() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        b.note(t0, 1.0);
+        b.finish();
+        let t1 = t0 + Duration::from_millis(400);
+        b.note(t1, 0.02);
+        assert!(!b.initial_pending);
+        assert_eq!(
+            b.flush_at,
+            Some(t1 + QUIET_GAP),
+            "普通小变化应保持低延迟"
+        );
+    }
+
+    #[test]
+    fn 普通交互最多等十六毫秒() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        b.note(t0, 1.0);
+        b.finish();
+        // 先等首屏静默期过去，再让一大片小变化一块接一块不断来
+        let base = t0 + Duration::from_millis(400);
+        b.note(base, 0.02);
+        assert!(!b.initial_pending);
+        for i in 1..8 {
+            b.note(base + Duration::from_millis(2 * i), 0.03);
+        }
+        // 第一块在 base，最近一块在 base+14：静默到 base+17，但上限 base+16 更早
+        assert_eq!(b.flush_at, Some(base + MAX_HOLD));
+    }
+
+    #[test]
+    fn 统计周期不截断未到期的合并窗口() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        // 统计周期在 t0+5s 醒来；本批第一块在 t0+5s-1ms 到达（首屏档静默 12ms）
+        let note_at = t0 + Duration::from_secs(5) - Duration::from_millis(1);
+        b.note(note_at, 0.05);
+        assert_eq!(b.flush_at, Some(note_at + LARGE_QUIET_GAP));
+        // 统计 tick 到点（t0+5s）时本批还差 11ms 才到期：不应判定该出帧
+        assert!(!flush_due(&b, t0 + Duration::from_secs(5)));
+        // 到点（含恰好等于）才该出帧
+        assert!(flush_due(&b, note_at + LARGE_QUIET_GAP));
     }
 }
 
@@ -1301,6 +1491,9 @@ impl H264Decoder for Avc420Only {
     ///
     /// 解出来的尺寸可能比远端 surface 大（宏块 16×16 对齐），由协议栈裁剪。
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        // 平台解码器支持复用平面时（OpenH264 覆写了 decode_yuv420_into）
+        // 直接解进复用的 scratch 平面，省掉每帧一次整屏分配；不支持的
+        // （Media Foundation）走 trait 默认实现，会新分配一份 YUV 平面。
         self.inner.decode_yuv420_into(data, &mut self.scratch)?;
         let picture = &self.scratch;
         let (w, h) = (usize::from(picture.width()), usize::from(picture.height()));
@@ -1308,16 +1501,36 @@ impl H264Decoder for Avc420Only {
             return Err(DecoderError::msg("H.264 画面尺寸过大，无法转成 RGBA"));
         };
         let mut rgba = vec![0u8; bytes];
+        // 逐行转 BGRA/RGBA：相邻两个像素共用一组 U/V，色度项查表（按 U/V
+        // 各一张 256 项的定标表，编译期常量），每像素只做加法、移位与
+        // clamp，最后按 32 位打包一次写 4 字节。整屏 1080p 每帧 200 万像素，
+        // 这是解码后最大的 CPU 开销。
+        let (du_tab, dg_u_tab, dv_tab, dg_v_tab) = &CHROMA_TABLES;
         for row in 0..h {
             let (Some(luma), Some(u), Some(v)) =
                 (picture.luma_row(row), picture.u_row(row / 2), picture.v_row(row / 2))
             else {
                 break;
             };
-            let base = row * w * 4;
-            for (col, &y) in luma.iter().enumerate() {
-                let px = yuv_to_rgba(y, u[col / 2], v[col / 2]);
-                rgba[base + col * 4..base + col * 4 + 4].copy_from_slice(&px);
+            let out_row = &mut rgba[row * w * 4..(row + 1) * w * 4];
+            let mut x = 0usize;
+            while x < w {
+                let uc = usize::from(u[x / 2]);
+                let vc = usize::from(v[x / 2]);
+                let du = du_tab[uc];
+                let dv = dv_tab[vc];
+                let dg = dg_u_tab[uc] + dg_v_tab[vc];
+                let pair_end = (x + 1).min(w);
+                for px_idx in x..pair_end {
+                    let luma = 256 * i32::from(luma[px_idx]);
+                    let r = clamp_channel((luma + dv) >> 8);
+                    let g = clamp_channel((luma + dg) >> 8);
+                    let b = clamp_channel((luma + du) >> 8);
+                    let packed = u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | 0xff00_0000;
+                    let off = px_idx * 4;
+                    out_row[off..off + 4].copy_from_slice(&packed.to_le_bytes());
+                }
+                x = pair_end;
             }
         }
         Ok(DecodedFrame::new(rgba, w as u32, h as u32))
@@ -1342,9 +1555,32 @@ impl H264Decoder for Avc420Only {
     }
 }
 
+/// 色度定标表：BT.709 全范围，256 项 U/V 各自对应的 R/B 偏移与 G 的 U/V 分量
+///
+/// 编译期常量：解码热路径里每对像素直接查表，避免乘法与每帧重建表。
+const CHROMA_TABLES: ([i32; 256], [i32; 256], [i32; 256], [i32; 256]) = {
+    let mut du = [0i32; 256];
+    let mut dg_u = [0i32; 256];
+    let mut dv = [0i32; 256];
+    let mut dg_v = [0i32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let c = i as i32 - 128;
+        du[i] = 475 * c;
+        dg_u[i] = -48 * c;
+        dv[i] = 403 * c;
+        dg_v[i] = -120 * c;
+        i += 1;
+    }
+    (du, dg_u, dv, dg_v)
+};
+
 /// YUV → RGBA：MS-RDPEGFX 3.3.8.3.1 规定的 BT.709 全范围变换
 ///
 /// 与协议栈图形通道自己用的公式一致（`ironrdp_egfx::avc444::yuv_to_rgba`）。
+/// 热路径（`Avc420Only::decode`）已把同一公式展开成按像素对计算的形式，
+/// 这里保留逐像素参考实现供测试比对。
+#[cfg(test)]
 fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
     let luma = 256 * i32::from(y);
     let u = i32::from(u) - 128;
@@ -1358,6 +1594,7 @@ fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
 }
 
 /// 夹到 0..=255
+#[inline]
 fn clamp_channel(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
@@ -1368,13 +1605,152 @@ fn clamp_channel(value: i32) -> u8 {
 /// 横条）；每来一块就编码一帧、传一帧，渲染侧就得跟着重画一次——画面于是
 /// 「一格一格」地变。
 ///
-/// 这里改成事件驱动（对标 motty 的「脏矩形合并 + 按显示刷新率呈现」）：
-/// 收到变化先攒进画面缓冲（相邻的块会合并成一片），最多每 16ms ≈ 一帧
-/// 合成一帧发出去。空闲时不会排任何定时器，也就不会有轮询。
+/// 这里按两档节奏合并：
 ///
-/// 注意这里**不做「等画面静默再呈现」**：那样会把帧率压到几帧每秒，拖动窗口
-/// 明显发木（motty 也没有这么做——它按显示刷新率呈现整幅画面）。
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// - **普通交互**（包括滚动、拖窗口这类大范围更新）：最后一块到达后再等
+///   3ms 静默就出帧，最晚从第一块算起 16ms（≈60 帧/秒）。把同一批网络包
+///   里的相邻脏块并进一帧，又不会明显增加延迟；空闲时不排任何定时器，
+///   也就不会有轮询。
+/// - **首屏照料**（刚连上、刚换分辨率，服务端还在把第一幅画面拆成多批送来）：
+///   若按 16ms 出帧，屏幕上就只出现刚拼好的一排格子，看起来像格子一帧一帧
+///   刷过去。这一档给更宽的合并窗口（静默 12ms / 最多 100ms），并在本批
+///   累计脏区基本拼满整屏（≥85%）后立刻出帧——画面整片出现，而不是逐排补。
+///
+/// 首屏照料**不是**「拼完整过一次就退出」：服务端在尺寸变化后第一条更新往往
+/// 就是整屏快照（覆盖 100%），按覆盖退出的结果是登录页真正逐块到达的那些
+/// 更新全走普通档，首屏档形同虚设。退出条件按时间/静默走：首屏整屏呈现过
+/// 之后静默满 [`INITIAL_SETTLE`]，或首屏照料超过 [`INITIAL_WINDOW`] 兜底窗口。
+/// 之后即便整屏重绘（滚动、拖窗口）也走普通档——不能把持续的大范围更新
+/// 压成 10 帧/秒，那正是「不跟手」的来源。
+const QUIET_GAP: Duration = Duration::from_millis(3);
+const MAX_HOLD: Duration = Duration::from_millis(16);
+const LARGE_QUIET_GAP: Duration = Duration::from_millis(12);
+const LARGE_MAX_HOLD: Duration = Duration::from_millis(100);
+/// 本批累计脏区覆盖率达到它，这一屏基本拼完整了，尽快出帧
+const COMPLETE_COVERAGE: f64 = 0.85;
+/// 首屏照料兜底窗口：连接/换分辨率后最多照顾这么久
+const INITIAL_WINDOW: Duration = Duration::from_secs(8);
+/// 首屏整屏呈现过之后，静默这么久没有新变化就退出首屏照料
+const INITIAL_SETTLE: Duration = Duration::from_millis(300);
+/// 通道满之后隔多久再试送扣住的帧
+const RETRY_GAP: Duration = Duration::from_millis(5);
+/// `DesktopSize` 之后等真实像素块的兜底时间：服务端迟迟不发整屏重刷时，
+/// 到点把 resize 留下的空白画面发出去，别一直停在旧画面/全黑
+const BLANK_GUARD: Duration = Duration::from_millis(300);
+
+/// 一批变化的合并状态
+///
+/// 每次收到画面更新都调用 [`Batch::note`] 重算 `flush_at`；定时器到点出帧后
+/// 调 [`Batch::finish`] 清空。
+struct Batch {
+    /// 本批第一块变化到达的时刻（用来兜住最大等待）
+    first: Option<Instant>,
+    /// 本批最近一块变化到达的时刻（用来算静默间隙）
+    last: Option<Instant>,
+    /// 本批累计见过的最大脏区覆盖率（比例只会随合并越来越大）
+    coverage: f64,
+    /// 下一帧的发出时刻
+    flush_at: Option<Instant>,
+    /// 刚连上/刚换分辨率：还在首屏照料期
+    initial_pending: bool,
+    /// 首屏照料起点（兜底窗口）
+    initial_at: Instant,
+    /// 最近一次收到变化的时刻（**不**随出帧清空：用来判断静默）
+    last_note: Option<Instant>,
+    /// 首屏已经整屏呈现过至少一次
+    initial_full: bool,
+}
+
+impl Batch {
+    fn new(now: Instant) -> Self {
+        Self {
+            first: None,
+            last: None,
+            coverage: 0.0,
+            flush_at: None,
+            initial_pending: true,
+            initial_at: now,
+            last_note: Some(now),
+            initial_full: false,
+        }
+    }
+
+    /// 记入一块新变化；`coverage` 是合入后画面缓冲的累计脏区比例
+    fn note(&mut self, now: Instant, coverage: f64) {
+        // 退出首屏照料：兜底窗口到了，或者首屏整屏已经呈现过且静默了一段
+        // （这时新来的变化属于之后的交互，不能再享受首屏的大合并窗口）。
+        if self.initial_pending {
+            let timed_out = now.saturating_duration_since(self.initial_at) >= INITIAL_WINDOW;
+            let quiet = self
+                .last_note
+                .map(|at| now.saturating_duration_since(at) >= INITIAL_SETTLE)
+                .unwrap_or(false);
+            if timed_out || (self.initial_full && quiet) {
+                self.initial_pending = false;
+            }
+        }
+        self.last_note = Some(now);
+        let first = *self.first.get_or_insert(now);
+        self.last = Some(now);
+        self.coverage = self.coverage.max(coverage);
+        let complete = self.coverage >= COMPLETE_COVERAGE;
+        let large = self.initial_pending;
+        let (quiet, max_hold) = if large && !complete {
+            (LARGE_QUIET_GAP, LARGE_MAX_HOLD)
+        } else {
+            (QUIET_GAP, MAX_HOLD)
+        };
+        let deadline = (now + quiet).min(first + max_hold);
+        self.flush_at = Some(deadline);
+    }
+
+    /// 首屏/尺寸变化：重新进入「首屏照料」并丢弃上一批未发完的变化
+    fn restart_initial(&mut self, now: Instant) {
+        self.initial_pending = true;
+        self.initial_at = now;
+        self.initial_full = false;
+        self.last_note = Some(now);
+        self.first = None;
+        self.last = None;
+        self.coverage = 0.0;
+        self.flush_at = None;
+    }
+
+    /// 出帧完成：清空本批；本批已覆盖整屏时记下「首屏整屏已呈现」
+    ///
+    /// **不再**因为一批覆盖率达到 85% 就退出首屏照料（见文件顶部说明与
+    /// [`INITIAL_SETTLE`]）：退出只由静默时间与兜底窗口决定。
+    fn finish(&mut self) {
+        if self.initial_pending && self.coverage >= COMPLETE_COVERAGE {
+            self.initial_full = true;
+        }
+        self.first = None;
+        self.last = None;
+        self.coverage = 0.0;
+        self.flush_at = None;
+    }
+}
+
+/// 定时器醒来时这一批是否到期：只认 `flush_at`，统计周期到点不算
+fn flush_due(batch: &Batch, now: Instant) -> bool {
+    batch.flush_at.is_some_and(|at| now >= at)
+}
+
+/// 试图把一帧送进画面通道的结果
+enum SendOutcome {
+    Sent,
+    /// 通道满：帧原样退回，由调用方扣着下次再试（画面帧不能丢）
+    Full(Vec<u8>),
+    Closed,
+}
+
+fn try_send_frame(frames: &tokio::sync::mpsc::Sender<Vec<u8>>, payload: Vec<u8>) -> SendOutcome {
+    match frames.try_send(payload) {
+        Ok(()) => SendOutcome::Sent,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(p)) => SendOutcome::Full(p),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
+    }
+}
 
 /// 输出事件循环：把协议事件翻译成画面帧 / RTT / 指针形状。
 ///
@@ -1391,8 +1767,12 @@ async fn event_loop(
 ) -> Option<String> {
     // 待发帧：通道满时先扣着，下一拍再送。画面帧不能丢，丢了就留下旧画面。
     let mut pending: Option<Vec<u8>> = None;
-    // 下一帧的发出时刻：收到第一块变化时排上，之后每来一块只更新内容
-    let mut flush_at: Option<Instant> = None;
+    // 待发帧重试时刻：通道满之后隔一小段再试，不干等下一个变化
+    let mut retry_at: Option<Instant> = None;
+    // 本批变化的合并状态（下一帧的发出时刻跟着它走）
+    let mut batch = Batch::new(Instant::now());
+    // DesktopSize 之后的空白兜底到点时刻（收到真实像素块就取消）
+    let mut blank_guard: Option<Instant> = None;
     // 流量统计：每 5 秒打一条，用来判断「慢」是带宽不够还是渲染跟不上
     let mut stat_events: u64 = 0;
     let mut stat_frames: u64 = 0;
@@ -1406,12 +1786,19 @@ async fn event_loop(
     let mut stat_gap_sum_ms: u64 = 0;
     let mut last_flush_at = Instant::now();
     loop {
-        // 唤醒点：下一帧的发出时刻，或统计周期（5s）到点——两者取早
+        // 唤醒点：本批出帧时刻（有扣住的待发帧时不催新帧）、待发帧重试时刻、
+        // 空白兜底、统计周期（5s）——取最早
         let stat_deadline = stat_at + Duration::from_secs(5);
-        let next = match flush_at {
-            Some(at) if at < stat_deadline => at,
-            _ => stat_deadline,
-        };
+        let next = [
+            if pending.is_none() { batch.flush_at } else { None },
+            retry_at,
+            blank_guard,
+            Some(stat_deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(stat_deadline);
         let timer = async move {
             tokio::time::sleep_until(next.into()).await
         };
@@ -1425,20 +1812,25 @@ async fn event_loop(
                         let h = height.get();
                         let rect = Rect::new(region.left, region.top, region.width(), region.height());
                         stat_events += 1;
-                        {
+                        let now = Instant::now();
+                        // 收到真实像素块：DesktopSize 留下的空白兜底取消
+                        blank_guard = None;
+                        let coverage = {
                             let mut f = frame.lock().await;
                             if f.size() != (w, h) {
+                                // 尺寸变了：先清掉 resize 留下的「整屏全黑」脏区，
+                                // 让接下来的真实像素块从零开始累计覆盖；否则它会被
+                                // 当成「整屏已拼完」立刻出帧，又回到逐块刷画面。
                                 f.resize(w, h);
+                                let _ = f.take_dirty();
+                                batch.restart_initial(now);
                             }
                             // 线路像素本身就是 BGRA，直接入帧（不用逐像素换通道）
                             f.put_rect(rect, bgra_bytes(&buffer));
-                        }
-                        // 变化先攒进画面缓冲，渲染侧按显示刷新率整幅呈现。
-                        // 这里只做节流（最多每 16ms 一帧），**不等画面静默**——
-                        // 等静默会把帧率压到几帧每秒，拖动窗口明显发木。
-                        if flush_at.is_none() {
-                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
-                        }
+                            f.dirty_coverage()
+                        };
+                        // 变化先攒进画面缓冲；按小变化/大范围重绘两档节奏合并出帧
+                        batch.note(now, coverage);
                     }
                     RdpOutputEvent::Image {
                         buffer,
@@ -1447,32 +1839,42 @@ async fn event_loop(
                     } => {
                         // 整帧快照（未开启变化区域投递时的兜底）
                         let (w, h) = (width.get(), height.get());
-                        {
+                        let now = Instant::now();
+                        blank_guard = None;
+                        let coverage = {
                             let mut f = frame.lock().await;
                             if f.size() != (w, h) {
+                                // 尺寸变了：和 DesktopUpdate 分支一致，清掉 resize
+                                // 留下的整屏空白并重新进入首屏照料
                                 f.resize(w, h);
+                                let _ = f.take_dirty();
+                                batch.restart_initial(now);
                             }
                             f.put_rect(Rect::new(0, 0, w, h), bgra_bytes(&buffer));
-                        }
-                        if flush_at.is_none() {
-                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
-                        }
+                            f.dirty_coverage()
+                        };
+                        batch.note(now, coverage);
                     }
                     RdpOutputEvent::DesktopSize(size) => {
                         {
                             let mut f = frame.lock().await;
                             f.resize(size.width, size.height);
+                            // resize 标出的「整屏全黑」脏区不直接发：紧接着服务端
+                            // 会重刷整屏，先发黑帧只会闪一下；清空后让真实像素
+                            // 块重新累计，凑成整屏再呈现。
+                            let _ = f.take_dirty();
                         }
-                        // 远端换了分辨率：紧接着会重刷整屏，按同样的节奏呈现
-                        if flush_at.is_none() {
-                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
-                        }
+                        // 远端换了分辨率：按首屏对待（下一段是整屏重刷）
+                        let now = Instant::now();
+                        batch.restart_initial(now);
+                        blank_guard = Some(now + BLANK_GUARD);
                         // 连接轨迹：服务端已下发桌面尺寸（下一段是能力协商与激活）
                         trace.advance(&format!("远端 {}×{}", size.width, size.height));
                     }
                     RdpOutputEvent::Connected => {
                         // 连接轨迹：客户端已确认激活，连接建立（下一段是首帧画面）
                         trace.advance("连接已建立");
+                        batch.restart_initial(Instant::now());
                         let _ = result_tx.send(Ok(())).await;
                     }
                     RdpOutputEvent::Authentication {
@@ -1566,8 +1968,11 @@ async fn event_loop(
                 }
             }
             _ = timer => {
-                // 统计周期到了：有变化才打一条（空闲时刷屏没意义）
-                if Instant::now() >= stat_at + Duration::from_secs(5) {
+                let now = Instant::now();
+                // 统计周期到了：有变化才打一条（空闲时刷屏没意义）。
+                // 这里**只**做统计，不截断还没到期的合并窗口——统计 tick
+                // 正好落在首屏/普通批次的等待中间时，以前会直接把半成品发出去。
+                if now >= stat_at + Duration::from_secs(5) {
                     let secs = stat_at.elapsed().as_secs_f64().max(0.001);
                     if stat_events > 0 {
                         log::info!(
@@ -1596,39 +2001,68 @@ async fn event_loop(
                     stat_full = 0;
                     stat_gap_sum_ms = 0;
                     stat_gap_max_ms = 0;
-                    stat_at = Instant::now();
+                    stat_at = now;
                 }
-                // 不是统计周期：合成一帧
-                flush_at = None;
-                // 合成一帧：上一帧没送出去就先送它，避免丢画面
-                let t0 = Instant::now();
-                if pending.is_none() {
-                    let mut f = frame.lock().await;
-                    pending = crate::desktop::encode_update(&mut f);
+                // 空白兜底：换了分辨率后服务端迟迟没发真实像素块，
+                // 把 resize 留下的整屏空白发出，别一直停在旧画面/全黑。
+                if blank_guard.is_some_and(|at| now >= at) {
+                    blank_guard = None;
+                    let (invalidated, coverage) = {
+                        let mut f = frame.lock().await;
+                        if f.size() != (0, 0) && f.dirty_coverage() == 0.0 {
+                            f.invalidate_all();
+                            (true, f.dirty_coverage())
+                        } else {
+                            (false, 0.0)
+                        }
+                    };
+                    if invalidated {
+                        batch.note(now, coverage);
+                    }
                 }
-                stat_encode_ms += t0.elapsed().as_millis() as u64;
+                // 通道里扣着的上一帧先送：它比新合成的帧更早，不能丢
                 if let Some(payload) = pending.take() {
-                    stat_frames += 1;
-                    stat_bytes += payload.len() as u64;
-                    // 帧间隔：离上一次出帧过了多久（这一段是「等变化」还是「被拖慢」）
-                    let gap = last_flush_at.elapsed().as_millis() as u64;
-                    stat_gap_sum_ms += gap;
-                    stat_gap_max_ms = stat_gap_max_ms.max(gap);
-                    last_flush_at = Instant::now();
                     let t1 = Instant::now();
-                    match frames.try_send(payload) {
-                        Ok(()) => {}
-                        // 通道满：扣着，下一拍再送（画面帧不能丢）
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(p)) => {
+                    match try_send_frame(&frames, payload) {
+                        SendOutcome::Sent => retry_at = None,
+                        SendOutcome::Full(p) => {
                             stat_full += 1;
                             pending = Some(p);
-                            flush_at = Some(Instant::now() + FRAME_INTERVAL);
+                            retry_at = Some(now + RETRY_GAP);
                         }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            return Some("画面通道已关闭".to_string());
-                        }
+                        SendOutcome::Closed => return Some("画面通道已关闭".to_string()),
                     }
                     stat_send_ms += t1.elapsed().as_millis() as u64;
+                }
+                // 本批到期才合成下一帧：统计 tick、重试 tick 都不能截断
+                // 未到期的合并窗口（到期判断只看这一批自己的 flush_at）
+                if pending.is_none() && flush_due(&batch, now) {
+                    batch.finish();
+                    let t0 = Instant::now();
+                    let mut f = frame.lock().await;
+                    let payload = crate::desktop::encode_update(&mut f);
+                    drop(f);
+                    stat_encode_ms += t0.elapsed().as_millis() as u64;
+                    if let Some(payload) = payload {
+                        stat_frames += 1;
+                        stat_bytes += payload.len() as u64;
+                        // 帧间隔：离上一次出帧过了多久（这一段是「等变化」还是「被拖慢」）
+                        let gap = last_flush_at.elapsed().as_millis() as u64;
+                        stat_gap_sum_ms += gap;
+                        stat_gap_max_ms = stat_gap_max_ms.max(gap);
+                        last_flush_at = Instant::now();
+                        let t1 = Instant::now();
+                        match try_send_frame(&frames, payload) {
+                            SendOutcome::Sent => retry_at = None,
+                            SendOutcome::Full(p) => {
+                                stat_full += 1;
+                                pending = Some(p);
+                                retry_at = Some(now + RETRY_GAP);
+                            }
+                            SendOutcome::Closed => return Some("画面通道已关闭".to_string()),
+                        }
+                        stat_send_ms += t1.elapsed().as_millis() as u64;
+                    }
                 }
             }
         }

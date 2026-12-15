@@ -146,3 +146,14 @@ gtk = { version = "0.18", features = ["v3_24"] }
 webkit2gtk = { version = "2", features = ["v2_40"] }
 cairo-rs = "0.18"
 
+
+# 开发构建（`tauri dev`）也开优化：画面链路里全是逐像素循环
+# （H.264 的 YUV→BGRA、缩放、帧拷贝），未优化时一帧要几十毫秒，
+# 开发态看着比 release 卡得多，容易把「代码慢」和「没开优化」混在一起。
+# 自己的包用 2 级、依赖用 3 级，重编译换运行流畅度。
+[profile.dev]
+opt-level = 2
+debug = 2
+
+[profile.dev.package."*"]
+opt-level = 3

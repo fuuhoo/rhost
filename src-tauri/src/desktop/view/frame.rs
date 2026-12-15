@@ -87,7 +87,11 @@ impl FrameBuffer {
         }
         let mut applied = Vec::new();
         for r in &rects {
-            if r.is_empty() || r.x + r.w > width || r.y + r.h > height {
+            // u32 相加：u16 的 x + w 越界时 debug 会 panic、release 回绕
+            if r.is_empty()
+                || r.x as u32 + r.w as u32 > width as u32
+                || r.y as u32 + r.h as u32 > height as u32
+            {
                 continue;
             }
             let need = r.w as usize * r.h as usize * 4;

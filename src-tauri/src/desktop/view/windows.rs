@@ -1,8 +1,8 @@
 //! Windows 原生渲染：画面画在一个**独立的顶层弹窗**里（owner = 主窗口）。
 //!
 //! 画面缓冲放在 DIB section 里（内存 BGRA，与解码结果同序，直接整块拷），
-//! 上屏时用 `StretchDIBits` 缩放到窗口客户区——缩放交给 GDI 的 HALFTONE，
-//! 比在 Rust 里自己重采样快得多。
+//! 上屏时用 `StretchDIBits` 缩放到窗口客户区；需要明显缩放时先在 Rust 里
+//! 多线程双线性缩到缓存 DIB 再 1:1 贴（GDI 的 HALFTONE 整幅约 28ms 太慢）。
 //!
 //! **为什么是顶层弹窗而不是主窗口的子窗口**：Windows 上 WebView2 是一条独立的
 //! DirectComposition 合成链（`Chrome_WidgetWin_0` → `Chrome_RenderWidgetHostHWND`
@@ -22,9 +22,9 @@ use tauri::{AppHandle, WebviewWindow};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, COLORONCOLOR, CreateBitmap,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteObject, EndPaint, GetDC, HALFTONE, HBITMAP, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY, STRETCH_BLT_MODE, SetStretchBltMode,
-    StretchDIBits,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteObject, EndPaint, GetDC, HALFTONE, HBITMAP, HDC,
+    HGDIOBJ, InvalidateRect, PAINTSTRUCT, RGBQUAD, ReleaseDC, SRCCOPY, STRETCH_BLT_MODE,
+    SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -43,8 +43,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::desktop::{DesktopInput, Rect};
+use crate::desktop::DesktopInput;
 
+use super::scale::Sampler;
 use super::{PresentGate, Shared};
 
 const CLASS_NAME: PCWSTR = w!("RhostDesktopView");
@@ -100,10 +101,18 @@ struct Dib {
 }
 
 impl Dib {
-    /// 按远端分辨率重建 DIB
-    fn create(hdc: windows::Win32::Graphics::Gdi::HDC, width: u16, height: u16) -> Option<Self> {
-        let w = width as i32;
-        let h = height as i32;
+    /// 按给定像素尺寸建一张 BGRA DIB
+    ///
+    /// 尺寸用 i32（`BITMAPINFOHEADER` 本来就是 i32）：参数曾是 u16，调用方
+    /// 把客户区宽高 `as u16` 截断后、缓冲切片却按未截断的尺寸构造——客户区
+    /// 任一边超过 65535 时会越界写。这里统一校验尺寸并做 checked 乘法。
+    fn create(hdc: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let w = width;
+        let h = height;
+        let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -113,7 +122,7 @@ impl Dib {
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
-                biSizeImage: (w * h * 4) as u32,
+                biSizeImage: bytes.min(u32::MAX as usize) as u32,
                 biXPelsPerMeter: 0,
                 biYPelsPerMeter: 0,
                 biClrUsed: 0,
@@ -130,7 +139,7 @@ impl Dib {
         }
         // 新建的位图是不透明的：把 alpha 通道置满，避免 GDI 按 alpha 合成
         let ptr = bits as *mut u8;
-        for i in (3..(w * h * 4) as usize).step_by(4) {
+        for i in (3..bytes).step_by(4) {
             unsafe { *ptr.add(i) = 255 };
         }
         Some(Self {
@@ -141,6 +150,24 @@ impl Dib {
             height: h,
         })
     }
+}
+
+/* ============================================================
+ *  缩放画面：双线性缩到客户区大小的缓存 DIB
+ *
+ *  GDI 的 HALFTONE 整幅缩放要 ~28ms，每帧堵死 UI 线程；这里用 Rust
+ *  双线性缩放（多线程按行拆，1~2ms），再 1:1 SRCCOPY 贴到窗口。
+ * ============================================================ */
+
+/// 缩放后的客户区画面缓存
+///
+/// DIB 按「只增不减」复用（不够时带余量扩容）：拖动窗口时客户区尺寸每帧
+/// 都在变，每次都 `CreateDIBSection` 新建几 MB 的 DIB 再灌一遍 alpha 太贵。
+/// 缩放结果只写每行前 `dst` 个像素，行跨度是这张 DIB 自己的宽度。
+struct Scaled {
+    dib: Dib,
+    /// 源画面尺寸 → 客户区尺寸的采样表；尺寸变化时重建
+    sampler: Option<super::scale::Sampler>,
 }
 
 /* ============================================================
@@ -638,6 +665,8 @@ fn publish_dropped_files(paths: Vec<std::path::PathBuf>) {
 /// 窗口过程要用的状态
 struct Inner {    shared: Arc<Shared>,
     dib: Mutex<Option<Dib>>,
+    /// 缩放后的客户区画面缓存（需要缩放时才建）
+    scaled: Mutex<Option<Scaled>>,
     /// 当前按下的鼠标键位掩码
     buttons: Mutex<u8>,
     /// 视图在屏幕上的位置（物理像素）
@@ -803,6 +832,7 @@ impl PlatformView {
         let inner = Arc::new(Inner {
             shared: shared.clone(),
             dib: Mutex::new(None),
+            scaled: Mutex::new(None),
             buttons: Mutex::new(0),
             rect: Mutex::new((0, 0, 0, 0)),
             presents: std::sync::atomic::AtomicUsize::new(0),
@@ -910,70 +940,77 @@ impl PlatformView {
         });
     }
 
-    /// 把最新一帧搬进 DIB，并把变化的那几块直接画到窗口上（UI 线程）
+    /// 把最新一帧搬进 DIB，并把变化画到窗口上（UI 线程）
     ///
-    /// 之前是「整幅失效 + 整幅 StretchDIBits」：每来一小块变化就把整张画面
-    /// 重新缩放一遍，几十块变化就是几十次全屏拉伸——画面于是「一格一格」地刷。
-    /// 现在只重画变化的那几块（对标 motty 的「一次呈现」）。
+    /// 源 DIB 是**累积**的（每块变化都并进去），上屏始终贴完整一幅，不会缺块。
+    /// 这里只在「拷贝脏块进 DIB」期间持有画面状态锁，贴图放到锁外——否则
+    /// 一次整幅贴图会把帧转发任务一起堵住，下一批变化进来更晚，画面更卡。
     fn present(&self) {
-        let mut st = self.shared.state.lock().unwrap();
-        let w = st.buf.width;
-        let h = st.buf.height;
-        if w == 0 || h == 0 {
-            return;
-        }
-        let mut guard = self.inner.dib.lock().unwrap();
-        let need_new = guard
-            .as_ref()
-            .map(|d| d.width != w as i32 || d.height != h as i32)
-            .unwrap_or(true);
-        // DIB 刚建好（远端换了分辨率）：整幅重画
-        let mut full = false;
-        if need_new {
-            let hdc = unsafe { GetDC(Some(self.hwnd.0)) };
-            let created = Dib::create(hdc, w, h);
-            if !hdc.is_invalid() {
-                unsafe {
-                    ReleaseDC(Some(self.hwnd.0), hdc);
-                }
-            }
-            let Some(new_dib) = created else {
+        let (w, h, dirty_count, full) = {
+            let mut st = self.shared.state.lock().unwrap();
+            let w = st.buf.width;
+            let h = st.buf.height;
+            if w == 0 || h == 0 {
                 return;
-            };
-            *guard = Some(new_dib);
-            full = true;
-        }
-        let dib = guard.as_mut().unwrap();
-        // 出队这一批变化区域（已并进 DIB）：出队后不再重复画
-        let dirty = std::mem::take(&mut st.dirty);
-        let data = &st.buf.data;
-        if full {
-            let need = (w as usize) * (h as usize) * 4;
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), dib.bits.0, need.min(data.len()));
             }
-        } else if !dirty.is_empty() {
-            // DIB 与源缓冲同尺寸同布局：按同样的偏移逐行拷
-            for r in &dirty {
-                if r.is_empty() || (r.x + r.w) > w || (r.y + r.h) > h {
-                    continue;
-                }
-                for row in 0..r.h as usize {
-                    let off = ((r.y as usize + row) * w as usize + r.x as usize) * 4;
+            let mut guard = self.inner.dib.lock().unwrap();
+            let need_new = guard
+                .as_ref()
+                .map(|d| d.width != w as i32 || d.height != h as i32)
+                .unwrap_or(true);
+            // DIB 刚建好（远端换了分辨率）：整幅重画
+            let mut full = false;
+            if need_new {
+                let hdc = unsafe { GetDC(Some(self.hwnd.0)) };
+                let created = Dib::create(hdc, i32::from(w), i32::from(h));
+                if !hdc.is_invalid() {
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            data.as_ptr().add(off),
-                            dib.bits.0.add(off),
-                            r.w as usize * 4,
-                        );
+                        ReleaseDC(Some(self.hwnd.0), hdc);
+                    }
+                }
+                let Some(new_dib) = created else {
+                    return;
+                };
+                *guard = Some(new_dib);
+                full = true;
+            }
+            let dib = guard.as_mut().unwrap();
+            // 出队这一批变化区域（已并进 DIB）：出队后不再重复画
+            let dirty = std::mem::take(&mut st.dirty);
+            let data = &st.buf.data;
+            if full {
+                let need = (w as usize) * (h as usize) * 4;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), dib.bits.0, need.min(data.len()));
+                }
+            } else if !dirty.is_empty() {
+                // DIB 与源缓冲同尺寸同布局：按同样的偏移逐行拷
+                for r in &dirty {
+                    // u32 相加：u16 的 x + w 越界时 debug 会 panic、release 回绕
+                    if r.is_empty()
+                        || r.x as u32 + r.w as u32 > w as u32
+                        || r.y as u32 + r.h as u32 > h as u32
+                    {
+                        continue;
+                    }
+                    for row in 0..r.h as usize {
+                        let off = ((r.y as usize + row) * w as usize + r.x as usize) * 4;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                data.as_ptr().add(off),
+                                dib.bits.0.add(off),
+                                r.w as usize * 4,
+                            );
+                        }
                     }
                 }
             }
-        }
-        if full || !dirty.is_empty() {
+            (w, h, dirty.len(), full)
+        };
+        if full || dirty_count > 0 {
             // 上屏耗时：贴图在主线程上做，太慢会直接把帧率压下来
             let t0 = std::time::Instant::now();
-            self.blit(dib, &dirty, full);
+            self.blit();
             let ms = t0.elapsed().as_millis() as u64;
             self.inner
                 .blit_ms
@@ -989,7 +1026,7 @@ impl PlatformView {
                 "原生视图上屏 #{n}：画面 {}x{} 脏块 {} 块 整幅={}",
                 w,
                 h,
-                dirty.len(),
+                dirty_count,
                 full
             );
         }
@@ -1011,23 +1048,20 @@ impl PlatformView {
     /// 每块各自缩放时图案相位不同，块边界就出现可见色差（实测整幅与分贴
     /// 相差 298 万个像素分量、最大差 254）。整幅一次贴就没有块、也没有接缝。
     ///
-    /// 整幅重画为什么是对的：DIB 是**累积**的（每块变化都并进去），
-    /// 它始终是当前完整画面，整幅贴出来不会缺块。
-    ///
-    /// 缩放模式按缩放比挑：
+    /// 缩放走两条路：
     /// - **接近 1:1**（远端分辨率就是画面区的物理像素，最常见）：
-    ///   `COLORONCOLOR`，整幅约 0.02ms，没有抖动噪声；
-    /// - **差得远**（需要明显缩放）：`HALFTONE`——GDI 里唯一的平滑缩放模式，
-    ///   最近邻放大 1.2 倍会把文字变成马赛克。代价是整幅约 28ms，
-    ///   所以根治办法是让远端按画面区大小渲染（见前端的分辨率策略）。
-    fn blit(&self, dib: &Dib, _dirty: &[Rect], _full: bool) {
+    ///   `COLORONCOLOR` 整幅贴，约 0.02ms，没有抖动噪声；
+    /// - **需要明显缩放**：不用 GDI 的 `HALFTONE`（整幅约 28ms，每帧把 UI
+    ///   线程占住近 30ms，画面明显卡顿），改为 Rust 双线性缩放到客户区大小
+    ///   的缓存 DIB（多线程，1~2ms），再 1:1 `SRCCOPY` 贴上去。
+    fn blit(&self) {
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd.0, &mut rect);
         }
-        let cw = (rect.right - rect.left).max(0) as i32;
-        let ch = (rect.bottom - rect.top).max(0) as i32;
-        if cw <= 0 || ch <= 0 || dib.width <= 0 || dib.height <= 0 {
+        let cw = (rect.right - rect.left).max(0);
+        let ch = (rect.bottom - rect.top).max(0);
+        if cw <= 0 || ch <= 0 {
             return;
         }
         let hdc = unsafe { GetDC(Some(self.hwnd.0)) };
@@ -1036,28 +1070,144 @@ impl PlatformView {
             let _ = unsafe { InvalidateRect(Some(self.hwnd.0), None, false) };
             return;
         }
+        let dib_guard = self.inner.dib.lock().unwrap();
+        let Some(dib) = dib_guard.as_ref() else {
+            unsafe {
+                let _ = ReleaseDC(Some(self.hwnd.0), hdc);
+            }
+            return;
+        };
+        if dib.width <= 0 || dib.height <= 0 {
+            unsafe {
+                let _ = ReleaseDC(Some(self.hwnd.0), hdc);
+            }
+            return;
+        }
         // 缩放比：画面区物理像素 ÷ 远端分辨率
         let mode = stretch_mode(dib.width, dib.height, cw, ch);
+        if mode == COLORONCOLOR {
+            unsafe {
+                SetStretchBltMode(hdc, COLORONCOLOR);
+                let _ = StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                    0,
+                    0,
+                    dib.width,
+                    dib.height,
+                    Some(dib.bits.0 as *const core::ffi::c_void),
+                    &dib.info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                let _ = ReleaseDC(Some(self.hwnd.0), hdc);
+            }
+            return;
+        }
+        // 需要缩放：双线性缩到客户区大小的缓存 DIB，贴图退化成 1:1 SRCCOPY
+        if !blit_scaled(&self.inner, hdc, dib, cw, ch) {
+            // 缓存 DIB 建不出来：退回 GDI 平滑缩放，画面至少是对的
+            unsafe {
+                SetStretchBltMode(hdc, HALFTONE);
+                let _ = StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                    0,
+                    0,
+                    dib.width,
+                    dib.height,
+                    Some(dib.bits.0 as *const core::ffi::c_void),
+                    &dib.info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
         unsafe {
-            SetStretchBltMode(hdc, mode);
-            let _ = StretchDIBits(
-                hdc,
-                0,
-                0,
-                cw,
-                ch,
-                0,
-                0,
-                dib.width,
-                dib.height,
-                Some(dib.bits.0 as *const core::ffi::c_void),
-                &dib.info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
             let _ = ReleaseDC(Some(self.hwnd.0), hdc);
         }
     }
+}
+
+/// 把 `dib` 双线性缩到客户区大小的缓存 DIB，再 1:1 贴到窗口
+///
+/// 缓存 DIB 只增不减（不够时按 25% 余量扩容）：拖动窗口时客户区每帧都在变，
+/// 每次重建几 MB 的 DIB 太贵；缩放采样表随尺寸变化重建，尺寸不变时跨帧复用。
+/// 返回 false 表示缓存建不出来（调用方退回 GDI 平滑缩放）。
+///
+/// 调用方持有 `dib` 的锁（保证源缓冲稳定）；本函数锁 `scaled`，锁序固定为
+/// dib → scaled。
+fn blit_scaled(inner: &Arc<Inner>, hdc: HDC, dib: &Dib, cw: i32, ch: i32) -> bool {
+    if cw <= 0 || ch <= 0 || dib.width <= 0 || dib.height <= 0 {
+        return false;
+    }
+    let mut guard = inner.scaled.lock().unwrap();
+    let grow = guard
+        .as_ref()
+        .map(|s| s.dib.width < cw || s.dib.height < ch)
+        .unwrap_or(true);
+    if grow {
+        let (old_w, old_h) = guard
+            .as_ref()
+            .map(|s| (s.dib.width, s.dib.height))
+            .unwrap_or((0, 0));
+        // 需要变大的方向多留 25% 余量，往外拖窗口时不用每帧重建
+        let cap_w = if cw > old_w { cw.max(old_w + old_w / 4) } else { old_w };
+        let cap_h = if ch > old_h {
+            ch.max(old_h + old_h / 4)
+        } else {
+            old_h
+        };
+        *guard = Dib::create(hdc, cap_w, cap_h).map(|dib| Scaled { dib, sampler: None });
+    }
+    let Some(scaled) = guard.as_mut() else {
+        return false;
+    };
+    let (sw, sh) = (dib.width as usize, dib.height as usize);
+    let (dw, dh) = (cw as usize, ch as usize);
+    let stale = scaled
+        .sampler
+        .as_ref()
+        .map(|s| !s.matches(sw, sh, dw, dh))
+        .unwrap_or(true);
+    if stale {
+        scaled.sampler = Sampler::new(sw, sh, dw, dh);
+    }
+    let Some(sampler) = scaled.sampler.as_ref() else {
+        return false;
+    };
+    let src_len = sw * sh * 4;
+    let stride = scaled.dib.width as usize;
+    let dst_len = stride * scaled.dib.height as usize * 4;
+    // 裸指针指向有效的 DIB 内存：源 DIB 由调用方持有，缓存 DIB 由本函数的锁保护
+    let src = unsafe { std::slice::from_raw_parts(dib.bits.0, src_len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(scaled.dib.bits.0, dst_len) };
+    sampler.apply_with_stride(src, dst, stride);
+    unsafe {
+        SetStretchBltMode(hdc, COLORONCOLOR);
+        let _ = StretchDIBits(
+            hdc,
+            0,
+            0,
+            cw,
+            ch,
+            0,
+            0,
+            cw,
+            ch,
+            Some(scaled.dib.bits.0 as *const core::ffi::c_void),
+            &scaled.dib.info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+    true
 }
 
 /// 窗口类所属的模块句柄
@@ -1276,33 +1426,56 @@ fn paint(hwnd: HWND, inner: &Arc<Inner>) {
     unsafe {
         let _ = GetClientRect(hwnd, &mut rect);
     }
-    let dib = inner.dib.lock().unwrap();
-    if let Some(dib) = dib.as_ref() {
-        let mode = stretch_mode(
-            dib.width,
-            dib.height,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-        );
-        unsafe {
-            SetStretchBltMode(hdc, mode);
-            StretchDIBits(
-                hdc,
-                0,
-                0,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                0,
-                0,
-                dib.width,
-                dib.height,
-                Some(dib.bits.0 as *const core::ffi::c_void),
-                &dib.info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
+    let cw = (rect.right - rect.left).max(0);
+    let ch = (rect.bottom - rect.top).max(0);
+    let dib_guard = inner.dib.lock().unwrap();
+    if let Some(dib) = dib_guard.as_ref() {
+        let mode = stretch_mode(dib.width, dib.height, cw, ch);
+        if mode == COLORONCOLOR {
+            // 1:1：直接整幅贴源 DIB
+            unsafe {
+                SetStretchBltMode(hdc, mode);
+                let _ = StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                    0,
+                    0,
+                    dib.width,
+                    dib.height,
+                    Some(dib.bits.0 as *const core::ffi::c_void),
+                    &dib.info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        } else if !blit_scaled(inner, hdc, dib, cw, ch) {
+            // 缩放缓存建不出来（或拖拽中尺寸每帧在变）：退回 GDI 平滑缩放。
+            // 命中缩放缓存与重建缓存都在 blit_scaled 里：拖动窗口时每次
+            // WM_PAINT 都是新尺寸，直接走 HALFTONE 会每帧卡 28ms。
+            unsafe {
+                SetStretchBltMode(hdc, HALFTONE);
+                let _ = StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                    0,
+                    0,
+                    dib.width,
+                    dib.height,
+                    Some(dib.bits.0 as *const core::ffi::c_void),
+                    &dib.info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
         }
     }
+    drop(dib_guard);
     unsafe {
         let _ = EndPaint(hwnd, &ps);
     }

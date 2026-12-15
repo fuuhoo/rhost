@@ -47,6 +47,8 @@ struct ViewState {
     view: Retained<NSView>,
     /// 鼠标事件监视器
     monitor: Option<Retained<AnyObject>>,
+    /// 设备 RGB 色彩空间：建视图时创建一次，别每帧新建
+    color_space: CGColorSpace,
 }
 
 thread_local! {
@@ -98,6 +100,7 @@ impl PlatformView {
                 ViewState {
                     view,
                     monitor: None,
+                    color_space: CGColorSpace::create_device_rgb(),
                 },
             );
         });
@@ -201,6 +204,9 @@ impl PlatformView {
         if w == 0 || h == 0 || data.is_empty() {
             return;
         }
+        let Some(color_space) = VIEWS.with(|map| map.borrow().get(&self.id).map(|st| st.color_space.clone())) else {
+            return;
+        };
         let provider = CGDataProvider::from_buffer(Arc::new(data));
         let image = CGImage::new(
             w as usize,
@@ -208,7 +214,7 @@ impl PlatformView {
             8,
             32,
             w as usize * 4,
-            &CGColorSpace::create_device_rgb(),
+            &color_space,
             BITMAP_INFO,
             &provider,
             true,
