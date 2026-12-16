@@ -42,7 +42,7 @@ import {
 type CtrlKind =
   | 'segmented' | 'switch' | 'select' | 'range' | 'text' | 'color'
   | 'keys' | 'buttons' | 'numberUnit' | 'number' | 'textarea' | 'list' | 'exportOptions'
-  | 'assetList' | 'memoryList' | 'memoryAdd' | 'password' | 'editor' | 'bgimage'
+  | 'assetList' | 'memoryList' | 'memoryAdd' | 'password' | 'editor' | 'bgimage' | 'folder'
 
 interface Opt { v: string; t: string }
 interface RowDef {
@@ -253,6 +253,22 @@ async function browseEditor() {
   editorFilter.value = ''
 }
 
+/** 下载目录：走系统目录面板，写回设置草稿（点保存后生效） */
+async function browseDownloadDir() {
+  if (!isTauri) return
+  const cur = String(draft.sftpDownloadDir ?? '').trim()
+  try {
+    const picked = await open({
+      directory: true,
+      title: '选择下载保存目录',
+      defaultPath: cur || undefined,
+    })
+    if (typeof picked === 'string' && picked) setVal('sftpDownloadDir', picked)
+  } catch (e) {
+    toast(String(e), 'warn', 2400)
+  }
+}
+
 const PANELS: PanelDef[] = [
   {
     id: 'appearance', label: '外观', glyph: 'appearance',
@@ -361,9 +377,10 @@ const PANELS: PanelDef[] = [
       {
         label: '传输',
         rows: [
+          { key: 'sftpDownloadDir', title: '下载目录', desc: 'SFTP 下载文件/文件夹的保存位置，留空使用系统下载目录下的 rhost（如 ~/Downloads/rhost），支持以 ~ 开头；保存后自动创建目录。同名文件/文件夹再次下载会自动追加 (1)、(2) 后缀，不覆盖已有内容', kind: 'folder', width: 320, placeholder: '留空使用 系统下载目录/rhost', keywords: 'sftp 下载 目录 文件夹 保存 位置 默认 download folder directory rhost' },
           { key: 'sftpChunkKb', title: '传输块大小', desc: '单次读写的数据量；大块吞吐更高，小块进度更细腻、弱网下重试成本更低', kind: 'select', num: true, width: 150, keywords: 'sftp 传输 块 分块 缓冲 chunk 大小 吞吐 速度',
             options: [32, 64, 128, 256, 512, 1024].map(v => ({ v: String(v), t: v >= 1024 ? '1 MB' : `${v} KB${v === 64 ? '（默认）' : ''}` })) },
-          { key: 'sftpOverwritePolicy', title: '文件覆盖策略', desc: '目标位置已存在同名文件（且无法续传）时的处置：仅源文件 mtime 更新才覆盖，取不到 mtime 则比大小；跳过＝任务标记「已跳过」，目标与源文件都不动；询问＝每次冲突弹窗，只有「覆盖 / 跳过」两个按钮，选择仅作用于本次任务', kind: 'select', width: 230, keywords: 'sftp 覆盖 策略 同名 冲突 overwrite skip 跳过 询问 更新 mtime',
+          { key: 'sftpOverwritePolicy', title: '文件覆盖策略', desc: '上传方向目标位置已存在同名文件（且无法续传）时的处置：仅源文件 mtime 更新才覆盖，取不到 mtime 则比大小；跳过＝任务标记「已跳过」，目标与源文件都不动；询问＝每次冲突弹窗，只有「覆盖 / 跳过」两个按钮，选择仅作用于本次任务。下载方向同名文件/文件夹会自动追加 (1)、(2) 后缀，不受此项影响', kind: 'select', width: 230, keywords: 'sftp 覆盖 策略 同名 冲突 overwrite skip 跳过 询问 更新 mtime',
             options: [
               { v: 'newer', t: '仅源文件更新时覆盖（默认）' },
               { v: 'skip', t: '不覆盖，跳过文件' },
@@ -409,7 +426,7 @@ const PANELS: PanelDef[] = [
         label: '浏览',
         rows: [
           { key: 'sftpShowHidden', title: '显示隐藏文件', desc: '在本地与远端文件树中显示以 . 开头的文件', kind: 'switch', keywords: 'sftp 隐藏文件 点文件 hidden dotfile 显示' },
-          { key: 'sftpShowLocalPane', title: '显示本机文件栏', desc: '关闭后 SFTP 只保留远端一栏：本机侧的新建、重命名、删除与双栏宽度分隔线一并隐藏；上传改为把文件或文件夹直接拖进文件区，下载目录用文件区顶栏的「保存到」选择。重新打开即恢复双栏', kind: 'switch', keywords: 'sftp 本机 本地 文件栏 双栏 面板 显示 隐藏 local pane' },
+          { key: 'sftpShowLocalPane', title: '显示本机文件栏', desc: '关闭后 SFTP 只保留远端一栏：本机侧的新建、重命名、删除与双栏宽度分隔线一并隐藏；上传改为把文件或文件夹直接拖进文件区，下载落点用文件区顶栏的「下载到」选择或全局下载目录设置，默认 ~/Downloads/rhost。重新打开即恢复双栏', kind: 'switch', keywords: 'sftp 本机 本地 文件栏 双栏 面板 显示 隐藏 local pane' },
           { key: 'sftpEditorCommand', title: '编辑器命令', desc: '远端文件右键「用编辑器打开」时拉起的程序。可从系统探测到的文本程序里选，也能按路径选择，或自己写命令加参数（按空格拆分，支持引号与反斜杠转义）；留空按 code → codium → cursor → 系统默认顺序自动探测。文件路径由程序追加在参数末尾，不会经过 shell 展开。保存后自动回写远端，远端在此期间被改动会先弹窗询问', kind: 'editor', width: 300, placeholder: '留空自动探测，例如：code --wait', keywords: 'sftp 编辑器 editor vscode code codium cursor 打开 编辑 命令 回写 保存 路径 选择 程序' },
         ],
       },
@@ -1704,7 +1721,7 @@ function optionList(r: RowDef): Opt[] {
                   v-for="r in g.rows"
                   :key="r.title"
                   class="st-row"
-                  :class="{ modified: rowKeys(r).some(isDirty), stack: r.kind === 'textarea' || r.kind === 'list' || r.kind === 'assetList' || r.kind === 'memoryList' || r.kind === 'memoryAdd' || r.kind === 'editor' }"
+                  :class="{ modified: rowKeys(r).some(isDirty), stack: r.kind === 'textarea' || r.kind === 'list' || r.kind === 'assetList' || r.kind === 'memoryList' || r.kind === 'memoryAdd' || r.kind === 'editor' || r.kind === 'folder' }"
                 >
                   <div class="st-row-main">
                     <div class="st-row-title" :class="{ 'has-tail-switch': !!r.switchKey }">
@@ -1935,6 +1952,29 @@ function optionList(r: RowDef): Opt[] {
                           </div>
                         </div>
                       </template>
+                    </div>
+
+                    <!-- 目录（下载目录等）：输入 + 系统目录面板选择 -->
+                    <div v-else-if="r.kind === 'folder'" class="st-editor">
+                      <div class="st-editor-line">
+                        <input
+                          class="st-input"
+                          type="text"
+                          :style="{ width: (r.width ?? 300) + 'px' }"
+                          :value="strVal(r.key)"
+                          :placeholder="rowPlaceholder(r)"
+                          :disabled="rowDisabled(r)"
+                          spellcheck="false"
+                          autocomplete="off"
+                          @input="setVal(r.key!, ($event.target as HTMLInputElement).value)"
+                        >
+                        <button
+                          type="button"
+                          class="st-editor-btn"
+                          :disabled="rowDisabled(r)"
+                          @click="browseDownloadDir"
+                        >选择文件夹…</button>
+                      </div>
                     </div>
 
                     <!-- 文本 -->

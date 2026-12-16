@@ -215,6 +215,10 @@ export interface AppSettings {
    *  双栏分隔线随之隐藏，上传改用拖拽或远端栏的下载目录选择；前端消费：
    *  DockPanel showLocalPane，重新打开即恢复原布局） */
   sftpShowLocalPane: boolean
+  /** 文件/文件夹下载的保存目录；留空使用系统下载目录下的 rhost（如 ~/Downloads/rhost），
+   *  支持 ~ 与相对主目录路径；解析、创建目录与默认值在 src-tauri/src/localfs.rs
+   *  resolve_download_dir（前端消费：DockPanel syncDownloadDirToSetting / pickDownloadDir） */
+  sftpDownloadDir: string
   /** 外部编辑器命令（双击文件 / 右键「编辑」用，本机与远端一致）。留空按 code → codium →
    *  cursor → 系统默认 顺序自动探测；填写则按空白拆分并支持引号转义，
    *  文件路径始终作为独立参数传给 execve，不经 shell 展开（前端消费：DockPanel openInEditor / openLocalInEditor，
@@ -345,6 +349,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sftpBlacklist: '.DS_Store\nThumbs.db',
   sftpShowHidden: true,
   sftpShowLocalPane: false,
+  sftpDownloadDir: '',
   sftpEditorCommand: '',
 
   tunnelAutoStart: false,

@@ -220,6 +220,9 @@ pub(crate) struct SettingsSection {
     sftp_show_hidden: bool,
     /// SFTP 面板是否显示「本地」文件栏（关闭后只剩远端一栏，纯前端布局开关）
     sftp_show_local_pane: bool,
+    /// SFTP 下载保存目录；留空由前端经 localfs::resolve_download_dir 解析为
+    /// 系统下载目录下的 rhost（如 ~/Downloads/rhost），Rust 侧只负责持久化
+    sftp_download_dir: String,
     /// 外部编辑器命令（空串=自动探测 code/codium/cursor）。仅由前端 invoke 传给
     /// localfs::open_in_editor，Rust 侧只负责持久化，不读它决定行为
     sftp_editor_command: String,
@@ -321,6 +324,7 @@ impl Default for SettingsSection {
             sftp_blacklist: ".DS_Store\nThumbs.db".into(),
             sftp_show_hidden: true,
             sftp_show_local_pane: false,
+            sftp_download_dir: String::new(),
             sftp_editor_command: String::new(),
 
             extra: Map::new(),

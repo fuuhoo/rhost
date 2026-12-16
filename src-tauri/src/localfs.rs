@@ -40,6 +40,79 @@ fn home_dir() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// 下载目录解析结果：path 是实际落盘目录（已展开 ~、已创建），home 供前端把路径显示成 ~ 短形式
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadDirInfo {
+    pub path: String,
+    pub home: String,
+}
+
+/// 解析下载目录（纯函数）：
+/// - 配置为空 → 系统下载目录下的 rhost（由调用方传入 default_dir）
+/// - `~` / `~/x` / `~\x` → 用户主目录 / 其下 x
+/// - 相对路径 → 相对用户主目录
+/// - 绝对路径 → 原样使用
+fn resolve_download_dir_path(
+    configured: Option<&str>,
+    default_dir: &std::path::Path,
+    home: Option<&str>,
+) -> std::path::PathBuf {
+    let raw = configured.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return default_dir.to_path_buf();
+    }
+    if raw == "~" {
+        if let Some(h) = home {
+            return std::path::PathBuf::from(h);
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(h) = home {
+            return std::path::PathBuf::from(h).join(rest);
+        }
+    }
+    let p = std::path::PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else if let Some(h) = home {
+        std::path::PathBuf::from(h).join(p)
+    } else {
+        p
+    }
+}
+
+/// 解析并确保下载目录存在：设置项为空时默认使用系统下载目录下的 rhost
+/// （macOS/Linux 通常为 ~/Downloads/rhost，Windows 为下载文件夹\rhost）。
+#[tauri::command]
+pub async fn resolve_download_dir(
+    app: tauri::AppHandle,
+    configured: Option<String>,
+) -> Result<DownloadDirInfo, String> {
+    crate::slow_span!("resolve_download_dir");
+    use tauri::Manager;
+    let home = home_dir();
+    let default_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .or_else(|| home.as_ref().map(|h| std::path::PathBuf::from(h).join("Downloads")))
+        .ok_or_else(|| "无法确定用户下载目录".to_string())?
+        .join("rhost");
+    let dir = resolve_download_dir_path(configured.as_deref(), &default_dir, home.as_deref());
+    let home_out = home.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建下载目录 {} 失败：{e}", dir.display()))?;
+        Ok(DownloadDirInfo {
+            path: dir.to_string_lossy().into_owned(),
+            home: home_out,
+        })
+    })
+    .await
+    .map_err(|e| format!("下载目录解析任务失败：{e}"))?
+}
+
 fn fmt_mtime(md: &std::fs::Metadata) -> String {
     match md.modified() {
         Ok(t) => {
@@ -1543,5 +1616,42 @@ Exec=geany --new-window
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn download_dir_defaults_tilde_relative_and_absolute() {
+        let home = std::env::temp_dir();
+        let home_s = home.to_string_lossy().into_owned();
+        let default_dir = home.join("Downloads").join("rhost");
+        // 留空走默认下载目录/rhost
+        assert_eq!(
+            resolve_download_dir_path(None, &default_dir, Some(&home_s)),
+            default_dir
+        );
+        assert_eq!(
+            resolve_download_dir_path(Some("   "), &default_dir, Some(&home_s)),
+            default_dir
+        );
+        // ~ 与 ~/sub 展开到主目录
+        assert_eq!(
+            resolve_download_dir_path(Some("~"), &default_dir, Some(&home_s)),
+            home
+        );
+        assert_eq!(
+            resolve_download_dir_path(Some("~/custom/down"), &default_dir, Some(&home_s)),
+            home.join("custom").join("down")
+        );
+        // 相对路径按主目录解析
+        assert_eq!(
+            resolve_download_dir_path(Some("my-downloads"), &default_dir, Some(&home_s)),
+            home.join("my-downloads")
+        );
+        // 绝对路径原样保留
+        let abs = home.join("abs-download");
+        assert_eq!(
+            resolve_download_dir_path(Some(abs.to_str().unwrap()), &default_dir, Some(&home_s)),
+            abs
+        );
+    }
+
 }
 

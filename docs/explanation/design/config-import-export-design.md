@@ -177,7 +177,8 @@
       "sftpIdleTimeoutSec": 300,
       "sftpVerifyHash": false,
       "sftpBlacklist": ".DS_Store\nThumbs.db",
-      "sftpShowHidden": true
+      "sftpShowHidden": true,
+      "sftpDownloadDir": ""
     },
     "keys": [
       {

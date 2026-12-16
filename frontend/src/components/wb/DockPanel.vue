@@ -5,7 +5,7 @@ import { tempDir } from '@tauri-apps/api/path'
 import { open } from '@tauri-apps/plugin-dialog'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import { activeHost, activeSession, activeSftpCwd, closeDock, connected, dockCollapsed, dockHeight, DOCK_DEFAULT_HEIGHT, dockTab, dockVisible, isDesktopSession, searchTick, sessions, sftpLocalRatio, sftpTreeWidth, sftpViewMode } from '../../stores/session'
-import { savedSettings } from '../../stores/settings'
+import { persistSettings, savedSettings } from '../../stores/settings'
 import { toast } from '../../composables/useToast'
 import { confirmDialog, confirmState } from '../../composables/useConfirm'
 import TunnelPane from './TunnelPane.vue'
@@ -73,8 +73,39 @@ const remotePath = ref('/')
 /** 本机主目录（首次 list_local_dir 回填）：仅用于把下载目录显示成 ~ 短形式 */
 const localHome = ref('')
 /** 本机文件栏开关（设置 → SFTP → 显示本机文件栏）。默认关闭：SFTP 只留远端一栏，
- *  上传走文件区拖拽，下载目录由顶栏「下载到」选择；localPath 始终是可改的下载目标 */
+ *  上传走文件区拖拽，下载目录由顶栏「下载到」选择；localPath 始终是可改的下载目标，
+ *  首次进入按设置 sftpDownloadDir 解析，留空默认落到系统下载目录下的 rhost */
 const showLocalPane = computed(() => savedSettings.sftpShowLocalPane)
+
+/** 后端 resolve_download_dir 返回：path 已展开 ~ 并确保目录存在，home 用于显示 ~ 短形式 */
+interface DownloadDirInfo { path: string; home: string }
+let downloadDirSyncSeq = 0
+
+/** 解析下载目录（配置为空 → 系统下载目录/rhost）；失败给出提示并返回 null */
+async function resolveDownloadDir(configured?: string): Promise<DownloadDirInfo | null> {
+  if (!isTauri) return null
+  const raw = (configured !== undefined ? configured : savedSettings.sftpDownloadDir ?? '').trim()
+  try {
+    return await invoke<DownloadDirInfo>('resolve_download_dir', { configured: raw || null })
+  } catch (e) {
+    toast(String(e), 'warn', 2800)
+    return null
+  }
+}
+
+/** 把本地栏/下载落点同步到设置里的下载目录（启动、设置保存/重置后调用） */
+async function syncDownloadDirToSetting() {
+  if (!isTauri) return
+  const seq = ++downloadDirSyncSeq
+  const info = await resolveDownloadDir()
+  if (!info || seq !== downloadDirSyncSeq) return
+  if (info.home) localHome.value = info.home
+  if (normPath(localPath.value) === normPath(info.path)) return
+  await loadLocal(info.path)
+}
+
+// 设置面板保存/恢复默认、导入配置后，下载目录可能变化：重新解析并切换落点
+watch(() => savedSettings.sftpDownloadDir, () => { void syncDownloadDirToSetting() })
 
 /* ---- 行内编辑（新建文件夹/新建文件/重命名统一一个状态，不弹窗） ---- */
 type EditKind = 'mkdir' | 'mkfile' | 'rename'
@@ -1277,8 +1308,8 @@ function selectedEntries(side: 'local' | 'remote'): FsEntry[] {
 const localSel = computed(() => selectedEntries('local'))
 const remoteSel = computed(() => selectedEntries('remote'))
 
-/** 将一个选中条目入队：只铺单个文件。目录在两个方向都由调用方改走整棵递归
- *  （上传 uploadLocalPaths / 下载 downloadRemotePaths），这里只兜住漏网的入口。
+/** 将一个选中条目入队：只铺单个上传文件。目录改走整棵递归（uploadLocalPaths），
+ *  下载由 onDownload 统一处理（含重名自动追加 (1) 后缀）。
  *  返回值供调用方汇总提示：'ok' 已入队 / 'dir' 目录不走这条路 / 'blocked' 命中上传黑名单 */
 function enqueueEntry(dir: 'up' | 'down', e: FsEntry): 'ok' | 'dir' | 'blocked' {
   if (e.type === 'dir') {
@@ -1299,6 +1330,34 @@ function enqueueEntry(dir: 'up' | 'down', e: FsEntry): 'ok' | 'dir' | 'blocked' 
   return 'ok'
 }
 
+/** 下载落点目录已有名字 + 在飞下载任务占用的名字（排队中尚未落盘） */
+async function downloadTakenNames(base: string): Promise<Set<string>> {
+  let taken: Set<string>
+  try {
+    taken = await listNamesAt('local', base)
+  } catch {
+    taken = new Set()
+  }
+  const nb = normPath(base)
+  for (const t of transfers.value) {
+    if (t.dir !== 'down' || !t.localPath) continue
+    if (t.status !== 'pending' && t.status !== 'running' && t.status !== 'paused') continue
+    const np = normPath(t.localPath)
+    if (!np.startsWith(nb + '/')) continue
+    const top = np.slice(nb.length + 1).split('/')[0]
+    if (top) taken.add(top)
+  }
+  return taken
+}
+
+/** 下载重名自动追加 (1)、(2) 后缀：a.txt → a (1).txt，a.tar.gz → a.tar (1).gz；
+ *  无扩展名或点开头文件 → name (1)。返回选定的本地名并登记进 taken */
+function pickDownloadName(taken: Set<string>, name: string) {
+  const localName = taken.has(name) ? freeNameIn(taken, name) : name
+  taken.add(localName)
+  return localName
+}
+
 function onUpload() {
   if (!connected.value) { toast('请先建立 SSH 连接', 'warn'); return }
   const entries = selectedEntries('local')
@@ -1312,36 +1371,66 @@ function onUpload() {
   if (dirs.length) void uploadLocalPaths(dirs)
   localSelected.value = new Set()
 }
-function onDownload() {
+async function onDownload() {
   if (!connected.value) { toast('请先建立 SSH 连接', 'warn'); return }
   const entries = selectedEntries('remote')
   if (!entries.length) { toast('请先在右侧选择文件', 'warn'); return }
-  // 目录走整棵递归下载（与上传对称），单文件走原有直接入队
-  const dirs = entries.filter(e => e.type === 'dir').map(e => joinPath(remotePath.value, e.name))
-  entries.filter(e => e.type !== 'dir').forEach(e => enqueueEntry('down', e))
-  if (dirs.length) void downloadRemotePaths(dirs)
+  const base = localPath.value
+  // 目录与文件共用同一张重名表：下载到已有同名文件/文件夹时自动追加 (1)、(2) 后缀
+  const taken = await downloadTakenNames(base)
+  const dirs = entries.filter(e => e.type === 'dir')
+  const files = entries.filter(e => e.type !== 'dir')
+  for (const e of files) {
+    const localName = pickDownloadName(taken, e.name)
+    startTask('down', localName, e.size, {
+      localPath: joinPath(base, localName),
+      remotePath: joinPath(remotePath.value, e.name),
+    })
+  }
+  // 目录走整棵递归下载（与上传对称）
+  if (dirs.length) {
+    await downloadRemotePaths(
+      dirs.map(e => joinPath(remotePath.value, e.name)),
+      { base, taken },
+    )
+  }
   remoteSelected.value = new Set()
 }
 
-/** 把本机绝对路径显示成 ~ 短形式（顶栏空间有限，全路径放不下） */
+/** 把本机绝对路径显示成 ~ 短形式（顶栏空间有限，全路径放不下）；兼容 Windows 反斜杠 */
 function shortLocal(path: string): string {
-  const home = localHome.value
-  if (!home) return path
-  if (path === home) return '~'
-  return path.startsWith(home + '/') ? '~' + path.slice(home.length) : path
+  const home = normPath(localHome.value)
+  const p = normPath(path)
+  if (!home) return p
+  if (p === home) return '~'
+  return p.startsWith(home + '/') ? '~' + p.slice(home.length) : p
 }
 
-/** 更换下载保存目录：本机栏隐藏时，这是唯一能指定落点的地方。
+/** 更换下载保存目录：本机栏隐藏时，这是唯一能指定落点的地方；同时写回设置持久化。
  *  走系统目录面板而不是手输路径——写错一个字母，文件就静默落到别处。 */
 async function pickDownloadDir() {
   if (!isTauri) { toast('浏览器模式下无法选择本机目录', 'warn'); return }
   try {
     const picked = await open({ directory: true, title: '选择下载保存目录', defaultPath: localPath.value })
     if (typeof picked !== 'string' || !picked) return
-    await loadLocal(picked)
-    if (localPath.value === picked) toast(`下载将保存到 ${shortLocal(picked)}`, 'info', 2200)
+    const info = await resolveDownloadDir(picked)
+    if (!info) return
+    if (info.home) localHome.value = info.home
+    await loadLocal(info.path)
+    savedSettings.sftpDownloadDir = picked
+    persistSettings()
+    toast(`下载将保存到 ${shortLocal(info.path)}`, 'info', 2200)
   } catch (e) {
     toast(String(e), 'warn', 2400)
+  }
+}
+
+/** 本机栏内导航：localPath 就是下载落点，导航到别的目录等同自定义下载目录，写回设置 */
+function navigateLocal(path: string) {
+  void loadLocal(path)
+  if (isTauri && normPath(path) !== normPath(savedSettings.sftpDownloadDir)) {
+    savedSettings.sftpDownloadDir = path
+    persistSettings()
   }
 }
 
@@ -1475,10 +1564,14 @@ interface RemoteWalkResult {
  *  本地在当前目录下复刻同名目录（含空子目录），文件直接落在当前目录。
  *  与 uploadLocalPaths 对称：枚举交给后端，一轮 IPC 拿到整棵清单，
  *  本地先建好骨架再逐文件入队——失败只作废这一项，其余照常排队。 */
-async function downloadRemotePaths(remotePaths: string[]) {
+async function downloadRemotePaths(
+  remotePaths: string[],
+  opts?: { base?: string; taken?: Set<string> },
+) {
   const backendId = activeSession.value?.backendId
   if (!backendId) { toast('请先建立 SSH 连接', 'warn'); return }
-  const base = localPath.value
+  const base = opts?.base ?? localPath.value
+  const taken = opts?.taken ?? await downloadTakenNames(base)
   let enqueued = 0
   let emptyDirs = 0
   let bytes = 0
@@ -1494,7 +1587,10 @@ async function downloadRemotePaths(remotePaths: string[]) {
       failed.push(`${baseNameOf(p)}：${String(e)}`)
       continue
     }
-    const dstRoot = walk.isDir ? joinPath(base, walk.name) : base
+    // 落点已有同名文件夹（含在飞任务预留）时整棵改名为「name (1)」，
+    // 避免新旧内容混在同一目录；根目录新建，下面的文件自然也不会撞名
+    const localName = pickDownloadName(taken, walk.name)
+    const dstRoot = walk.isDir ? joinPath(base, localName) : base
     if (walk.isDir) {
       try {
         await invoke('local_mkdir_all', {
@@ -1508,9 +1604,9 @@ async function downloadRemotePaths(remotePaths: string[]) {
     }
     for (const f of walk.files) {
       plan.push({
-        name: walk.isDir ? `${walk.name}/${f.rel}` : f.rel,
+        name: walk.isDir ? `${localName}/${f.rel}` : localName,
         size: f.size,
-        localPath: joinPath(dstRoot, f.rel),
+        localPath: walk.isDir ? joinPath(dstRoot, f.rel) : joinPath(dstRoot, localName),
         remotePath: f.abs,
       })
       bytes += f.size
@@ -2754,7 +2850,7 @@ function onRowDblClick(side: Side, entry: FsEntry) {
   if (entry.type === 'dir') {
     sel.value = new Set()
     if (side === 'local') {
-      void loadLocal(joinPath(localPath.value, entry.name))
+      navigateLocal(joinPath(localPath.value, entry.name))
     } else {
       const next = joinPath(remotePath.value, entry.name)
       void loadRemote(next)
@@ -2767,7 +2863,7 @@ function onRowDblClick(side: Side, entry: FsEntry) {
 }
 
 function goUp(side: 'local' | 'remote') {
-  if (side === 'local') void loadLocal(parentPath(localPath.value))
+  if (side === 'local') navigateLocal(parentPath(localPath.value))
   else {
     const next = parentPath(remotePath.value)
     void loadRemote(next)
@@ -2775,7 +2871,7 @@ function goUp(side: 'local' | 'remote') {
   }
 }
 function gotoCrumb(side: 'local' | 'remote', path: string) {
-  if (side === 'local') void loadLocal(path)
+  if (side === 'local') navigateLocal(path)
   else {
     void loadRemote(path)
     syncShellCwd(path)
@@ -3350,8 +3446,8 @@ function onSftpShortcut(e: KeyboardEvent) {
 onMounted(() => {
   // 订阅后端应用日志流（replay + 增量；幂等，多订阅者广播）
   subscribeAppLogs()
-  // 首次打开加载本地目录（不传路径 → 后端解析为用户主目录）
-  void loadLocal()
+  // 首次打开解析下载目录：设置留空 → 系统下载目录/rhost（不存在时自动创建）
+  void syncDownloadDirToSetting()
   // 组件重挂时活动会话可能早已在线（watch 不会补发），主动加载一次远端默认目录
   if (activeSession.value?.backendId) resetTree()
   if (activeSession.value?.backendId && !extTerminal.value) void loadRemote()

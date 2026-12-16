@@ -505,6 +505,7 @@ pub fn run() {
             ipc::reset_settings_config,
             fonts::check_fonts,
             localfs::list_local_dir,
+            localfs::resolve_download_dir,
             localfs::mkdir,
             localfs::local_mkdir_all,
             localfs::local_remove,
