@@ -4271,16 +4271,24 @@ const configHint = computed(() => {
   margin: 8px 0;
   padding: 8px 10px;
   background: #0d1219;
-  border: 1px solid var(--border);
+  /* 固定深色底块：文字必须用固定浅色，不能跟随主题 var(--text)，
+     否则浅色主题下变成深字深底几乎看不清 */
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 6px;
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.5;
-  color: var(--text);
+  color: #e6edf3;
   white-space: pre-wrap;
   word-break: break-all;
   max-height: 160px;
   overflow: auto;
+  scrollbar-color: #334155 transparent;
+}
+.auth-cmd::selection,
+.proposal-cmd::selection,
+.exec-preview::selection {
+  background: rgba(96, 165, 250, 0.45);
 }
 .auth-warn {
   margin: -4px 0 8px;
@@ -4386,13 +4394,14 @@ const configHint = computed(() => {
   padding: 7px 9px;
   border-radius: 7px;
   background: #0d1219;
-  border: 1px solid var(--border);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
-  color: var(--text);
+  /* 同 .auth-cmd：深色底块配固定浅色字，浅色主题下也清晰 */
+  color: #e6edf3;
 }
 
 /* 计划提案卡片：步骤编号列表（决策在计划面板完成，此处仅留痕） */
@@ -5302,16 +5311,18 @@ const configHint = computed(() => {
   max-height: 200px;
   overflow: auto;
   background: #0d1319;
-  border: 1px solid var(--border);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 6px;
   padding: 8px 10px;
   font-family: var(--mono);
   font-size: 11px;
   line-height: 1.55;
-  color: var(--text);
+  /* 固定深色底块配固定浅色字，浅色主题下也清晰 */
+  color: #e6edf3;
   white-space: pre-wrap;
   word-break: break-all;
   margin: 10px 0 12px;
+  scrollbar-color: #334155 transparent;
 }
 .exec-foot {
   display: flex;
