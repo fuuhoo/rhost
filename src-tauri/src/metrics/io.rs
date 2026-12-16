@@ -532,30 +532,22 @@ pub(crate) fn io_rate(prev: u64, cur: u64, secs: f64) -> f64 {
     cur.saturating_sub(prev) as f64 / secs
 }
 
-/// cgroup 路径 →（展示名, 类别）。
-/// 容器 scope 形如 `docker-<64hex>.scope`、`cri-containerd-<id>.scope`、
-/// `libpod-<id>.scope`（podman），名称能从 docker 名称缓存里查到就用容器名，
-/// 查不到退 12 位短 ID（与 `docker ps` 的短 ID 一致）。
+/// 从 cgroup 路径提取容器 ID（已转小写）；不是容器路径返回 None。
 ///
-/// cgroup v1（CentOS 7 等）的容器目录是纯 64 位 hex（`/docker/<id>`），没有
-/// `docker-` 前缀也没有 `.scope` 后缀——按「纯 hex 就当容器 id」识别，
-/// 否则会被当成 systemd 单元显示成裸 id 名字。
-fn service_label(path: &str, names: &HashMap<String, String>) -> (String, &'static str) {
+/// 容器 scope 形如 `docker-<64hex>.scope`、`cri-containerd-<id>.scope`、
+/// `libpod-<id>.scope`（podman）；cgroup v1（CentOS 7 等）的容器目录是
+/// 纯 64 位 hex（`/docker/<id>`），没有 `docker-` 前缀也没有 `.scope` 后缀
+/// ——按「纯 hex 就当容器 id」识别，否则会被当成 systemd 单元显示成裸 id。
+fn container_id_from_path(path: &str) -> Option<String> {
     let last = path.rsplit('/').next().unwrap_or(path);
-    if let Some(stem) = last
-        .strip_suffix(".scope")
-        .and_then(|s| {
-            ["docker-", "cri-containerd-", "libpod-", "containerd-"]
-                .iter()
-                .find_map(|p| s.strip_prefix(p))
-        })
-    {
+    if let Some(stem) = last.strip_suffix(".scope").and_then(|s| {
+        ["docker-", "cri-containerd-", "libpod-", "containerd-"]
+            .iter()
+            .find_map(|p| s.strip_prefix(p))
+    }) {
         let id = stem.trim();
         if !id.is_empty() {
-            let name = container_name_for(names, &id.to_ascii_lowercase())
-                .map(str::to_string)
-                .unwrap_or_else(|| id.chars().take(12).collect());
-            return (name, "ctr");
+            return Some(id.to_ascii_lowercase());
         }
     }
     // v1 的容器目录：纯 hex（12~64 位）
@@ -563,12 +555,34 @@ fn service_label(path: &str, names: &HashMap<String, String>) -> (String, &'stat
         && last.len() <= 64
         && last.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        let name = container_name_for(names, &last.to_ascii_lowercase())
+        return Some(last.to_ascii_lowercase());
+    }
+    None
+}
+
+/// cgroup 路径 →（展示名, 类别）。
+/// 容器路径：名称能从 docker 名称缓存里查到就用容器名，查不到退 12 位短 ID
+/// （与 `docker ps` 的短 ID 一致）；其余按 systemd 单元原名显示。
+fn service_label(path: &str, names: &HashMap<String, String>) -> (String, &'static str) {
+    if let Some(id) = container_id_from_path(path) {
+        let name = container_name_for(names, &id)
             .map(str::to_string)
-            .unwrap_or_else(|| last.chars().take(12).collect());
+            .unwrap_or_else(|| id.chars().take(12).collect());
         return (name, "ctr");
     }
+    let last = path.rsplit('/').next().unwrap_or(path);
     (last.to_string(), "svc")
+}
+
+/// 服务列表里是否还有「是容器但名称缓存查不到」的条目。
+///
+/// collector 据此决定要不要单独补查一次容器名：慢链路（4.2 实测）上主采集
+/// 脚本会被超时截断，排在进程段之后的 `@@DOCKERNAMES@@` 段永远传不到，
+/// `docker_names` 一直为空，IO 榜只能退回显示 12 位短 ID。
+pub(crate) fn has_unresolved_containers(raw: &IoRaw, names: &HashMap<String, String>) -> bool {
+    raw.services.iter().any(|s| {
+        container_id_from_path(&s.path).is_some_and(|id| container_name_for(names, &id).is_none())
+    })
 }
 
 /// 用本轮快照与上一轮快照算速率并组 payload。
@@ -997,6 +1011,52 @@ iop:/system.slice/nginx.service 4096 8192
         // podman（libpod-）与 containerd 命名同样归容器
         let (_, kind) = service_label("/system.slice/libpod-1234.scope", &names);
         assert_eq!(kind, "ctr");
+        assert_eq!(
+            container_id_from_path("/system.slice/cri-containerd-AbCd.scope").as_deref(),
+            Some("abcd")
+        );
+    }
+
+    #[test]
+    fn service_label_resolves_v1_docker_dir_and_flags_unresolved() {
+        // CentOS 7 进程级兜底的路径是 /docker/<64位全ID>（没有 docker- 前缀与 .scope）
+        let full = "0323dfeccafe864d4c932470dbfaf4d2aa7354ca55900fcd7bc54afa7a949968";
+        let path = format!("/docker/{full}");
+        let raw = IoRaw {
+            devs: Vec::new(),
+            services: vec![SvcCounters {
+                path: path.clone(),
+                read: 1,
+                write: 2,
+            }],
+            services_supported: true,
+            unsupported_reason: None,
+            services_source: "proc",
+        };
+        // 名称缓存为空：退 12 位短 ID，并判定为「无名容器」→ collector 会补查名称
+        let mut names = HashMap::new();
+        assert!(has_unresolved_containers(&raw, &names));
+        let (name, kind) = service_label(&path, &names);
+        assert_eq!((name.as_str(), kind), ("0323dfeccafe", "ctr"));
+        // 缓存命中（键为 docker ps --no-trunc 的全 ID）：显示容器名
+        names.insert(full.to_string(), "es750".to_string());
+        assert!(!has_unresolved_containers(&raw, &names));
+        let (name, kind) = service_label(&path, &names);
+        assert_eq!((name.as_str(), kind), ("es750", "ctr"));
+
+        // 全是 systemd 服务的主机不需要补查容器名称
+        let only_svc = IoRaw {
+            devs: Vec::new(),
+            services: vec![SvcCounters {
+                path: "/system.slice/nginx.service".into(),
+                read: 1,
+                write: 2,
+            }],
+            services_supported: true,
+            unsupported_reason: None,
+            services_source: "v2",
+        };
+        assert!(!has_unresolved_containers(&only_svc, &HashMap::new()));
     }
 
     #[test]

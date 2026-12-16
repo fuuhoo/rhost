@@ -24,9 +24,10 @@ use crate::metrics::{
     CpuMetricsPayload, CpuSampleState, DISK_SAMPLE_INTERVAL, DiskMetrics, DockerScanScope,
     GpuItemPayload, IO_SAMPLE_INTERVAL, IO_SCRIPT, IoPayload, IoRaw, MemMetrics, MetricsPayload,
     NetCounters, NetMetricsPayload, ProcsPayload, RawMetrics, advance_cpu, build_io_payload,
-    build_procs_payload, byte_rate, container_name_for, metrics_script, parse_io_script_output,
-    parse_metrics_output,
+    build_procs_payload, byte_rate, container_name_for, has_unresolved_containers, metrics_script,
+    parse_io_script_output, parse_metrics_output,
 };
+use super::{DOCKER_NAMES_SECTION, parse_docker_scan};
 use crate::ssh::frame::{FrameType, encode_frame};
 use crate::ssh::session::SshSession;
 
@@ -48,6 +49,11 @@ const ROUND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 光传输就要十几秒；再加上要等主轮让出 exec 通道，10s 不够。IO 是 30s 一次
 /// 的低频采集，多等一会儿换一份完整数据划算（失败只影响 IO 区块）。
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// 容器名称补查的超时：4.2 上 104 个容器的 `docker ps` 输出约 9KB，慢链路
+/// （~1KB/s）传输要近 10s；给 20s 留余量。只影响名称解析，失败仍可显示短 ID。
+const NAMES_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// 容器名称补查的冷却：补查失败（无 docker 权限/命令缺失/超时）时不每轮重试
+const NAMES_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// 连续失败多少轮后进入慢轮询退避
 const FAILURE_BACKOFF_THRESHOLD: u32 = 3;
 /// 退避态轮询间隔：故障主机上降低重试频率，继续重试而非放弃，任一轮成功即恢复
@@ -183,6 +189,27 @@ async fn collect_io(session: &SshSession) -> Result<IoRaw, String> {
         .ok_or_else(|| format!("IO 采集输出不完整（{} 字节，缺 @@IOEND@@）", exec.output.len()))
 }
 
+/// 单独查询容器 ID→名称映射（供 IO 榜与进程榜解析显示名）。
+///
+/// 为什么不等主采集脚本里的 `@@DOCKERNAMES@@` 段：它排在约 200KB 的进程段
+/// 之后，慢链路上主轮超时截断时这一段永远到不了（4.2 实测 docker_names 一直
+/// 为空，IO 榜只能显示 12 位短 ID）。IO 页签采样时发现「是容器但查不到名称」
+/// 就单独跑这一趟轻量查询（只有 `docker ps` 的 ~9KB 输出），成功后缓存复用。
+async fn fetch_docker_names(session: &SshSession) -> Result<HashMap<String, String>, String> {
+    let script = format!("{DOCKER_NAMES_SECTION}echo @@END@@\n");
+    let exec = session
+        .exec_collect(&script, NAMES_FETCH_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !exec.output.contains("@@DOCKERNAMES@@") {
+        return Err(format!(
+            "容器名称查询输出不完整（{} 字节）",
+            exec.output.len()
+        ));
+    }
+    Ok(parse_docker_scan(&exec.output).names)
+}
+
 /// 采集主循环：立即采首帧 → 等待 interval（无追赶突发），串行天然单飞。
 async fn run(
     session: Arc<SshSession>,
@@ -255,6 +282,9 @@ async fn run(
     let mut io_cache: Option<IoPayload> = None;
     // 上一次 IO 采样时刻：None=还没采过（首次订阅立即采一次）
     let mut last_io_at: Option<Instant> = None;
+    // 上一次尝试补查容器名称的时刻：主轮名称段在慢链路常被截断，
+    // IO 采样发现无名容器时单独补查；失败按 NAMES_RETRY_INTERVAL 冷却
+    let mut names_fetch_at: Option<Instant> = None;
 
     // 连续 exec 失败计数：成功即清零；计满 FAILURE_BACKOFF_THRESHOLD 轮降为慢轮询
     let mut consecutive_failures: u32 = 0;
@@ -622,7 +652,27 @@ async fn run(
             if due {
                 match collect_io(&session).await {
                     Ok(cur_io) => {
+                        // 采样时刻取在补查容器名称之前：names 查询耗时不算进
+                        // 两次采样的墙钟差，否则速率会被摊薄
                         let now = Instant::now();
+                        // 容器名称兜底：主轮名称段在慢链路上常被截断，发现无名
+                        // 容器时单独补查一次（成功即缓存，失败按冷却重试）
+                        if has_unresolved_containers(&cur_io, &docker_names)
+                            && names_fetch_at
+                                .map_or(true, |t| t.elapsed() >= NAMES_RETRY_INTERVAL)
+                        {
+                            names_fetch_at = Some(Instant::now());
+                            match fetch_docker_names(&session).await {
+                                Ok(names) if !names.is_empty() => {
+                                    docker_names.extend(names);
+                                    // 名称已是完整快照，主轮不必再带名称段
+                                    docker_names_loaded = true;
+                                    debug!("已补查容器名称，共 {} 个", docker_names.len());
+                                }
+                                Ok(_) => debug!("容器名称查询无结果"),
+                                Err(e) => debug!("补查容器名称失败: {e}"),
+                            }
+                        }
                         let payload_io = build_io_payload(
                             &cur_io,
                             prev_io.as_ref(),

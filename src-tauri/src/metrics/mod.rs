@@ -16,7 +16,8 @@ pub mod collector;
 pub mod io;
 
 pub(crate) use io::{
-    IO_SAMPLE_INTERVAL, IO_SCRIPT, IoPayload, IoRaw, build_io_payload, parse_io_script_output,
+    IO_SAMPLE_INTERVAL, IO_SCRIPT, IoPayload, IoRaw, build_io_payload, has_unresolved_containers,
+    parse_io_script_output,
 };
 
 
