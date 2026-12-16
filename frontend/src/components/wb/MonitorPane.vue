@@ -441,8 +441,12 @@ watch(
   () => [chartTab.value, activeSession.value?.backendId] as const,
   ([tab, id], old) => {
     const oldId = old?.[1]
+    // 新 id 还没就绪（会话重建/切换中）时**不要**把旧 id 的订阅关掉：
+    // 否则会出现「页签还开着、订阅却没了」的窗口，磁盘 IO 面板退回
+    // 「等待采集…」，直到 id 再次变化才恢复。
+    if (!id) return
     if (oldId && oldId !== id) metricsIoOn(oldId, false)
-    if (id) metricsIoOn(id, tab === 'io')
+    metricsIoOn(id, tab === 'io')
   },
   { immediate: true },
 )
@@ -507,7 +511,7 @@ function toggleAutoRefresh() {
 
 /* ---------- 动态指标采集门控（0x06） ----------
  * 仅当「活动会话在线 + 左栏监控展开 + 面板在视口 + 页面可见 + 自动刷新」
- * 全部满足时才让后端采集；任一条件翻转即停，后端 9s 心跳 TTL 兜底。 */
+ * 全部满足时才让后端采集；任一条件翻转即停，后端 30s 心跳 TTL 兜底（超时只休眠，不自杀）。 */
 const rootEl = ref<HTMLElement | null>(null)
 const panelVisible = ref(true)
 const docVisible = ref(typeof document === 'undefined' ? true : document.visibilityState === 'visible')

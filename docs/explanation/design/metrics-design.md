@@ -34,8 +34,8 @@
 |---|---|---|---|
 | 静态 | 系统信息 | 连接时 **1 次** | `/etc/os-release`（PRETTY_NAME）、`uname -srm`、`nproc`、`/proc/cpuinfo`（model name 去重）、`/proc/uptime`、`date +%z %Z`、默认路由 iface/IP（MOTD 已有）、GPU 能力探测 |
 | 动态 | CPU/内存/Swap、GPU、网络、进程 | 2–3s | `/proc/stat`（两次差值）、`/proc/loadavg`、`/proc/meminfo`（MemTotal/**MemAvailable**/SwapTotal/SwapFree）、`/proc/net/dev`（字节差值算速率）、遍历 `/proc/[0-9]*/stat`、`nvidia-smi --query-gpu`（AMD 回退 `rocm-smi`） |
-| 低频 | 磁盘（挂载路径表） | 60s（每 30 轮夹带一次，默认 2s 间隔） | `df -PkT`（GNU/busybox 支持时附文件系统类型列，失败回退 `df -Pk`；POSIX、KB 精确值），仅滤零容量内核伪 fs 与容器注入单文件挂载，tmpfs/devtmpfs/overlay 全保留（全挂载点列表，对齐 FinalShell） |
-| 动态（按需、低频） | 磁盘读写速率（整机 + 按服务） | **约 30s 一次**（每 15 轮夹带一次，默认 2s 间隔），**仅「磁盘」页签可见时** | `/proc/diskstats`（整块盘累计扇区）、cgroup v2 `/sys/fs/cgroup/system.slice/*/io.stat` 与 `user.slice/*/io.stat`（各 systemd 单元与容器 scope 的累计字节），见 §10 |
+| 低频 | 磁盘（挂载路径表） | **墙钟 60s 一次**（首帧立即采） | `df -PkT`（GNU/busybox 支持时附文件系统类型列，失败回退 `df -Pk`；POSIX、KB 精确值），仅滤零容量内核伪 fs 与容器注入单文件挂载，tmpfs/devtmpfs/overlay 全保留（全挂载点列表，对齐 FinalShell） |
+| 动态（按需、低频） | 磁盘读写速率（整机 + 按服务） | **墙钟 30s 一次**（与主采集间隔无关），**仅「磁盘」页签可见时**；**独立一条 exec 通道**（自己的 30s 超时），见 §10 | `/proc/diskstats`（整块盘累计扇区）、cgroup v2 `/sys/fs/cgroup/system.slice/*/io.stat` 与 `user.slice/*/io.stat`（各 systemd 单元与容器 scope 的累计字节），见 §10 |
 
 口径要点：
 
@@ -105,7 +105,7 @@
   │                            ┌─ tokio interval(+jitter)
   │                            │  ① 单飞检查(在飞则跳过本轮)
   │                            │  ② Semaphore 全局取牌
-  │                            │  ③ 开 1 个 exec 通道 ──────► sh 执行打包脚本(≤3s 超时)
+  │                            │  ③ 开 1 个 exec 通道 ──────► sh 执行打包脚本(≤10s 超时)
   │                            │  ④ marker 分段文本解析       cat /proc/* ...
   │                            │  ⑤ 与 prev 快照做差值 ◄────── 输出
   │                            │  ⑥ serde_json → Frame 0x06
@@ -115,7 +115,7 @@
   │  Channel 二进制帧 ◄─────────┘ （背压时 await，watch 已合并中间帧）
   │ shallowRef 整体替换 → 渲染
 侧栏隐藏/断开/autoRefresh 关
-  └ invoke stop_metrics 或心跳超时(9s) → cancel collector，远端 sh 随 channel close 收 SIGHUP 退出
+  └ invoke stop_metrics 或心跳超时(30s，转为休眠等待恢复) → cancel collector，远端 sh 随 channel close 收 SIGHUP 退出
 ```
 
 **明确不采用「远端常驻采样脚本 + sleep 循环」方案**：会在远端留下用户 `ps` 可见的常驻进程、依赖 sh 兼容、断连 kill 清理复杂、安全审计敏感。按需 exec 单次退出，sshd 自动回收（每轮一个 channel 的开销在毫秒级，可测），是低消耗与安全的更优解。
@@ -141,7 +141,8 @@ pub async fn exec_collect(&self, script: &str, timeout: Duration)
 
 ### 4.2 采集脚本：单通道打包 + marker 分段
 
-一轮采集只开 **1 个 exec**。脚本为代码内置常量（`metrics/script.rs`），远端只做 cat/遍历，解析全部在 Rust 侧（可单测、远端 CPU 最小）：
+一轮采集只开 **1 个 exec**（磁盘 IO 除外：它有独立脚本、独立 exec 通道与独立超时，见 §10.4）。
+脚本为代码内置常量（`metrics/script.rs`），远端只做 cat/遍历，解析全部在 Rust 侧（可单测、远端 CPU 最小）：
 
 ```sh
 /bin/sh -c '
@@ -149,16 +150,25 @@ echo @@STAT@@;  head -n1 /proc/stat
 echo @@LOAD@@;  cat /proc/loadavg
 echo @@MEM@@;   cat /proc/meminfo
 echo @@NET@@;   cat /proc/net/dev
-echo @@PROC@@;  for p in /proc/[0-9]*; do read -r a b rest < "$p/stat" 2>/dev/null && echo "$p $b $rest"; done
-echo @@GPU@@;   nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null
 echo @@DISK@@;  df -Pk 2>/dev/null
+echo @@GPU@@;   nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null
+echo @@PROC@@;  for p in /proc/[0-9]*; do read -r a b rest < "$p/stat" 2>/dev/null && echo "$p $b $rest"; done
 echo @@END@@'
 ```
 
+> 段的顺序按「体积从小到大」排：轻量段在前、进程段（千级进程主机约 200KB）在后。
+> 慢链路上 exec 会超时截断，只有前面的轻量段来得及传完——界面上至少 CPU/内存/
+> 磁盘表是有数的。
+
 - POSIX sh + `/proc/[0-9]*` glob，busybox/Alpine 通用；每条命令体外层统一 `/bin/sh -c`，兼容 fish/tcsh 用户 shell（沿用 MOTD 既有做法）。
-- `@@DISK@@` 段按轮次计数夹带（脚本接受参数控制是否跑 df），默认不跑。
+- `@@DISK@@` 段按**墙钟 60s** 夹带（脚本接受参数控制是否跑 df），首帧跑一次。
 - `nvidia-smi` 启动开销 100–300ms 是主要成本：静态阶段探测一次，无 GPU/无命令的主机**后续轮次不带 GPU 段**。
-- 任意一段失败只导致该段本轮缺失，其余照常；各段均有「上一次有效值」缓存，缺失/空结果沿用上次、不把 0 或占位推给界面（整轮 exec 失败则不发帧，前端保留上一帧）；总超时 3s 覆盖慢主机。
+- 任意一段失败只导致该段本轮缺失，其余照常；各段均有「上一次有效值」缓存，缺失/空结果沿用上次、不把 0 或占位推给界面（整轮 exec 失败则不发帧，前端保留上一帧）；**总超时 10s 覆盖慢主机与高延迟链路**——一次 exec 至少要走「开通道 → 下发命令 → 收数据 → 等退出状态」几个来回，每个来回一个 RTT，实测 4.2 这台生产机 RTT 高达 1.5~1.8s，3s 的时限下**每一轮都超时**，界面会整片空白（远端脚本本身只要 0.2~1s，超时几乎全耗在往返上）；
+- **截断输出照常解析**：各段按顺序输出，CPU/负载/内存/网卡排在最前，慢链路上超时
+  往往只是后面的进程段没传完——整轮作废等于什么都不显示。实测 4.2 的链路吞吐会
+  掉到 ~1KB/s（同一时刻服务端 7ms 就把 100KB 造好了，客户端收了 100 秒），
+  这时能显示 CPU/内存/网卡就比什么都看不到强；唯独进程段是「每进程一行」，
+  传一半 = 只看到一半进程，Top 榜会算歪，所以截断时整段丢弃、沿用上一帧的榜；
 - 单引号转义复用 MOTD 的 `body.replace('\'', "'\\''")` 包装。
 
 ### 4.3 MetricsCollector 状态机（每会话一个）
@@ -177,7 +187,7 @@ struct MetricsCollector {
 
 - **单飞**：采集在同一个 loop task 内串行，上一轮未返回不发下一轮；慢轮天然跳过，不积压。
 - **错峰**：start 时 `sleep(random 0–300ms)`，避免大量会话同时重连形成波峰。
-- **超时**：每轮 `tokio::time::timeout(3s)`；超时即弃本轮并主动 `channel.close()`。
+- **超时**：每轮 `tokio::time::timeout(10s)`（含开通道/exec/收数据几个 RTT，见 §4.2）；超时即弃本轮并主动 `channel.close()`。
 - **真实间隔**：速率 = 差值 / 两次采样墙钟差，前端后台 Tab 节流也不影响正确性。
 - **合帧**：结果经 `tokio::sync::watch` 交给 forward task，只在 `changed()` 时发帧；IPC 阻塞期间的中间快照自动丢弃——指标是「最新值语义」，永不需要排队。
 - **回收**：会话 disconnect → `cancel.cancel()` → collector 与所有 wait 立即终止，`prev` 随 drop 释放，无全局泄漏表。
@@ -185,7 +195,9 @@ struct MetricsCollector {
 ### 4.4 三重生命周期保险
 
 1. 显式 `stop_metrics`（侧栏隐藏 / autoRefresh 关 / 断开）；
-2. **心跳续约**：前端每 5s 发 heartbeat，后端 9s 未收到自动停（防 WebView 刷新/崩溃后空转）；
+2. **心跳续约**：前端每 5s 发 heartbeat，后端 30s 未收到则转入**休眠**等待恢复
+   （不再直接停任务：前端心跳定时器可能被主线程任务拖出十几秒空档，
+   一次超时就杀掉采集任务 → 面板永远停在「采集中」；心跳恢复即自动继续采集）；
 3. collector 全部 `select!` 在会话 `CancellationToken` 上，断连必停。
 
 全局兜底闸门：`once_cell` 全局 `Semaphore::new(24)` 限制同时在飞的 exec，配合前端门控（正常只有 1 个活动会话在采），属极端情况下的保险丝。
@@ -255,7 +267,7 @@ Tauri 命令（注册于 `lib.rs` 的 `invoke_handler`，经 SessionManager 按 
 | `stop_metrics(session_id)` | 停止并释放 collector |
 | `metrics_heartbeat(session_id)` | 续约 last_heartbeat |
 | `metrics_procs_full(session_id, on)` | 进程弹窗订阅：打开才随帧推全量进程 |
-| `metrics_io_on(session_id, on)` | 磁盘页签订阅：打开才夹带 `@@IO@@`/`@@IOSVC@@` 段（状态存在会话上，面板折叠重启 collector 后仍生效） |
+| `metrics_io_on(session_id, on)` | 磁盘页签订阅：打开才采集磁盘 IO（独立 exec 通道，墙钟 30s 一次；状态存在会话上，面板折叠重启 collector 后仍生效） |
 
 ## 5. 前端设计
 
@@ -295,7 +307,7 @@ const activeMetrics = computed(() => metricsMap.value.get(activeSessionId.value)
 4. **防 argv 泄密**：进程名只取内核 comm，不读 `/proc/pid/cmdline`（`mysql -pxxx` 一类密钥不会出现在侧栏）。
 5. **渲染安全**：Vue <code v-pre>{{ }}</code> 插值自动转义，远端字符串（发行版名/挂载点/进程名）一律不使用 v-html。
 6. **信息出口**：指标只含系统统计；日志仅记录采集计数与耗时，不打 payload；错误不回显远端原始敏感内容。
-7. **自限反冲**：单飞 + 信号量 + 3s 超时 + 心跳 + CancellationToken 五重边界，慢主机/异常 sshd 不会拖垮 Rhost 或耗尽 fd。
+7. **自限反冲**：单飞 + 信号量 + 10s 超时 + 心跳 + CancellationToken 五重边界，慢主机/异常 sshd 不会拖垮 Rhost 或耗尽 fd。
 
 ## 7. 降级兼容矩阵
 
@@ -307,7 +319,7 @@ const activeMetrics = computed(() => metricsMap.value.get(activeSessionId.value)
 | df 段/GPU 段缺失 | 磁盘保留上一次数据；GPU 区块隐藏 |
 | 首轮无 prev 快照 | CPU/网络速率/进程 CPU 显示 0 或「—」，第二轮起正常 |
 | exec 连续失败 3 轮 | 自动降级 10s 慢轮询并继续重试 |
-| WebView 崩溃/刷新 | 9s 心跳超时，后端自动停止采集 |
+| WebView 崩溃/刷新 | 30s 心跳超时后采集任务休眠（不自杀）；前端回来心跳即自动恢复采集 |
 | cgroup v1 且无 blkio 控制器 | `services_supported=false` + 原因「该主机使用 cgroup v1，未启用 blkio 控制器」；磁盘页签只显示整机速率（v1 有 blkio 时照常可用，见 §10.2.2） |
 | cgroup v2 但无 systemd 层级（容器内 namespace 隔离 / 非 systemd 发行版） | 原因「该主机无 systemd 服务层级（容器或非 systemd 系统）」；只显示整机速率 |
 | cgroup v2 有 systemd 层级但 io 控制器未委派 | 原因「该主机 cgroup 未启用 io 控制器」；只显示整机速率 |
@@ -433,9 +445,11 @@ v1 分支读 `/sys/fs/cgroup/blkio/<service>/blkio.io_service_bytes`，脚本侧
 | 按服务读/写速率 | v2：`system.slice/*/io.stat` 与 `user.slice/*/io.stat` 的 `rbytes`/`wbytes`；v1：`blkio/*/blkio.io_service_bytes`（awk 归一） | 同一 cgroup 多设备按路径累加；速率 = 与上一采集轮的差值 ÷ 真实墙钟差；容器 scope（`docker-`/`cri-containerd-`/`libpod-`）或 v1 的纯 hex 目录，名称优先取 `docker ps` 缓存，查不到退 12 位短 ID，与进程页签的容器徽标一致。`user.slice` 一并扫：用户级 systemd 服务与 rootless podman 的 scope 在这层，只扫 `system.slice` 会漏 |
 | 服务榜 | 后端 | 按合计降序截断到 **12 条**（`TOP_IO_SERVICES`，「长名字 + 大速率」最坏约 1.5KB，守住 4KB 帧红线，单测 `payload_stays_within_frame_budget` 钉住）；合计相同按读降序、再按名称升序，帧间不抖 |
 
-### 10.4 按需订阅（成本边界）
+### 10.4 按需订阅与独立采集（成本边界）
 
-磁盘读写段是**可选段**：`metrics_io_on(session_id, on)` 打开后采集脚本才追加
+磁盘读写是**独立的一条 exec 通道**：`metrics_io_on(session_id, on)` 打开后，
+collector 单独执行 `io::IO_SCRIPT`（自带 `@@IO@@`/`@@IOSVC@@`/`@@IOPROC@@`/`@@IOEND@@`
+标记），**不夹带在主采集脚本里**：
 
 ```sh
 echo @@IO@@;     cat /proc/diskstats
@@ -444,20 +458,42 @@ echo @@IOSVC@@;  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; \
                    for base in /sys/fs/cgroup/system.slice /sys/fs/cgroup/user.slice; do \
                      for f in "$base"/*/io.stat; do [ -r "$f" ] || continue; \
                        d=${f%/io.stat}; echo "io:${d#/sys/fs/cgroup}"; cat "$f"; done; done; \
-                 else echo io:v1; fi
+                 else echo io:v1; \
+                   # v1：blkio 叶子目录清单喂给**一个** awk（不再逐文件 fork），
+                   # 计数全 0 时只输出 io:blkio:zero，转进程级兜底
+                   ... | awk '{ ... }'; fi
+echo @@IOEND@@
 ```
 
+- **为什么独立**：IO 段在服务多/进程多的主机上要 0.5~2s（4.2 实测 1729 进程 +
+  460 个 blkio 文件），夹在主脚本里会把整轮拖过轮超时 → 整帧被丢 → 界面一直
+  停在「采集中」。独立后它有自己的超时（`IO_TIMEOUT = 30s`），失败也只影响 IO
+  区块，不牵连 CPU/内存/网络；
+- **执行时机**：在**主帧发出之后**做，不拖慢主帧节奏；IO 数据晚一两秒到无所谓；
 - 开关存在 `SshSession` 上（不是 collector 句柄上）：左栏折叠会让 collector 重启，
   开关若随任务丢弃，重新展开时页签还在却采不到数据；
-- **低频夹带**（`IO_INTERVAL_ROUNDS = 15` 轮，默认 2s 间隔下约 30s 一次）：
-  `io.stat` 是逐服务读小文件（systemd 主机几十个服务就是几十次 open/read），
-  每轮都采在服务多的主机上是实打实的远端开销；而「谁在读写」变化很慢，
+- **墙钟 30s 一次**（`IO_SAMPLE_INTERVAL`，与主采集间隔无关）：主采集间隔可配
+  1~10s，按「每 N 轮」折算会被放大（间隔 10s 时每 15 轮就是 150s，用户看到的是
+  「一直是采集中」）。`io.stat` 是逐服务读小文件（systemd 主机几十个服务就是几十次
+  open/read），每轮都采在服务多的主机上是实打实的远端开销；而「谁在读写」变化很慢，
   30s 一次足够发现问题。速率按两次采样的**真实墙钟差**换算，低频不影响正确性；
-  非夹带轮沿用上一次结果继续下发，界面不闪空；
-- 未订阅时脚本里连 marker 都没有，采集开销为 0；
+- **首次订阅立即采一次**（不等满 30s）；退订后清零计时，重新订阅同样立即采；
+- 脚本瘦身：blkio 段与进程级兜底段各只 fork **1 个 awk**（文件/pid 清单由 shell
+  喂给 awk，awk 自己 open/read），4.2 上原先 460 + 1729 次 fork ≈ 1.5s，现在
+  两次 awk 读完；blkio 计数全为 0 时只输出 `io:blkio:zero` 标记并跳过几百个空
+  服务行，直接转进程级兜底；
+- **进程级兜底在远端按 cgroup 路径加总**：输出从「每进程一行」（4.2 上 1248 行
+  ≈ 90KB）缩到「每服务一行」（155 行 ≈ 13KB）。慢链路上这个 7 倍差距决定了
+  IO 区块能不能传得完（解析端本来就按路径累加，结果完全一致）；
+- 未订阅时完全不开这条通道，采集开销为 0；
 - `io` 字段在未订阅的帧里整个缺省（`skip_serializing_if`），老前端读不到就当没有，
-  向后兼容；`raw.io` 为 `None` 时 collector 连 `prev` 都不动，重新订阅后的首帧用
-  真实墙钟差换算，不会算出离谱速率。
+  向后兼容；IO 采集失败只保留上一次结果（界面不闪空），且不影响其它区块；
+- 弹窗订阅期间**榜单与全量同时下发**（`services` 12 条 + `all` 全量）：侧栏在
+  弹窗打开期间照样看得见「谁在读写」，不会退化成「当前无服务读写」；全量开关
+  万一卡住（关闭时序问题）也只是多带一份全量，侧栏不受影响；
+- IO 采集结果**单独发一帧**（帧上带 `io_only` 标记）：主帧不等 IO，IO 数据晚
+  一两秒到无所谓；前端据此不推进网络 sparkline（同一个采样点不能记两次）；
+- 独立脚本的输出缺 `@@IOEND@@` = 被超时截断 → 整次采样作废（半截数据算速率是错的）。
 
 ### 10.5 前端
 
@@ -483,7 +519,8 @@ echo @@IOSVC@@;  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo io:v2; \
 
 - 单测：`metrics::io::tests::*`（整盘过滤、真实 6.18 diskstats 列序、真实 cgroup v2
   行、三种降级各自的原因、v1 `Total` 单列格式、blkio 全零转兜底、计数器回退、
-  top-N 截断、容器命名回退、帧体积预算）；
+  top-N 截断、容器命名回退、帧体积预算；独立脚本的 marker 完整性、**每段只 1 个
+  awk**、截断输出作废、分段解析）；
 - 真机 e2e：`src-tauri/tests/io_capture_e2e.rs`，用 `RHOST_E2E_*` 指向任意真实
   主机跑一次采集并断言「有明确结论」（要么支持且能列服务，要么给出降级原因）；
   密码可从系统钥匙串按主机 id 取，复刻应用的真实凭据路径。

@@ -46,16 +46,16 @@ fn test_cfg() -> SessionConfig {
     }
 }
 
-/// 真实跑一次 IO 采集脚本（与 metrics 采集器用的同一段脚本）。
+/// 真实跑一次 IO 采集脚本（与 metrics 采集器用的同一段独立脚本）。
 /// 返回原始输出，交给单测解析。
 async fn collect_io_script() -> String {
     let (session, _frame_rx) = SshSession::connect(test_cfg(), "ioe2e001")
         .await
         .expect("连接失败：检查 RHOST_E2E_* 环境变量");
-    // 采集脚本本体与 metrics/io.rs 的 IO_SCRIPT_SECTION 保持一致
+    // 采集脚本本体与 metrics/io.rs 的 IO_SCRIPT 保持一致
     let script = rhost_lib::test_helpers::io_script_for_test();
     let out = session
-        .exec_collect(&script, Duration::from_secs(8))
+        .exec_collect(&script, Duration::from_secs(15))
         .await
         .expect("执行采集脚本失败");
     out.output
@@ -124,10 +124,15 @@ async fn io_capture_on_real_host() {
         println!("{line}");
     }
 
-    let (supported, services, reason, source) =
-        rhost_lib::test_helpers::parse_io_services_for_test(&raw);
+    // 独立脚本：缺 @@IOEND@@ 说明被截断，半截数据不可用
+    let (supported, services, reason, source, devs) =
+        rhost_lib::test_helpers::parse_io_script_for_test(&raw)
+            .expect("IO 采集输出被截断（缺 @@IOEND@@）");
 
-    println!("supported={supported} source={source} reason={reason:?} services={}", services.len());
+    println!(
+        "supported={supported} source={source} reason={reason:?} services={} devs={devs}",
+        services.len()
+    );
     let nonzero: Vec<_> = services.iter().filter(|s| s.read > 0 || s.write > 0).collect();
     println!("非零服务数={}", nonzero.len());
     for s in nonzero.iter().take(10) {
@@ -160,4 +165,5 @@ async fn io_capture_on_real_host() {
         raw.contains("@@IO@@"),
         "采集输出里没有 @@IO@@ 段：\n{raw}"
     );
+    assert!(devs > 0, "整机设备数为 0：/proc/diskstats 没读到");
 }

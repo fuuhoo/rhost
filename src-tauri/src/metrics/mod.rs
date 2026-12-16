@@ -16,7 +16,7 @@ pub mod collector;
 pub mod io;
 
 pub(crate) use io::{
-    IO_INTERVAL_ROUNDS, IoPayload, IoRaw, build_io_payload, parse_diskstats, parse_io_services,
+    IO_SAMPLE_INTERVAL, IO_SCRIPT, IoPayload, IoRaw, build_io_payload, parse_io_script_output,
 };
 
 
@@ -324,12 +324,17 @@ pub fn build_host_info(raw: &HashMap<String, String>) -> HostInfo {
 
 // ───────────────────────── 动态指标（0x06） ─────────────────────────
 
-/// 每轮都跑的高频段：CPU/负载/内存/Swap/网卡/进程（procfs，开销极低）。
-/// 进程段先输出 CLK_TCK/PAGESIZE 两个换算常量（各占一行，缺失时解析端回退默认值），
+/// 每轮都跑的轻量段：CPU/负载/内存/Swap/网卡（procfs，开销极低）。
+///
+/// **必须排在最前面**：慢链路（实测吞吐会掉到 ~1KB/s）上 exec 会超时截断，
+/// 只有排在前面的轻量段来得及传完——CPU/内存/网卡/负载因此还能显示。
+const METRICS_SCRIPT_BASE: &str = "echo @@STAT@@\nhead -n 1 /proc/stat 2>/dev/null\necho @@LOAD@@\ncat /proc/loadavg 2>/dev/null\necho @@MEM@@\ncat /proc/meminfo 2>/dev/null\necho @@NET@@\ncat /proc/net/dev 2>/dev/null\n";
+/// 进程段：先输出 CLK_TCK/PAGESIZE 两个换算常量（各占一行，缺失时解析端回退默认值），
 /// 再逐行输出每个进程的原始 /proc/pid/stat（CPU 差值需每轮连续快照）。
-/// docker 扫描（cgroup+容器名映射）开销大，独立成按需段：首帧/周期全量、
-/// 其余轮只增量扫新 PID，名称映射单独缓存——否则整轮超 3s 时限会把磁盘段一起拖垮。
-const METRICS_SCRIPT_BASE: &str = "echo @@STAT@@\nhead -n 1 /proc/stat 2>/dev/null\necho @@LOAD@@\ncat /proc/loadavg 2>/dev/null\necho @@MEM@@\ncat /proc/meminfo 2>/dev/null\necho @@NET@@\ncat /proc/net/dev 2>/dev/null\necho @@PROC@@\ngetconf CLK_TCK 2>/dev/null\ngetconf PAGESIZE 2>/dev/null\nfor p in /proc/[0-9]*; do read -r s < \"$p/stat\" 2>/dev/null && echo \"$s\"; done\n";
+///
+/// 体积最大（千级进程主机约 200KB），放在轻量段之后：慢链路上它多半传不完，
+/// 截断时解析端整段丢弃、沿用上一帧的进程榜（半截进程算出来的 Top 榜是歪的）。
+const METRICS_PROC_SECTION: &str = "echo @@PROC@@\ngetconf CLK_TCK 2>/dev/null\ngetconf PAGESIZE 2>/dev/null\nfor p in /proc/[0-9]*; do read -r s < \"$p/stat\" 2>/dev/null && echo \"$s\"; done\n";
 /// docker cgroup 全量扫描段：逐进程提取 cgroup 十六进制容器 ID 并输出
 /// `cgpid:<pid>:<cid>`；一次批量 grep + awk 完成逐进程提取，避免千级进程主机
 /// 逐 PID spawn grep/head 超过整轮 3s 时限（实测 5018ms → 1099ms）。
@@ -339,7 +344,7 @@ const DOCKER_CGROUP_ALL_SECTION: &str = "echo @@DOCKER@@\ngrep -aHoE '[a-f0-9]{1
 /// rootless/snap/自定义目录都覆盖），CLI 缺席时才回退枚举 <data-root>/containers/*/config.v2.json。
 /// 名称变化缓慢，collector 只在首次/出现未知容器时查询并跨轮缓存。
 const DOCKER_NAMES_SECTION: &str = "echo @@DOCKERNAMES@@\nif command -v docker >/dev/null 2>&1; then docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null | while read -r cid nm; do [ -n \"$cid\" ] && [ -n \"$nm\" ] && echo \"docker:$cid:$nm\"; done; else dr=''; if [ -f /etc/docker/daemon.json ]; then dr=$(sed -n 's/.*\"data-root\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' /etc/docker/daemon.json | head -1); fi\nfor root in \"$dr\" /var/lib/docker /home/docker \"$HOME/.local/share/docker\"; do [ -n \"$root\" ] && [ -d \"$root/containers\" ] || continue; for f in \"$root\"/containers/*/config.v2.json; do [ -f \"$f\" ] || continue; cid=${f##*/containers/}; cid=${cid%%/*}; name=$(grep -o '\"Name\":\"[^\"]*\"' \"$f\" 2>/dev/null | head -1 | cut -d'\"' -f4); [ -n \"$name\" ] && echo \"docker:$cid:${name#/}\"; done; done; fi\n";
-/// 磁盘低频段：每 [`DISK_INTERVAL_ROUNDS`] 轮夹带一次（df 需枚举挂载点，开销略高）。
+/// 磁盘低频段：每 [`DISK_SAMPLE_INTERVAL`]（墙钟 60s）夹带一次（df 需枚举挂载点，开销略高）。
 /// 60s 量级足够——容量变化慢，且非夹带轮沿用缓存，界面不会空窗。
 /// df 段脚本：优先 `df -PkT`（GNU/busybox 支持额外输出文件系统类型列，
 /// FinalShell 磁盘表同款信息）；macOS/BSD 的 df 无 -T 会整体失败，
@@ -377,16 +382,21 @@ fn docker_cgroup_pids_section(pids: &[u32]) -> String {
 }
 
 /// 构造单轮采集脚本：一次 exec 取回全部数据，marker 行分段。
-/// `with_disk` 时夹带 `df -Pk` 段；`with_io` 时夹带磁盘读写速率段
-/// （整机 `/proc/diskstats` + 各服务 cgroup `io.stat`，见
-/// [`io::IO_SCRIPT_SECTION`]）；`docker` 指定 cgroup 扫描范围
+/// `with_disk` 时夹带 `df -Pk` 段；`docker` 指定 cgroup 扫描范围
 /// （行协议见 DOCKER_MAP_PREFIX/CGPID_PREFIX）；`with_docker_names` 时夹带
 /// 容器名查询段（需同时带 `@@DOCKER@@` 标记，故 scope 不能为 Off）；
 /// `with_gpu` 时夹带 nvidia-smi 段。
+///
+/// 段的顺序按「体积从小到大」排：轻量段（CPU/负载/内存/网卡、df、GPU）在前，
+/// 进程段（千级进程主机约 200KB）在后。慢链路上 exec 会超时截断，只有前面的
+/// 轻量段来得及传完——界面上至少 CPU/内存/磁盘表是有数的。
+///
+/// **磁盘 IO 段不在这里**：IO 采集有独立的脚本与独立的超时（见
+/// [`io::IO_SCRIPT`]），在服务多/进程多的主机上要 0.5~2s，夹带进来会把
+/// 整轮拖过轮超时、整帧被丢。IO 由 collector 单独开一条 exec 通道跑。
 /// 由 `/bin/sh -c` 执行，busybox 兼容。
 pub(crate) fn metrics_script(
     with_disk: bool,
-    with_io: bool,
     with_gpu: bool,
     docker: DockerScanScope<'_>,
     with_docker_names: bool,
@@ -395,9 +405,11 @@ pub(crate) fn metrics_script(
     if with_disk {
         s.push_str(DISK_SCRIPT_SECTION);
     }
-    if with_io {
-        s.push_str(io::IO_SCRIPT_SECTION);
+    if with_gpu {
+        s.push_str(GPU_SCRIPT_SECTION);
     }
+    // 进程段放在轻量段之后：体积最大，慢链路上要靠前面的段先到
+    s.push_str(METRICS_PROC_SECTION);
     match docker {
         DockerScanScope::Off => {}
         DockerScanScope::NamesOnly => s.push_str("echo @@DOCKER@@\n"),
@@ -411,9 +423,6 @@ pub(crate) fn metrics_script(
     }
     if with_docker_names && docker != DockerScanScope::Off {
         s.push_str(DOCKER_NAMES_SECTION);
-    }
-    if with_gpu {
-        s.push_str(GPU_SCRIPT_SECTION);
     }
     s.push_str("echo @@END@@");
     s
@@ -670,9 +679,13 @@ pub(crate) fn byte_rate(prev: u64, cur: u64, dt: Duration) -> f64 {
     cur.saturating_sub(prev) as f64 / secs
 }
 
-/// 磁盘（挂载路径表）低频夹带轮次：默认 2s 间隔下约每 60s 一次。
-/// 首帧（第 0 轮）无条件采一次，面板打开即有磁盘数据。
-pub(crate) const DISK_INTERVAL_ROUNDS: u32 = 30;
+/// 磁盘（挂载路径表）低频采集：**墙钟 60s 一次**。
+///
+/// 为什么按时间而不是按轮次：主采集间隔是用户可配的 1~10s，按「每 N 轮」折算
+/// 会被放大——间隔 10s 时每 30 轮就是 300s（5 分钟）才采一次 df，界面长时间
+/// 停在「等待采集…」。改成墙钟后，间隔再大也稳定在 60s。
+/// 首帧无条件采一次，面板打开即有磁盘数据。
+pub(crate) const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 单个挂载点磁盘用量（字节），取自 `df -PkT`/`df -Pk` 行；百分比由后端按 used/total 算好。
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1042,9 +1055,8 @@ pub(crate) struct RawMetrics {
     /// GPU 段仅支持的主机夹带；None=本轮未带段，Some(vec![])=带段但无卡/命令失败，
     /// Some(非空)=正常卡列表。collector 据 Some(空) 永久关闭后续 GPU 段
     pub gpus: Option<Vec<GpuItemPayload>>,
-    /// 磁盘读写速率段仅「磁盘 IO 页签可见」的轮次夹带；None=本轮未采（collector
-    /// 不推 io 字段），Some=本轮快照（可能与上一轮做差值）
-    pub io: Option<IoRaw>,
+    // 磁盘读写速率**不在主采集脚本里**：IO 有独立脚本、独立 exec 通道与独立
+    // 超时（见 [`io::IO_SCRIPT`]），由 collector 单独采集后单独下发。
 }
 
 /// 解析 [`metrics_script`] 的输出：扫描 marker 行确定分段，再分别解析。
@@ -1064,9 +1076,6 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
     let mut docker_names_present = false;
     let mut gpu_lines = String::new();
     let mut gpu_present = false;
-    let mut io_dev_lines = String::new();
-    let mut io_svc_lines = String::new();
-    let mut io_present = false;
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1092,13 +1101,6 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
                 section = "gpu";
                 gpu_present = true;
             }
-            // 磁盘读写速率段：@@IO@@ 整机 diskstats，@@IOSVC@@ 各服务 cgroup io.stat。
-            // 两段都由 io 订阅开关控制，未订阅的轮次根本没有 marker（不是空段）
-            "@@IO@@" => {
-                section = "io";
-                io_present = true;
-            }
-            "@@IOSVC@@" => section = "iosvc",
             "@@END@@" => section = "",
             _ if section == "stat" && cpu.is_none() => {
                 if let Some(t) = CpuTimes::parse(trimmed) {
@@ -1134,14 +1136,6 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
                 gpu_lines.push_str(line);
                 gpu_lines.push('\n');
             }
-            _ if section == "io" => {
-                io_dev_lines.push_str(line);
-                io_dev_lines.push('\n');
-            }
-            _ if section == "iosvc" => {
-                io_svc_lines.push_str(line);
-                io_svc_lines.push('\n');
-            }
             _ => {}
         }
     }
@@ -1173,21 +1167,7 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
     } else {
         None
     };
-    // IO 段：marker 存在即本轮采过（哪怕读不到任何设备），交由 collector 做跨轮差值与
-    // 沿缓存；未订阅的轮次为 None，collector 据此不推 io 字段
-    let io = if io_present {
-        let (services_supported, services, unsupported_reason, services_source) =
-            parse_io_services(&io_svc_lines);
-        Some(IoRaw {
-            devs: parse_diskstats(&io_dev_lines),
-            services,
-            services_supported,
-            unsupported_reason,
-            services_source,
-        })
-    } else {
-        None
-    };
+    // IO 段不在主采集脚本里：IO 有独立脚本与独立解析（io::parse_io_script_output）
 
     RawMetrics {
         cpu,
@@ -1199,7 +1179,6 @@ pub(crate) fn parse_metrics_output(text: &str, iface: Option<&str>) -> RawMetric
         procs,
         docker,
         gpus,
-        io,
     }
 }
 
@@ -1226,6 +1205,11 @@ pub(crate) struct MetricsPayload {
     /// 老前端读不到就当没有，向后兼容
     #[serde(skip_serializing_if = "Option::is_none")]
     pub io: Option<IoPayload>,
+    /// 本帧是否**只**更新 IO 区块（其余字段沿用上一次有效值）。
+    /// 磁盘 IO 走独立 exec 通道，采集完单独发一帧；前端据此不推进网络
+    /// sparkline——否则同一个采样点会被记两次。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub io_only: bool,
 }
 
 /// 进程区动态值：全量进程数 + CPU 占用 Top [`TOP_PROCS`]
@@ -1889,26 +1873,14 @@ mod metrics_dynamic_tests {
         assert!(empty.disks.is_none());
 
         // 脚本构造：默认不带 df/GPU/docker；各段在 END 前
-        let base = metrics_script(
-            false,
-            false,
-            false,
-            DockerScanScope::Off,
-            false,
-        );
+        let base = metrics_script(false, false, DockerScanScope::Off, false);
         assert!(base.contains("@@NET@@"));
         assert!(!base.contains("@@DISK@@"));
         assert!(!base.contains("@@GPU@@"));
         assert!(base.contains("@@PROC@@"));
         assert!(!base.contains("@@DOCKER@@"));
         assert!(!base.contains("cgpid:"));
-        let with_script = metrics_script(
-            true,
-            false,
-            true,
-            DockerScanScope::All,
-            true,
-        );
+        let with_script = metrics_script(true, true, DockerScanScope::All, true);
         let disk_pos = with_script.find("@@DISK@@").expect("disk marker");
         let gpu_pos = with_script.find("@@GPU@@").expect("gpu marker");
         let end_pos = with_script.find("@@END@@").expect("end marker");
@@ -1918,56 +1890,28 @@ mod metrics_dynamic_tests {
         assert!(with_script.contains("@@DOCKERNAMES@@"));
         assert!(with_script.contains("docker ps"));
         // 只开 GPU 不带磁盘/docker
-        let gpu_only = metrics_script(
-            false,
-            false,
-            true,
-            DockerScanScope::Off,
-            false,
-        );
+        let gpu_only = metrics_script(false, true, DockerScanScope::Off, false);
         assert!(gpu_only.contains("@@GPU@@"));
         assert!(!gpu_only.contains("@@DISK@@"));
         assert!(!gpu_only.contains("@@DOCKER@@"));
     }
 
     #[test]
-    fn io_section_presence_and_script_builder() {
-        // 未订阅：默认脚本里没有磁盘 IO 两段，零开销
-        let off = metrics_script(false, false, false, DockerScanScope::Off, false);
-        assert!(!off.contains("@@IO@@"));
-        assert!(!off.contains("@@IOSVC@@"));
-
-        // 订阅：整机 diskstats + system.slice 下的 io.stat 枚举，且在 @@END@@ 之前
-        let on = metrics_script(false, true, false, DockerScanScope::Off, false);
-        let dev_pos = on.find("@@IO@@").expect("io marker");
-        let svc_pos = on.find("@@IOSVC@@").expect("iosvc marker");
-        let end_pos = on.find("@@END@@").expect("end marker");
-        assert!(dev_pos < svc_pos);
-        assert!(svc_pos < end_pos);
-        assert!(on.contains("/proc/diskstats"));
-        // 脚本用 base 循环扫 system.slice 与 user.slice 两层级
-        assert!(on.contains("/sys/fs/cgroup/system.slice"));
-        assert!(on.contains("/sys/fs/cgroup/user.slice"));
-        assert!(on.contains("io.stat"));
-        // 段内用 io:v2 / io:v1 标记 cgroup 版本，io:units:yes|no 标记有无 systemd 层级
-        assert!(on.contains("io:v2"));
-        assert!(on.contains("io:v1"));
-        assert!(on.contains("io:units:"));
-        // 版本判定必须看 cgroup.controllers（v2 标志），不能看 system.slice 目录是否存在
-        assert!(on.contains("cgroup.controllers"));
+    fn main_script_never_contains_io_section() {
+        // 磁盘 IO 已拆成独立脚本（独立 exec + 独立超时）：主采集脚本里
+        // 绝不能再出现 IO 段，否则又会被 3s 轮超时拖垮
+        let s = metrics_script(true, true, DockerScanScope::All, true);
+        assert!(!s.contains("@@IO@@"));
+        assert!(!s.contains("@@IOSVC@@"));
+        assert!(!s.contains("/proc/diskstats"));
+        assert!(!s.contains("io.stat"));
     }
 
     #[test]
     fn docker_incremental_script_scans_only_given_pids() {
         // 增量轮只 grep 指定 PID 的 cgroup，绝不出现 /proc/[0-9]* 全量通配
         let pids = [123u32, 456];
-        let s = metrics_script(
-            false,
-            false,
-            false,
-            DockerScanScope::Pids(&pids),
-            false,
-        );
+        let s = metrics_script(false, false, DockerScanScope::Pids(&pids), false);
         assert!(s.contains("@@DOCKER@@"));
         assert!(s.contains("/proc/123/cgroup"));
         assert!(s.contains("/proc/456/cgroup"));
@@ -1975,19 +1919,13 @@ mod metrics_dynamic_tests {
         assert!(!s.contains("/proc/[0-9]*/cgroup"));
         assert!(!s.contains("@@DOCKERNAMES@@"));
         // 名称查询只在明确要求且非 Off 时出现
-        let names = metrics_script(
-            false,
-            false,
-            false,
-            DockerScanScope::NamesOnly,
-            true,
-        );
+        let names = metrics_script(false, false, DockerScanScope::NamesOnly, true);
         assert!(names.contains("@@DOCKER@@"));
         assert!(names.contains("@@DOCKERNAMES@@"));
         assert!(!names.contains("cgpid:"));
         assert!(!names.contains("/proc/[0-9]*/cgroup"));
         // Off + 名称要求：名称段必须被忽略（没有 @@DOCKER@@ 标记会丢行）
-        let off = metrics_script(false, false, false, DockerScanScope::Off, true);
+        let off = metrics_script(false, false, DockerScanScope::Off, true);
         assert!(!off.contains("@@DOCKERNAMES@@"));
     }
 

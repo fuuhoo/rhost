@@ -591,6 +591,9 @@ export interface MetricsData {
   gpus: GpuMetricsData[]
   /** 磁盘读写速率；仅在磁盘 IO 页签订阅期间存在，退订后字段消失 */
   io?: IoMetricsData
+  /** 本帧是否只更新 IO 区块（磁盘 IO 走独立采集通道，单独发一帧）。
+   *  true 时前端不推进网络 sparkline——否则同一个采样点会被记两次。 */
+  io_only?: boolean
 }
 
 /** 每会话最新一帧动态指标。shallowRef：每帧整体替换 value 字段，
@@ -792,7 +795,8 @@ function handleFrame(id: string, frame: Uint8Array) {
       metricsMap.value.set(id, m)
       triggerRef(metricsMap)
       // 同步推进该会话的网络速率 sparkline（bytes/s；旧后端无 net 字段时跳过）
-      if (m.net) {
+      // io_only 帧只更新磁盘 IO 区块，不推进 sparkline（同一采样点不能记两次）
+      if (m.net && !m.io_only) {
         let hist = netHistMap.value.get(id)
         if (!hist) {
           hist = {
@@ -2156,7 +2160,7 @@ export interface GpuMetricsData {
 
 /* ---- 左栏动态指标采集（0x06）：可见性门控启停 + 心跳续约 ---- */
 
-/** 心跳间隔；后端 9s TTL，5s 续约留足余量 */
+/** 心跳间隔；后端 30s TTL（超时只休眠不自杀，前端回来即自动恢复），5s 续约留足余量 */
 export const METRICS_HEARTBEAT_MS = 5000
 
 /** 当前主机指标采集间隔（毫秒）：读全局设置，夹取 1~10s，与后端 clamp 保持一致 */

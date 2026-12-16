@@ -4,7 +4,8 @@
 //! 生命周期：
 //! - [`spawn`] 在会话 cancel 下派生 child token，返回 [`CollectorHandle`]；
 //! - 前端每 5s 调 `metrics_heartbeat` 续约，超过 [`HEARTBEAT_TTL`] 未续约
-//!   （监控面板隐藏/页面关闭/崩溃）采集任务自行退出；
+//!   （监控面板隐藏/页面关闭/崩溃）采集任务转入**休眠**等待恢复——不再自杀，
+//!   前端回来心跳即自动继续采集；
 //! - 会话 `shutdown()` 取消根 token，子任务同步取消，无任务泄漏。
 
 use std::collections::{HashMap, HashSet};
@@ -20,16 +21,33 @@ use tokio_util::sync::CancellationToken;
 use crate::applog;
 use crate::applog::events as ev;
 use crate::metrics::{
-    CpuMetricsPayload, CpuSampleState, DISK_INTERVAL_ROUNDS, DiskMetrics, DockerScanScope,
-    GpuItemPayload, IO_INTERVAL_ROUNDS, IoPayload, IoRaw, MemMetrics, MetricsPayload, NetCounters,
-    NetMetricsPayload, ProcsPayload, RawMetrics, advance_cpu, build_io_payload, build_procs_payload,
-    byte_rate, container_name_for, metrics_script, parse_metrics_output,
+    CpuMetricsPayload, CpuSampleState, DISK_SAMPLE_INTERVAL, DiskMetrics, DockerScanScope,
+    GpuItemPayload, IO_SAMPLE_INTERVAL, IO_SCRIPT, IoPayload, IoRaw, MemMetrics, MetricsPayload,
+    NetCounters, NetMetricsPayload, ProcsPayload, RawMetrics, advance_cpu, build_io_payload,
+    build_procs_payload, byte_rate, container_name_for, metrics_script, parse_io_script_output,
+    parse_metrics_output,
 };
 use crate::ssh::frame::{FrameType, encode_frame};
 use crate::ssh::session::SshSession;
 
-/// 单轮采集（含建 exec 通道）超时；与间隔默认值一致，慢主机不堆积
-const ROUND_TIMEOUT: Duration = Duration::from_secs(3);
+/// 单轮采集（含建 exec 通道）超时。
+///
+/// 为什么是 10s 而不是 3s：一次 exec 至少要走「开通道 → 下发命令 → 收数据 +
+/// 等 EOF/退出状态」几个来回，**每个来回一个 RTT**。实测 4.2 这台生产机的
+/// RTT 高达 1.5~1.8s，3 个来回就 ~5s —— 3s 的时限下**每一轮都超时**，
+/// 结果是 CPU/内存/网络/磁盘全是空（界面看着像「没采到」）。
+/// 远端脚本本身只要 0.2~1s，超时几乎全耗在往返上，放宽时限才是对的。
+const ROUND_TIMEOUT: Duration = Duration::from_secs(10);
+/// 磁盘 IO 采集的超时（**独立**于主轮超时）。
+///
+/// IO 脚本在服务多/进程多的主机上要 0.5~2s（4.2 实测 1729 进程 + 460 个
+/// blkio 文件），给它独立通道 + 独立超时：超时只影响 IO 区块，绝不牵连
+/// CPU/内存/网络。
+///
+/// 为什么是 30s：慢链路上（实测吞吐会掉到 ~1KB/s）IO 段聚合后仍有 ~13KB，
+/// 光传输就要十几秒；再加上要等主轮让出 exec 通道，10s 不够。IO 是 30s 一次
+/// 的低频采集，多等一会儿换一份完整数据划算（失败只影响 IO 区块）。
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// 连续失败多少轮后进入慢轮询退避
 const FAILURE_BACKOFF_THRESHOLD: u32 = 3;
 /// 退避态轮询间隔：故障主机上降低重试频率，继续重试而非放弃，任一轮成功即恢复
@@ -53,8 +71,14 @@ pub(crate) fn round_delay(interval: Duration, consecutive_failures: u32) -> Dura
         interval
     }
 }
-/// 心跳续约 TTL：前端 5s 一次心跳，9s 无心跳判定无人消费，自动停止
-pub(crate) const HEARTBEAT_TTL: Duration = Duration::from_secs(9);
+/// 心跳续约 TTL：前端 5s 一次心跳，30s 无心跳判定「暂时无人消费」。
+///
+/// 为什么放宽到 30s：前端的心跳定时器跑在主线程上，可能被其它任务拖住
+/// （实测出现过 ~17s 空档）。原来的 9s TTL 会在这种空档里把采集任务直接
+/// 杀掉 → 面板一直停在「采集中」且再也不会恢复。30s 给了足够的余量。
+pub(crate) const HEARTBEAT_TTL: Duration = Duration::from_secs(30);
+/// 心跳丢失后的休眠轮询间隔：等前端回来自动恢复采集
+const HEARTBEAT_RESUME_POLL: Duration = Duration::from_secs(5);
 
 /// 采集任务句柄：由 SshSession 持有，用于续约/停止
 pub(crate) struct CollectorHandle {
@@ -144,6 +168,21 @@ pub(crate) fn spawn(
     }
 }
 
+/// 采集一轮磁盘 IO：**独立一条 exec 通道**（独立脚本 + 独立超时）。
+///
+/// 与主采集分开的原因：IO 段在服务多/进程多的主机上要 0.5~2s，夹在主脚本里
+/// 会把整轮拖过轮超时 → 整帧被丢 → 界面一直停在「采集中」。独立后失败也只
+/// 影响 IO 区块，不牵连 CPU/内存/网络。
+async fn collect_io(session: &SshSession) -> Result<IoRaw, String> {
+    let exec = session
+        .exec_collect(IO_SCRIPT, IO_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?;
+    // 缺 @@IOEND@@ = 脚本没跑完（被超时截断），半截输出算速率是错的
+    parse_io_script_output(&exec.output)
+        .ok_or_else(|| format!("IO 采集输出不完整（{} 字节，缺 @@IOEND@@）", exec.output.len()))
+}
+
 /// 采集主循环：立即采首帧 → 等待 interval（无追赶突发），串行天然单飞。
 async fn run(
     session: Arc<SshSession>,
@@ -182,10 +221,13 @@ async fn run(
     let mut prev_net: Option<(Instant, NetCounters)> = None;
     // 可切换网卡名缓存：本轮缺 netdev 段时沿用上一次，前端下拉不闪空
     let mut ifaces_cache: Vec<String> = Vec::new();
-    // 磁盘低频夹带：第 0 轮（首帧）立即采，之后每 DISK_INTERVAL_ROUNDS 轮一次；
-    // 非夹带轮/df 失败沿用上一次缓存，UI 不闪空
-    let mut tick: u32 = 0;
+    // 磁盘低频采集：墙钟 60s 一次（首次立即采）；按轮次折算会被主间隔放大
+    // （间隔 10s 时 30 轮就是 5 分钟），界面会长时间停在「等待采集…」
+    let mut last_disk_at: Option<Instant> = None;
     let mut disks_cache: Vec<DiskMetrics> = Vec::new();
+    // 轮次计数：docker cgroup 全量扫描与容器名兜底刷新按轮次走（与间隔无关的
+    // 「兜底」性质，间隔放大无妨）
+    let mut tick: u32 = 0;
     // 进程 CPU 差值需 per-pid (采样时刻, 累计节拍) 表；每轮以本轮存活进程重建，
     // 退出的进程自然淘汰，无泄漏
     let mut prev_procs: HashMap<u32, (Instant, u64)> = HashMap::new();
@@ -207,10 +249,12 @@ async fn run(
     let mut gpu_supported: Option<bool> = None;
     let mut gpus_cache: Vec<GpuItemPayload> = Vec::new();
     // 磁盘读写速率：上一轮累计值（做差算速率）与最近一帧结果（本轮未采时沿用）。
-    // 段只在磁盘 IO 页签可见时夹带，未订阅的轮次 prev_io 保持不动：重新订阅后的
-    // 首帧差值跨度偏大，仍按真实墙钟差换算，不会算出离谱速率
+    // IO 走独立 exec 通道（见下方 IO 采集块），采样间隔按**墙钟 30s** 计，
+    // 与主采集间隔无关。
     let mut prev_io: Option<(Instant, IoRaw)> = None;
     let mut io_cache: Option<IoPayload> = None;
+    // 上一次 IO 采样时刻：None=还没采过（首次订阅立即采一次）
+    let mut last_io_at: Option<Instant> = None;
 
     // 连续 exec 失败计数：成功即清零；计满 FAILURE_BACKOFF_THRESHOLD 轮降为慢轮询
     let mut consecutive_failures: u32 = 0;
@@ -220,32 +264,47 @@ async fn run(
     let mut seq: u64 = 0;
 
     loop {
-        // 心跳 TTL 检查：无人消费则静默退出（不取消会话本身）
+        // 心跳 TTL 检查：无人消费时**不自杀**——进入休眠等前端回来。
+        //
+        // 为什么不再直接退出：前端心跳定时器跑在主线程，可能被别的任务拖住
+        // （实测出现过 ~17s 空档）。原来 9s TTL 一次超时就 `return` 把整个
+        // 采集任务杀掉，用户看到的是「面板一直采集中、什么数据都没有」，
+        // 而且不会自己恢复。改成休眠后：前端恢复心跳 → 自动继续采集。
+        // 会话 shutdown 仍会立刻唤醒（cancel 分支），不会拖住会话关闭。
         if last_heartbeat.lock().unwrap().elapsed() > HEARTBEAT_TTL {
-            debug!("指标采集心跳超时，自动停止");
             applog::emit(
                 log::Level::Debug,
                 "metrics",
-                ev::METRICS_COLLECT_STOP,
+                ev::METRICS_COLLECT_DEGRADED,
                 Some(session.sid()),
-                "指标采集停止",
-                Some(serde_json::json!({ "reason": "heartbeat_timeout" })),
+                "指标采集心跳超时，进入休眠等待恢复",
+                Some(serde_json::json!({
+                    "component": "heartbeat",
+                    "reason": "heartbeat_timeout",
+                })),
             );
-            return;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = sleep(HEARTBEAT_RESUME_POLL) => {
+                        if last_heartbeat.lock().unwrap().elapsed() <= HEARTBEAT_TTL {
+                            break;
+                        }
+                    }
+                }
+            }
+            debug!("指标采集心跳恢复，继续采集");
+            continue;
         }
 
         // 采样时刻取 exec 之前：远端 /proc 读数近似此刻，相邻轮次差值即真实墙钟间隔
         let sampled_at = Instant::now();
         let round = tick;
-        let with_disk = round.is_multiple_of(DISK_INTERVAL_ROUNDS);
         tick = tick.wrapping_add(1);
+        // 磁盘段：墙钟 60s 一次（首次立即采）；不按轮次折算
+        let with_disk = last_disk_at.map_or(true, |t| t.elapsed() >= DISK_SAMPLE_INTERVAL);
         // 未判定无卡前轮轮带段（首轮探测 + 已确认有卡后的常态采集）
         let with_gpu = gpu_supported != Some(false);
-        // 磁盘读写速率段：磁盘 IO 页签可见才夹带（开关在会话上，面板折叠重启
-        // collector 后仍按上次订阅状态继续采）。**低频夹带**（IO_INTERVAL_ROUNDS
-        // 轮一次，约 60s）：逐服务读 io.stat 在服务多的主机上是实打实的远端开销，
-        // 而「谁在读写」变化很慢；速率按真实墙钟差换算，低频不影响正确性
-        let with_io = session.io_on() && round.is_multiple_of(IO_INTERVAL_ROUNDS);
         // docker 归属：首帧/周期全量，其余轮只扫上一轮之后新出现的 PID；
         // 名称映射仅在首次、未知容器、周期兜底时查询（docker ps 不随每轮走）。
         let full_docker = round.is_multiple_of(DOCKER_FULL_SCAN_ROUNDS);
@@ -273,30 +332,37 @@ async fn run(
             }
             DockerScanScope::Pids(_) => !docker_names_loaded || docker_names_refresh,
         };
-        // 超时返回的是半截输出：缺 @@END@@ 说明脚本没跑完，本帧指标与进程快照都不可信；
-        // 通道提前关闭时还会出现“成功但缺段”的输出。两类坏帧都按失败轮处理
-        // （不发帧、沿用上一帧），绝不把 0%/N/A 的坏帧推给界面。
+        // 超时返回的是半截输出：**照样解析**。
+        //
+        // 为什么不用「缺 @@END@@ 就整轮作废」：各段是按顺序输出的，CPU/负载/内存/
+        // 网卡在最前面，慢链路（或远端繁忙）上超时往往只是后面的进程段没传完，
+        // 前面的段早已经到了——整轮作废等于什么都不显示（实测 4.2 链路只有
+        // ~1KB/s，100KB 的输出必然传不完，界面就一直是空的）。
+        // 缺段的部分由 collector 的「上一次有效值」缓存兜底，不会推 0%/N/A。
         let round_result: Result<RawMetrics, String> = match session
             .exec_collect(
-                &metrics_script(with_disk, with_io, with_gpu, docker_scope, with_docker_names),
+                &metrics_script(with_disk, with_gpu, docker_scope, with_docker_names),
                 ROUND_TIMEOUT,
             )
             .await
         {
-            Ok(exec) if exec.timed_out && !exec.output.contains("@@END@@") => Err(format!(
-                "采集超时且输出不完整（{} 字节，缺 @@END@@）",
-                exec.output.len()
-            )),
             Ok(exec) => {
                 let raw = parse_metrics_output(&exec.output, iface.as_deref());
-                // CPU 与内存段都缺 = 远端输出不可信（正常主机两者必有）；
-                // 保留上一帧比显示 0%/N/A 更接近真实
+                // CPU 与内存段都缺 = 远端输出不可信（正常主机两者必有，且排在最前，
+                // 连它们都没有说明连开头都没传过来）；保留上一帧比显示 0%/N/A 更接近真实
                 if raw.cpu.is_none() && raw.mem.total == 0 {
                     Err(format!(
                         "输出缺少 CPU/内存段（{} 字节）",
                         exec.output.len()
                     ))
                 } else {
+                    let mut raw = raw;
+                    // 截断（缺 @@END@@）说明后半段没传完：进程段是「每个进程一行」，
+                    // 传一半 = 只看到一半进程，Top 榜会被算歪。宁可沿用上一帧的进程榜，
+                    // 也不推一个残缺的名次。
+                    if !exec.output.contains("@@END@@") {
+                        raw.procs = None;
+                    }
                     Ok(raw)
                 }
             }
@@ -352,10 +418,12 @@ async fn run(
                     net_cache
                 };
 
-                // 磁盘仅夹带轮有新解析结果（df 失败时为 None）；空结果视为本轮失败，沿用缓存
+                // 磁盘仅采集轮有新解析结果（df 失败时为 None）；空结果视为本轮失败，沿用缓存
                 if let Some(disks) = raw.disks {
                     if !disks.is_empty() {
                         disks_cache = disks;
+                        // 采到才算数：df 失败下一轮就重试（df 很便宜）
+                        last_disk_at = Some(sampled_at);
                     }
                 }
 
@@ -463,21 +531,6 @@ async fn run(
                     }
                 }
 
-                // 磁盘读写速率：本轮带段才更新（未订阅/非夹带轮 raw.io 为 None，
-                // 保留 prev 与缓存不动），速率 = 与上一采集轮的字节差 ÷ 真实间隔。
-                // 容器名要等 docker 名称缓存合并后才有，故放在 docker 处理之后
-                if let Some(cur_io) = raw.io.take() {
-                    let payload_io = build_io_payload(
-                        &cur_io,
-                        prev_io.as_ref(),
-                        sampled_at,
-                        &docker_names,
-                        io_full.load(Ordering::Relaxed),
-                    );
-                    prev_io = Some((sampled_at, cur_io));
-                    io_cache = Some(payload_io);
-                }
-
                 seq += 1;
 
                 let payload = MetricsPayload {
@@ -496,6 +549,7 @@ async fn run(
                     // 低频夹带：非夹带轮沿用上一次结果继续下发（界面不闪空），
                     // 退订后不再下发，避免留一份不再更新的「假实时」速率
                     io: if session.io_on() { io_cache.clone() } else { None },
+                    io_only: false,
                 };
                 let json = serde_json::to_vec(&payload).unwrap_or_default();
                 // 帧接收端关闭（连接终结）：任务退出
@@ -550,9 +604,81 @@ async fn run(
             }
         }
 
+        // ── 磁盘 IO：独立一条 exec 通道 + 独立超时 ──
+        //
+        // 为什么独立于主轮：IO 脚本在服务多/进程多的主机上要 0.5~2s，夹在主轮里
+        // 会把整轮拖过轮超时 → 整帧被丢 → 界面一直停在「采集中」。独立后它有
+        // 自己的超时（IO_TIMEOUT），失败也只影响 IO 区块，不牵连 CPU/内存/网络。
+        //
+        // 为什么放在主轮之后：exec 通道是串行的（同一会话共用一条），IO 与主轮
+        // 必然排队；放在主帧发出之后再跑 → 不拖慢主帧节奏，IO 晚一两秒到无所谓。
+        //
+        // 为什么放在 match 之外：主轮失败（脚本超时等）不该顺带把 IO 也停掉，
+        // IO 的可用性由它自己的 exec 结果决定。
+        if session.io_on() {
+            // 墙钟 30s 一次：与主采集间隔无关（间隔可配 1~10s，按轮次折算会被
+            // 放大到 150s，用户看到的就是「一直是采集中」）
+            let due = last_io_at.map_or(true, |t| t.elapsed() >= IO_SAMPLE_INTERVAL);
+            if due {
+                match collect_io(&session).await {
+                    Ok(cur_io) => {
+                        let now = Instant::now();
+                        let payload_io = build_io_payload(
+                            &cur_io,
+                            prev_io.as_ref(),
+                            now,
+                            &docker_names,
+                            io_full.load(Ordering::Relaxed),
+                        );
+                        prev_io = Some((now, cur_io));
+                        io_cache = Some(payload_io.clone());
+                        last_io_at = Some(now);
+                        // 单独发一帧只更新 IO 区块（其余字段沿用最近一次有效值）
+                        seq += 1;
+                        let io_frame = MetricsPayload {
+                            seq,
+                            cpu: CpuMetricsPayload {
+                                util: cpu_state.util,
+                                load: load_cache,
+                            },
+                            mem: mem_cache,
+                            net: net_cache,
+                            net_ifaces: ifaces_cache.clone(),
+                            disks: disks_cache.clone(),
+                            procs: procs_cache.clone().unwrap_or(ProcsPayload {
+                                total: 0,
+                                top: Vec::new(),
+                                all: Vec::new(),
+                            }),
+                            gpus: gpus_cache.clone(),
+                            io: Some(payload_io),
+                            io_only: true,
+                        };
+                        let io_json = serde_json::to_vec(&io_frame).unwrap_or_default();
+                        if frame_tx
+                            .send(encode_frame(FrameType::Metrics, &io_json))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        // IO 采集失败只影响 IO 区块，不牵连 CPU/内存/网络；
+                        // 不更新 last_io_at → 下一轮就重试
+                        debug!("磁盘 IO 采集失败: {e}");
+                    }
+                }
+            }
+        } else {
+            // 退订：清掉计时，重新订阅时立即采一次（不等满 30s）
+            last_io_at = None;
+        }
+
         // 节拍：正常用 interval，连续失败达阈值降为 10s 慢轮询。
-        // 注意退避 sleep(10s) 长于心跳 TTL(9s) 但不会误杀活跃会话——前端无论 collector
-        // 睡多久都每 5s 续约 last_heartbeat；影响仅为「UI 消失后」最坏 ~10s+9s 才自停。
+        // 注意退避 sleep(10s) 长于心跳 TTL 的一半，但不会误杀活跃会话——前端无论
+        // collector 睡多久都每 5s 续约 last_heartbeat；心跳超时也只是让任务休眠，
+        // 前端回来即自动恢复。
         // cancel 仍立即醒，会话 shutdown 不被拖延。
         let delay = round_delay(interval, consecutive_failures);
         tokio::select! {

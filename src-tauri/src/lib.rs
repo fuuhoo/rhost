@@ -37,7 +37,33 @@ pub mod test_helpers {
 
     /// 磁盘 IO 采集脚本（与采集器用的同一段）
     pub fn io_script_for_test() -> String {
-        io::IO_SCRIPT_SECTION.to_string()
+        io::IO_SCRIPT.to_string()
+    }
+
+    /// 解析独立的 IO 采集脚本输出。
+    ///
+    /// 返回 `None` 表示脚本被截断（缺 `@@IOEND@@`），此时半截输出不可用。
+    /// 返回 `(能否按服务统计, 服务列表, 降级原因, 数据来源, 整机设备数)`。
+    pub fn parse_io_script_for_test(
+        raw: &str,
+    ) -> Option<(bool, Vec<IoServiceSample>, Option<&'static str>, &'static str, usize)> {
+        let r = io::parse_io_script_output(raw)?;
+        let services = r
+            .services
+            .into_iter()
+            .map(|s| IoServiceSample {
+                path: s.path,
+                read: s.read,
+                write: s.write,
+            })
+            .collect();
+        Some((
+            r.services_supported,
+            services,
+            r.unsupported_reason,
+            r.services_source,
+            r.devs.len(),
+        ))
     }
 
     /// 解析 IO 采集脚本的输出，返回

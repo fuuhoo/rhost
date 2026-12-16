@@ -14,11 +14,13 @@
 //! - 主机不是 cgroup v2（无 `system.slice`）时 `services_supported=false`，
 //!   前端只显示整机速率并注明原因，不拿 0 假装「服务都没读写」。
 //!
-//! 采集段由 [`IO_SCRIPT_SECTION`] 提供，与其余段共用同一个 exec 通道；
-//! 只在磁盘 IO 页签可见时夹带（见 collector 的 io 订阅开关），常态零开销。
+//! 采集由 [`IO_SCRIPT`] 提供：**独立一条 exec 通道**执行——不再与 CPU/内存/网络
+//! 挤在同一条脚本、同一个 3s 轮超时里（IO 段在服务多/进程多的主机上要 1~2s，
+//! 夹带进去会把整轮拖到超时、整帧被丢）。只在磁盘 IO 页签可见时运行
+//! （见 collector 的 io 订阅开关），常态零开销。
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -31,16 +33,31 @@ const SECTOR_BYTES: u64 = 512;
 /// （见 `payload_stays_within_frame_budget`）；溢出部分留给后续的服务弹窗。
 pub(crate) const TOP_IO_SERVICES: usize = 12;
 
-/// 磁盘 IO 段的夹带周期（轮）：默认 2s 间隔下约 30s 一次。
+/// 磁盘 IO 采样间隔（墙钟）：**30 秒一次**，与主采集间隔无关。
+///
+/// 为什么按时间而不是按轮次：主采集间隔是用户可配的 1~10s，按「每 N 轮」折算会
+/// 被放大——间隔 10s 时每 15 轮就是 150s 才采一次，用户看到的是「一直是采集中」。
+/// 改成按墙钟计时后，间隔再大也稳定在 30s。
 ///
 /// 为什么低频：`io.stat` 是逐服务读小文件（systemd 主机几十个服务就是几十次
 /// open/read），整机 `diskstats` 也要读一遍——每轮都采在服务多的主机上是实打实的
 /// 远端开销，而「谁在读写」这个信息本身变化很慢，30s 一次足够发现问题。
 /// 速率按两次采样的**真实墙钟差**换算，低频不影响速率的正确性。
-pub(crate) const IO_INTERVAL_ROUNDS: u32 = 15;
+pub(crate) const IO_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 磁盘 IO 采集段：整机设备累计扇区 + 各服务 cgroup 累计字节。
+/// 磁盘 IO 采集脚本：**独立一条 exec 通道**执行（不夹带在主采集脚本里）。
 ///
+/// 独立的原因：这段脚本在服务多/进程多的主机上要 0.5~2s（4.2 实测 1729 个进程
+/// + 460 个 blkio 文件），夹带进主采集脚本会把整轮拖过 3s 超时 → 整帧被丢 →
+/// 界面一直停在「采集中」。独立后它有自己的超时（collector 的 `IO_TIMEOUT`），
+/// 失败也只影响 IO 区块，不牵连 CPU/内存/网络。
+///
+/// 段标记：
+/// - `@@IO@@`：整机 `/proc/diskstats`；
+/// - `@@IOSVC@@`：各服务 cgroup 累计字节；
+/// - `@@IOEND@@`：脚本跑完标记（缺它说明脚本被超时截断，整次采样作废）。
+///
+/// 口径说明：
 /// - `io:v2` / `io:v1` 标记 cgroup 版本：**以 `/sys/fs/cgroup/cgroup.controllers`
 ///   是否存在判定**（cgroup v2 统一层级的标志），不能用 `system.slice` 目录
 ///   是否存在——容器内 cgroup namespace 隔离后看不到它，非 systemd 发行版
@@ -64,7 +81,7 @@ pub(crate) const IO_INTERVAL_ROUNDS: u32 = 15;
 ///   ③ blkio 计数可能**全为 0**（该机未启用 blkio 统计），此时 blkio 段没有有效
 ///   数据，自动落到进程级兜底。
 /// - `[ -r ]` 兜住无权限/不存在的目录，busybox 的 sh 同样可跑。
-pub(crate) const IO_SCRIPT_SECTION: &str = concat!(
+pub(crate) const IO_SCRIPT: &str = concat!(
     // ---- 整机设备累计扇区 ----
     "echo @@IO@@\n",
     "cat /proc/diskstats 2>/dev/null\n",
@@ -84,66 +101,99 @@ pub(crate) const IO_SCRIPT_SECTION: &str = concat!(
     // ---- 分支：cgroup v1（CentOS 7 等，内核 3.x）----
     "else\n",
     "  echo io:v1\n",
-    "  nb=0\n",
     "  nz=0\n",
     "  if [ -d /sys/fs/cgroup/blkio ]; then\n",
     "    echo io:units:yes\n",
-    // 只扫叶子服务目录（blkio/<slice>/<service>/）：第一层是聚合层（汇总其下所有
-    // 子 cgroup），扫到会与子服务重复计数
-    "    for f in /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do\n",
-    "      [ -r \"$f\" ] || continue\n",
-    "      d=${f%/blkio.io_service_bytes}\n",
-    "      nb=$((nb+1))\n",
-    "      echo \"io:${d#/sys/fs/cgroup/blkio}\"\n",
+    // 单次 awk 处理全部叶子服务目录：文件清单由 shell 喂给 awk，awk 自己 open/read，
+    // 全程只有 1 个 awk 进程（原实现每个文件 fork 一次，4.2 实测 460 个文件 ≈ 0.75s）
+    "    blk=$(for f in /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do\n",
+    "      [ -r \"$f\" ] && printf '%s\\n' \"$f\"\n",
+    "    done | awk '{\n",
+    "      f = $0\n",
+    "      p = f\n",
+    "      sub(/\\/blkio\\.io_service_bytes$/, \"\", p)\n",
+    "      sub(/^\\/sys\\/fs\\/cgroup\\/blkio/, \"\", p)\n",
+    "      t = 0; lg = 0\n",
+    "      while ((getline line < f) > 0) {\n",
+    "        n = split(line, F)\n",
+    "        if (n < 2) continue\n",
     // CentOS 7 的该文件是 `Total <字节>` 单列格式（读写不可拆分）；新内核是
     // `<maj:min> Read/Write <字节>`。两种都认，只有 Total 时读写各算一半
-    "      v=$(awk '{ if ($2==\"Read\") r+=$3; else if ($2==\"Write\") w+=$3; \
-",
-    "                 else if ($2==\"Total\") t+=$3; else if ($1==\"Total\") t+=$2; \
-",
-    "                 else if ($2 ~ /^[0-9]+$/) lg+=$2 } \
-",
+    "        if (F[2] == \"Read\") continue\n",
+    "        if (F[2] == \"Write\") continue\n",
+    "        if (F[2] == \"Total\") { t += F[3]; continue }\n",
+    "        if (F[1] == \"Total\") { t += F[2]; continue }\n",
+    "        if (F[2] ~ /^[0-9]+$/) lg += F[2]\n",
+    "      }\n",
+    "      close(f)\n",
     // 无论哪种格式都带上 total= 标记：调用方据此判断「该 cgroup 有没有实际 IO」
     //（CentOS 7 上 blkio 统计未启用时全是 0，要转进程级兜底）
-    "               END { if (t>0) print \"rbytes=\" int(t/2) \" wbytes=\" int(t/2) \" total=\" t; \
-",
-    "                     else if (lg>0) print \"rbytes=0 wbytes=0 total=\" lg \" legacy=1\"; \
-",
-    "                     else print \"rbytes=0 wbytes=0 total=0\" }' \"$f\")\n",
-    "      echo \"$v\"\n",
-    // 该机 blkio 统计未启用时计数全 0 → 记下（后面转进程级兜底）
-    "      case \"$v\" in *\"total=0\"*) ;; *) nz=1 ;; esac\n",
-    "    done\n",
+    "      if (t > 0) { out[++m] = sprintf(\"io:%s\\nrbytes=%d wbytes=%d total=%d\", p, int(t/2), int(t/2), t); s += t }\n",
+    "      else if (lg > 0) { out[++m] = sprintf(\"io:%s\\nrbytes=0 wbytes=0 total=%d legacy=1\", p, lg); lz += lg }\n",
+    "      else { out[++m] = sprintf(\"io:%s\\nrbytes=0 wbytes=0 total=0\", p) }\n",
+    "    }\n",
+    "    END {\n",
+    // 全部计数为 0（该机未启用 blkio 统计）→ 不输出几百个空服务，
+    // 只留一个标记让调用方转进程级兜底
+    "      if (s > 0 || lz > 0) { for (i = 1; i <= m; i++) print out[i] } else print \"io:blkio:zero\"\n",
+    "    }')\n",
+    "    case \"$blk\" in\n",
+    "      *\"io:blkio:zero\"*) ;;\n",
+    "      *) nz=1 ;;\n",
+    "    esac\n",
+    "    printf '%s\\n' \"$blk\"\n",
     "  else\n",
     "    echo io:units:no\n",
     "  fi\n",
     // ---- 进程级兜底：blkio 没产出服务、或计数全为 0（未启用）----
-    "  if [ \"$nb\" -eq 0 ] || [ \"$nz\" -eq 0 ]; then\n",
+    "  if [ \"$nz\" -eq 0 ]; then\n",
     "    echo @@IOPROC@@\n",
-    "    np=0\n",
-    "    for p in /proc/[0-9]*; do\n",
-    "      rb=''; wb=''; sp=''; sn=''\n",
-    "      { while read -r k v; do\n",
-    "          case \"$k\" in read_bytes:) rb=$v ;; write_bytes:) wb=$v ;; esac\n",
-    "        done < \"$p/io\"; } 2>/dev/null\n",
-    "      [ -n \"$rb\" ] || continue\n",
+    // 一次 awk 处理全部进程：pid 清单由 shell 喂进来，awk 自己 open/read
+    // /proc/<pid>/io 与 /proc/<pid>/cgroup（原实现逐进程 fork，4.2 实测 1729 个 ≈ 0.8s）
+    //
+    // **按 cgroup 路径在远端聚合**：同一服务有多个进程时先在 awk 里加总，
+    // 输出从「每进程一行」（4.2 上 1248 行 ≈ 90KB）缩到「每服务一行」
+    // （≈ 155 行 ≈ 12KB）。慢链路上（实测 4.2 只有 ~1KB/s）这 8 倍差距
+    // 决定了 IO 区块能不能传得完。解析端本来就按路径累加，结果完全一致。
+    "    for p in /proc/[0-9]*; do printf '%s\\n' \"${p#/proc/}\"; done | awk '{\n",
+    "      pid = $0\n",
+    "      rb = \"\"; wb = \"\"; sp = \"\"; sn = \"\"\n",
+    "      while ((getline line < (\"/proc/\" pid \"/io\")) > 0) {\n",
+    "        if (line ~ /^read_bytes:/) { rb = line; sub(/^read_bytes:[ \\t]*/, \"\", rb) }\n",
+    "        else if (line ~ /^write_bytes:/) { wb = line; sub(/^write_bytes:[ \\t]*/, \"\", wb) }\n",
+    "      }\n",
+    "      close(\"/proc/\" pid \"/io\")\n",
+    "      if (rb == \"\") next\n",
     // 服务路径：优先 blkio 行的 cgroup 路径；它是 / 时（进程在根 cgroup）退回
     // name=systemd: 行的 systemd 层级路径
-    "      while IFS=: read -r hid ctrl cpath; do\n",
-    "        case \"$ctrl\" in\n",
-    "          *blkio*) [ \"$cpath\" != \"/\" ] && sp=$cpath ;;\n",
-    "          name=systemd:*) sn=$cpath ;;\n",
-    "        esac\n",
-    "      done < \"$p/cgroup\" 2>/dev/null\n",
-    "      [ -n \"$sp\" ] || sp=$sn\n",
-    "      [ -n \"$sp\" ] || continue\n",
-    "      case \"$sp\" in /) continue ;; /*) ;; *) continue ;; esac\n",
-    "      np=$((np+1))\n",
-    "      echo \"iop:$sp $rb $wb\"\n",
-    "    done\n",
-    "    echo \"io:procn:$np\"\n",
+    "      while ((getline line < (\"/proc/\" pid \"/cgroup\")) > 0) {\n",
+    "        i = index(line, \":\")\n",
+    "        if (i == 0) continue\n",
+    "        rest = substr(line, i + 1)\n",
+    "        j = index(rest, \":\")\n",
+    "        if (j == 0) continue\n",
+    "        ctrl = substr(rest, 1, j - 1)\n",
+    "        cpath = substr(rest, j + 1)\n",
+    "        if (ctrl ~ /blkio/) { if (cpath != \"/\") sp = cpath }\n",
+    "        else if (ctrl == \"name=systemd\") sn = cpath\n",
+    "      }\n",
+    "      close(\"/proc/\" pid \"/cgroup\")\n",
+    "      if (sp == \"\") sp = sn\n",
+    "      if (sp == \"\" || sp == \"/\") next\n",
+    // 按服务路径加总（远端聚合，避免每进程一行把慢链路撑爆）
+    "      sumr[sp] += rb + 0\n",
+    "      sumw[sp] += (wb == \"\" ? 0 : wb + 0)\n",
+    "      n++\n",
+    "    }\n",
+    "    END {\n",
+    "      for (p in sumr) printf \"iop:%s %d %d\\n\", p, sumr[p], sumw[p]\n",
+    "      print \"io:procn:\" n\n",
+    "    }\n",
+    "    '\n",
     "  fi\n",
     "fi\n",
+    // 脚本跑完标记：缺它说明被超时截断，整次采样作废
+    "echo @@IOEND@@\n",
 );
 
 /// 单个整块设备的累计读写字节
@@ -324,6 +374,11 @@ pub(crate) fn parse_io_services(
                     has_units = false;
                     cur = None;
                 }
+                // blkio 计数全为 0 的标记（脚本侧省掉几百个空服务行）：
+                // 本段没有服务可解析，后面会落到进程级兜底
+                "blkio:zero" => {
+                    cur = None;
+                }
                 path if path.starts_with('/') => {
                     cur = Some(path.to_string());
                     acc.entry(path.to_string()).or_insert((0, 0));
@@ -411,6 +466,64 @@ pub(crate) fn parse_io_services(
     (supported, services, reason, source)
 }
 
+/// 解析独立 IO 采集脚本（[`IO_SCRIPT`]）的输出。
+///
+/// 与主采集脚本的解析是分开的：IO 现在跑在自己的 exec 通道上，输出自成一套
+/// （`@@IO@@` 整机 diskstats / `@@IOSVC@@` 服务级 / `@@IOPROC@@` 进程级兜底 /
+/// `@@IOEND@@` 跑完标记）。
+///
+/// 缺 `@@IOEND@@` 说明脚本被超时截断 → 返回 `None`：半截输出算出来的速率是错的，
+/// 宁可这一轮没有 IO 数据，也不要把错值推给界面。
+pub(crate) fn parse_io_script_output(text: &str) -> Option<IoRaw> {
+    let mut dev_lines = String::new();
+    let mut svc_lines = String::new();
+    let mut section = "";
+    let mut ended = false;
+    for line in text.lines() {
+        match line.trim() {
+            "@@IO@@" => {
+                section = "dev";
+                continue;
+            }
+            // 服务段与进程级兜底段格式不同，但都由 parse_io_services 认：
+            // 前者 `io:<路径>` + 计数行，后者 `iop:<路径> <读> <写>`
+            "@@IOSVC@@" | "@@IOPROC@@" => {
+                section = "svc";
+                continue;
+            }
+            "@@IOEND@@" => {
+                ended = true;
+                section = "";
+                continue;
+            }
+            _ => {}
+        }
+        match section {
+            "dev" => {
+                dev_lines.push_str(line);
+                dev_lines.push('\n');
+            }
+            "svc" => {
+                svc_lines.push_str(line);
+                svc_lines.push('\n');
+            }
+            _ => {}
+        }
+    }
+    if !ended {
+        return None;
+    }
+    let (services_supported, services, unsupported_reason, services_source) =
+        parse_io_services(&svc_lines);
+    Some(IoRaw {
+        devs: parse_diskstats(&dev_lines),
+        services,
+        services_supported,
+        unsupported_reason,
+        services_source,
+    })
+}
+
 /// 区间速率：累计值回退（容器重建/cgroup 重建）与非法间隔都返回 0，不出负值
 pub(crate) fn io_rate(prev: u64, cur: u64, secs: f64) -> f64 {
     if secs <= f64::EPSILON {
@@ -464,8 +577,12 @@ fn service_label(path: &str, names: &HashMap<String, String>) -> (String, &'stat
 /// 合计降序截断到 [`TOP_IO_SERVICES`]，排序键稳定（合计 → 读 → 名称），
 /// 相同速率时不会每帧抖动。
 ///
-/// `full` 为真时不下发截断后的榜单，而是把全部服务放进 `all`（磁盘 IO 弹窗
-/// 打开期间订阅用，沿用进程全量列表的按需下发模式）。
+/// `full` 为真时**额外**下发全量服务列表 `all`（磁盘 IO 弹窗打开期间订阅用，
+/// 沿用进程全量列表的按需下发模式）。
+///
+/// 注意：全量与截断榜单**同时**下发，榜单不清空——弹窗开着的时候侧栏仍要看
+/// 得见「谁在读写」；早前把榜单挪进 `all` 的做法会让侧栏在弹窗打开期间变成
+/// 「当前无服务读写」，全量开关一旦卡住（关闭时序问题）侧栏就一直空着。
 pub(crate) fn build_io_payload(
     cur: &IoRaw,
     prev: Option<&(Instant, IoRaw)>,
@@ -518,16 +635,14 @@ pub(crate) fn build_io_payload(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    // 弹窗订阅期间下发全量：榜单字段留空、all 带全部服务（前端弹窗读 all）；
-    // 未订阅时只留截断后的榜单，all 不出现，帧体积维持常态红线内
+    // 弹窗订阅期间额外下发全量：榜单照常保留（侧栏要看），all 带全部服务
+    // （前端弹窗读 all）。全量只在弹窗打开期间出现，帧体积按需增长。
     let all = if full {
-        std::mem::take(&mut services)
+        services.clone()
     } else {
         Vec::new()
     };
-    if !full {
-        services.truncate(TOP_IO_SERVICES);
-    }
+    services.truncate(TOP_IO_SERVICES);
 
     IoPayload {
         read_rate,
@@ -1045,6 +1160,7 @@ iop:/system.slice/nginx.service 4096 8192
             unsupported_reason: None,
             services_source: "v2",
         };
+        // 弹窗订阅模式：榜单照常有（侧栏要看），全量进 all，且不截断
         let p = build_io_payload(
             &cur,
             Some(&(base, prev)),
@@ -1052,10 +1168,12 @@ iop:/system.slice/nginx.service 4096 8192
             &HashMap::new(),
             true,
         );
-        assert!(p.services.is_empty());
+        assert_eq!(p.services.len(), TOP_IO_SERVICES);
         assert_eq!(p.all.len(), n);
         // 全量同样按合计降序
         assert_eq!(p.all[0].name, format!("s{:02}.service", n - 1));
+        // 榜单与全量一致（榜单是全量的前 N 条）
+        assert_eq!(p.services[0].name, p.all[0].name);
     }
 
     #[test]
@@ -1086,5 +1204,106 @@ iop:/system.slice/nginx.service 4096 8192
             "io 块 {} 字节，需给整帧 4KB 红线留余量",
             json.len()
         );
+    }
+
+    #[test]
+    fn io_script_is_standalone_with_markers() {
+        // 独立脚本：自带段标记与跑完标记，不依赖主采集脚本的 @@END@@
+        assert!(IO_SCRIPT.contains("@@IO@@"));
+        assert!(IO_SCRIPT.contains("@@IOSVC@@"));
+        assert!(IO_SCRIPT.contains("@@IOPROC@@"));
+        assert!(IO_SCRIPT.contains("@@IOEND@@"));
+        assert!(IO_SCRIPT.contains("/proc/diskstats"));
+        // 版本判定看 cgroup.controllers（v2 标志），不看 system.slice 目录
+        assert!(IO_SCRIPT.contains("cgroup.controllers"));
+        assert!(IO_SCRIPT.contains("io:v2"));
+        assert!(IO_SCRIPT.contains("io:v1"));
+        assert!(IO_SCRIPT.contains("io:units:"));
+        // 跑完标记必须在最后（截断即作废）
+        assert!(IO_SCRIPT.trim_end().ends_with("echo @@IOEND@@"));
+    }
+
+    #[test]
+    fn io_script_uses_single_awk_per_section() {
+        // 瘦身目标：blkio 段与进程级段各只 fork 一次 awk（4.2 实测原先是
+        // 460 次 + 1729 次 fork，合计 1.5s）。awk 出现次数多了就说明没瘦干净。
+        let awks = IO_SCRIPT.matches("awk '").count();
+        assert!(
+            awks <= 2,
+            "IO 脚本里 awk 进程数应为 2（blkio 段 + 进程级段），实际 {awks}"
+        );
+        // 也不能再有「逐文件 for 循环 + cat」的写法
+        assert!(!IO_SCRIPT.contains("for f in /sys/fs/cgroup/blkio/*/*/blkio.io_service_bytes; do\n      cat"));
+    }
+
+    #[test]
+    fn io_script_quotes_are_balanced() {
+        // awk 程序用单引号包住：引号必须成对，否则远端 sh 直接语法错误。
+        // （踩过的坑：进程级兜底段多留了一个右括号 `')`，整段 awk 没跑起来，
+        //   输出只剩十几行——单测挡住，不靠真机才发现）
+        let q = IO_SCRIPT.matches('\'').count();
+        assert_eq!(q % 2, 0, "IO 脚本里单引号数量为奇数（{q}）：远端 sh 会报语法错误");
+        // 进程级兜底段是管道（不是命令替换），收尾只能是单引号，不能是 `')`
+        assert!(IO_SCRIPT.contains("    '\n"), "进程级 awk 收尾缺失");
+        assert!(
+            !IO_SCRIPT.contains("    ')\n"),
+            "进程级 awk 收尾多了一个右括号（管道不是命令替换）"
+        );
+    }
+
+    #[test]
+    fn parse_io_script_output_splits_sections() {
+        let text = "\
+@@IO@@
+   8       0 sda 1000 0 2000 50 500 0 4000 60 0 0 0
+@@IOSVC@@
+io:v2
+io:units:yes
+io:/system.slice/nginx.service
+8:0 rbytes=100 wbytes=200 rios=1 wios=1 dbytes=0 dios=0
+@@IOEND@@
+";
+        let raw = parse_io_script_output(text).expect("脚本完整");
+        assert_eq!(raw.devs.len(), 1);
+        assert_eq!(raw.devs[0].name, "sda");
+        assert_eq!(raw.devs[0].read, 2000 * SECTOR_BYTES);
+        assert_eq!(raw.services.len(), 1);
+        assert!(raw.services_supported);
+        assert_eq!(raw.services_source, "v2");
+    }
+
+    #[test]
+    fn parse_io_script_output_rejects_truncated() {
+        // 缺 @@IOEND@@ = 脚本被超时截断，半截数据算速率是错的 → 整次作废
+        let text = "\
+@@IO@@
+   8       0 sda 1000 0 2000 50 500 0 4000 60 0 0 0
+@@IOSVC@@
+io:v2
+";
+        assert!(parse_io_script_output(text).is_none());
+    }
+
+    #[test]
+    fn parse_io_script_output_v1_uses_proc_fallback() {
+        // CentOS 7：blkio 计数全 0 → 脚本只留 io:blkio:zero 标记并转进程级兜底
+        let text = "\
+@@IO@@
+   8       0 sda 1000 0 2000 50 500 0 4000 60 0 0 0
+@@IOSVC@@
+io:v1
+io:units:yes
+io:blkio:zero
+@@IOPROC@@
+iop:/system.slice/nginx.service 1000 200
+io:procn:1
+@@IOEND@@
+";
+        let raw = parse_io_script_output(text).expect("脚本完整");
+        assert_eq!(raw.services.len(), 1);
+        assert_eq!(raw.services[0].path, "/system.slice/nginx.service");
+        assert_eq!(raw.services[0].read, 1000);
+        assert!(raw.services_supported);
+        assert_eq!(raw.services_source, "proc");
     }
 }
