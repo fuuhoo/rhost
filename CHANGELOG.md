@@ -8,10 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.21.0] - 2026-12-17
+
 ### Added
 
 - **SFTP downloads now support a custom save folder, defaulting to `rhost` inside the system Downloads folder**: the toolbar's "Download to" button opens the system folder picker and remembers the choice, and SFTP settings gain a "Download folder" field (leave empty for the default; supports `~` and paths relative to home, and the folder is created on save). The local file pane's current directory is the download destination, and navigating it also updates the setting
 - **Downloading a file or folder that already exists no longer overwrites it; the new copy gets a `(1)` / `(2)` suffix**: naming matches paste and drag-move (`a.txt → a (1).txt`, `a.tar.gz → a.tar (1).gz`, extensionless or dotfiles → `name (1)`; folders follow the same rule). Names reserved by queued or running downloads are counted when a batch is enqueued; pausing, resuming and retrying the same task keep writing to its original path, so resumable downloads are unaffected
+
+### Fixed
+
+- **The Disk IO tab no longer stays stuck on "collecting" on slow links or hosts with many services**: disk read/write sampling now runs on its own exec channel with its own 30-second timeout instead of being bundled into the main collection script where it pushed the whole round past its timeout, and samples are taken every 30 seconds of wall-clock time (independent of the main collection interval; the first sample is taken as soon as the tab is opened). The remote script was slimmed down: one awk per section, and process-level counters are summed by cgroup path on the remote side (output on 4.2 drops from about 90 KB to about 13 KB). The main round timeout is relaxed from 3 s to 10 s and truncated output is still parsed for the lighter sections that arrived first; a heartbeat timeout now puts the collector to sleep until the frontend returns instead of exiting; the disk mount table refreshes on a 60-second wall clock; and the sidebar list and the full list are delivered together while the dialog is open, so the sidebar no longer empties out
+- **Container rows in the Disk IO list show container names instead of 12-character short IDs**: when the container name mapping section of the main collection script is cut off on slow links and the cache stays empty, IO sampling now performs a separate lightweight `docker ps` lookup and caches the result (retrying after a 60-second cooldown). Both cgroup v1 `/docker/<id>` paths on CentOS 7 and cgroup v2 paths such as `docker-<id>.scope` resolve to container names
+- **Command preview blocks in the AI assistant are readable in light theme**: text and background contrast of command/code preview blocks in light theme was adjusted so the content no longer renders dark-on-dark in light theme
 
 ## [2.20.0] - 2026-12-15
 
