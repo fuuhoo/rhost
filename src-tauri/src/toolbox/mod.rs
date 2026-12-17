@@ -586,6 +586,73 @@ pub async fn toolbox_deploy_pubkey(
     Ok(result)
 }
 
+/// 读取远端目标用户的 `authorized_keys` 现有公钥（按需提权）。
+/// 文件不存在时返回 `exists=false` 与空列表，不当作错误。
+#[tauri::command]
+pub async fn toolbox_list_pubkeys(
+    session_id: String,
+    target_user: String,
+    sudo_password: Option<String>,
+    manager: State<'_, SessionManager>,
+) -> Result<pubkey::PubkeyList, String> {
+    let started = Instant::now();
+    let user = pubkey::validate_user(&target_user)?;
+    let script = pubkey::build_list_script(&user);
+    let exec = if sudo_password.is_some() {
+        exec_root(
+            &manager,
+            &session_id,
+            &script,
+            sudo_password.as_deref(),
+            ACTION_TIMEOUT,
+        )
+        .await?
+    } else {
+        let plain = exec_plain(&manager, &session_id, &script, ACTION_TIMEOUT).await?;
+        if plain.out.output.contains(SUDO_REQUIRED) {
+            exec_root(&manager, &session_id, &script, None, ACTION_TIMEOUT).await?
+        } else {
+            plain
+        }
+    };
+    let result = pubkey::list_result(&exec.out).map_err(|e| {
+        applog::emit(
+            log::Level::Warn,
+            "toolbox",
+            ev::TOOLBOX_PUBKEY_LIST,
+            Some(&session_id),
+            "读取现有公钥失败",
+            Some(serde_json::json!({
+                "target_user": user,
+                "elevated": exec.elevated,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "exit_code": exec.out.exit_code,
+                "timed_out": exec.out.timed_out,
+                "err": e,
+            })),
+        );
+        e
+    })?;
+    applog::emit(
+        log::Level::Info,
+        "toolbox",
+        ev::TOOLBOX_PUBKEY_LIST,
+        Some(&session_id),
+        "已读取现有公钥",
+        Some(serde_json::json!({
+            "target_user": user,
+            "path": result.path,
+            "exists": result.exists,
+            "count": result.entries.len(),
+            "disabled": result.entries.iter().filter(|e| e.disabled).count(),
+            "elevated": exec.elevated,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "exit_code": exec.out.exit_code,
+        })),
+    );
+    Ok(result)
+}
+
 /// Docker 容器与镜像列表结果
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

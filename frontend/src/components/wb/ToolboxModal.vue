@@ -65,6 +65,28 @@ interface PubkeyDeployResult {
   added: boolean
 }
 
+interface PubkeyEntry {
+  keyType: string
+  /** OpenSSH SHA256 指纹；无法解码时为空串 */
+  fingerprint: string
+  comment: string
+  /** 密钥前选项（command= / from= 等），没有则为空 */
+  options: string
+  /** 「算法 base64」主体，不含选项与注释 */
+  key: string
+  /** 该行以 # 开头（被注释停用） */
+  disabled: boolean
+  /** 原始行，供复制 */
+  raw: string
+}
+
+interface PubkeyListResult {
+  path: string
+  /** false 表示 authorized_keys 尚不存在 */
+  exists: boolean
+  entries: PubkeyEntry[]
+}
+
 interface ContainerMount {
   /** bind / volume / tmpfs / npipe / cluster */
   kind: string
@@ -310,8 +332,14 @@ const keySource = ref<string>('manual')
 const manualKey = ref('')
 const targetUser = ref(activeHost.value?.user ?? '')
 const pubkeyResult = ref<PubkeyDeployResult | null>(null)
+/** 远端 authorized_keys 现有公钥；null 表示尚未读取 */
+const pubkeyList = ref<PubkeyListResult | null>(null)
+const pubkeyListing = ref(false)
 
 const selectedKey = computed(() => keys.value.find(k => k.id === keySource.value) ?? null)
+
+// 目标用户变了，旧列表属于上一个用户，清掉避免误读
+watch(targetUser, () => { pubkeyList.value = null })
 
 /** 后端 publicKey 可能已带注释（直接读 .pub 文件），避免重复拼接 */
 function composePublicKey(k: SshKey): string {
@@ -333,7 +361,36 @@ function resetPubkeyForm() {
   targetUser.value = activeHost.value?.user ?? ''
   manualKey.value = ''
   pubkeyResult.value = null
+  pubkeyList.value = null
   keySource.value = keys.value[0]?.id ?? 'manual'
+}
+
+/** 读取远端目标用户的 authorized_keys：只读，不需要 root；写入其他用户时与写入一样按需提权 */
+async function loadPubkeys() {
+  const sid = backendId.value
+  if (!sid) return
+  if (!deployUser.value) {
+    error.value = '请填写目标用户'
+    return
+  }
+  pubkeyListing.value = true
+  error.value = ''
+  try {
+    pubkeyList.value = await runElevated(pw => invoke<PubkeyListResult>('toolbox_list_pubkeys', {
+      sessionId: sid,
+      targetUser: deployUser.value,
+      sudoPassword: pw,
+    }))
+  } catch (e) {
+    reportError(e)
+  } finally {
+    pubkeyListing.value = false
+  }
+}
+
+async function copyPubkeyLine(line: string) {
+  const ok = await copyText(line)
+  toast(ok ? '已复制公钥' : '复制失败', ok ? 'info' : 'err', 1600)
 }
 
 async function deployPubkey() {
@@ -363,6 +420,8 @@ async function deployPubkey() {
       'ok',
       2400,
     )
+    // 已经打开过列表的话顺带刷新，刚写入的那条立即出现
+    if (pubkeyList.value) void loadPubkeys()
   } catch (e) {
     reportError(e)
   } finally {
@@ -2422,7 +2481,7 @@ onUnmounted(() => {
           <!-- 公钥 -->
           <template v-if="sessionReady && tab === 'pubkey'">
             <div class="fw-title">
-              <h3>写入公钥</h3>
+              <h3>公钥管理</h3>
               <span class="spacer"></span>
               <span class="pk-target-preview mono" :title="pubkeyPathPreview">{{ pubkeyPathPreview }}</span>
             </div>
@@ -2458,6 +2517,11 @@ onUnmounted(() => {
                 />
                 <span class="spacer"></span>
                 <button
+                  class="tbx-btn"
+                  :disabled="pubkeyListing || !!busy || !deployUser"
+                  @click="loadPubkeys"
+                >{{ pubkeyListing ? '读取中…' : pubkeyList ? '刷新现有公钥' : '查看现有公钥' }}</button>
+                <button
                   class="tbx-btn primary"
                   :disabled="!!busy || !keyLine || !deployUser"
                   @click="deployPubkey"
@@ -2475,6 +2539,41 @@ onUnmounted(() => {
               <div v-if="pubkeyResult" class="pk-result" :class="{ exists: !pubkeyResult.added }">
                 <span>{{ pubkeyResult.added ? '公钥已写入' : '公钥已存在，未重复写入' }}</span>
                 <code>{{ pubkeyResult.path }}</code>
+              </div>
+
+              <!-- 现有公钥列表：按需读取，展示条目/类型/注释/指纹与完整内容 -->
+              <div v-if="pubkeyList" class="pk-list">
+                <div class="pk-list-head">
+                  <span class="pk-list-title">现有公钥 <b>{{ pubkeyList.entries.length }}</b></span>
+                  <code class="pk-list-path" :title="pubkeyList.path">{{ pubkeyList.path }}</code>
+                  <span class="spacer"></span>
+                  <button class="tbx-link" :disabled="pubkeyListing" @click="loadPubkeys">
+                    {{ pubkeyListing ? '刷新中…' : '刷新' }}
+                  </button>
+                </div>
+                <p v-if="!pubkeyList.exists" class="pk-hint">
+                  该用户还没有 <code>authorized_keys</code> 文件，写入公钥后会显示在这里。
+                </p>
+                <p v-else-if="!pubkeyList.entries.length" class="pk-hint">
+                  文件中还没有可识别的公钥。
+                </p>
+                <div
+                  v-for="(e, i) in pubkeyList.entries"
+                  :key="i"
+                  class="pk-entry"
+                  :class="{ disabled: e.disabled }"
+                >
+                  <div class="pk-entry-top">
+                    <span class="pk-tag">{{ e.keyType }}</span>
+                    <span class="pk-entry-comment ellipsis" :title="e.comment">{{ e.comment || '无注释' }}</span>
+                    <span v-if="e.disabled" class="pk-tag warn">已注释</span>
+                    <span class="spacer"></span>
+                    <span class="pk-fp mono" :title="e.fingerprint">{{ e.fingerprint || '—' }}</span>
+                    <button class="tbx-link" @click="copyPubkeyLine(e.raw)">复制</button>
+                  </div>
+                  <div v-if="e.options" class="pk-entry-opts mono" :title="e.options">选项：{{ e.options }}</div>
+                  <div class="pk-entry-key mono">{{ e.key }}</div>
+                </div>
               </div>
             </div>
           </template>
@@ -3684,6 +3783,95 @@ onUnmounted(() => {
   color: var(--muted);
 }
 .pk-result code { font-family: var(--mono, monospace); font-size: 11px; }
+
+.pk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.pk-list-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pk-list-title {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pk-list-title b { font-weight: 600; color: var(--blue); }
+.pk-list-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono, monospace);
+  font-size: 10.5px;
+  color: var(--muted-2);
+}
+.pk-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  min-width: 0;
+}
+.pk-entry.disabled { opacity: 0.62; }
+.pk-entry-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pk-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+  color: var(--blue);
+  font-family: var(--mono, monospace);
+  font-size: 10px;
+  line-height: 1.6;
+}
+.pk-tag.warn {
+  background: color-mix(in srgb, var(--yellow) 16%, transparent);
+  color: var(--yellow);
+}
+.pk-entry-comment {
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text);
+}
+.pk-fp {
+  flex-shrink: 0;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--muted-2);
+}
+.pk-entry-opts {
+  font-size: 10.5px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.pk-entry-key {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  word-break: break-all;
+  user-select: text;
+}
 
 /* Docker */
 .dk-bar {

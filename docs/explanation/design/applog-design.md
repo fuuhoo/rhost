@@ -258,6 +258,7 @@
 | 防火墙规则读取完成 | `toolbox.firewall.list` | INFO/WARN | 完成：backend、enabled、count、elapsed_ms、timed_out；解析失败 WARN 记 exit_code、err |
 | 防火墙规则变更 | `toolbox.firewall.change` | INFO | 新增/删除：op（add/remove）、port、protocol、action、origin、has_source、exit_code、elapsed_ms；启停：op（enable/disable）、backend、ssh_port、ssh_port_auto_opened |
 | 公钥下发 | `toolbox.pubkey.deploy` | INFO/WARN | 完成：target_user、key_type、path、added、elevated、exit_code、elapsed_ms；失败 WARN 记 err。**kv 不含公钥内容与 sudo 口令** |
+| 公钥查看 | `toolbox.pubkey.list` | INFO/WARN | 完成：target_user、path、exists、count、disabled、elevated、exit_code、elapsed_ms；失败 WARN 记 err。**kv 不含公钥内容与 sudo 口令** |
 | Docker 列表读取完成 | `toolbox.docker.list` | INFO/WARN | 完成：containers、running（运行中容器数）、images、elevated、elapsed_ms、timed_out；读取失败 WARN 记 exit_code、timed_out、err。**kv 不含 sudo 口令** |
 | Docker 操作 | `toolbox.docker.action` | INFO/WARN | 完成：kind（container/image）、action（start/stop/restart/remove）、target（容器名或镜像引用）、elevated、exit_code、elapsed_ms；失败 WARN 记 err |
 | 容器日志读取 | `toolbox.docker.logs` | INFO/WARN | 读取完成：container、tail、chars、truncated、elevated、elapsed_ms；失败 WARN 记 tail、timestamps、exit_code、err。下载：op=save、path（本地）、bytes。**kv 不含日志正文** |

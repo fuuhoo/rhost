@@ -7,6 +7,10 @@
 //! 写入当前登录用户不需要提权；写入其他用户时非 root 会返回
 //! [`SUDO_REQUIRED`] 交给前端弹窗，以 root 登录则直接写入并修正属主。
 
+use base64::Engine;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
 use crate::ssh::session::ExecOutput;
 
 use super::{sq, SUDO_REQUIRED};
@@ -144,6 +148,191 @@ echo "PUBKEY_ADDED $ak"
         kl = sq(line),
         sentinel = SUDO_REQUIRED,
     )
+}
+
+/// 生成读取 `authorized_keys` 的脚本。与写入脚本共用同一套用户解析与提权判断：
+/// - 用户不存在 → `PUBKEY_USER_NOT_FOUND`；
+/// - 当前非 root 且目标用户不是自己 → [`SUDO_REQUIRED`]（前端提权后重试）；
+/// - 文件不存在 → `PUBKEY_FILE_MISSING <path>`；
+/// - 存在 → `PUBKEY_FILE <path>` 后逐行 `PUBKEY_LINE <原文>`（不解析、不改写）。
+pub(super) fn build_list_script(user: &str) -> String {
+    format!(
+        r#"u={u}
+home=$(getent passwd "$u" 2>/dev/null | cut -d: -f6)
+if [ -z "$home" ]; then
+  home=$(awk -F: -v u="$u" '$1==u {{print $6}}' /etc/passwd 2>/dev/null)
+fi
+if [ -z "$home" ] || [ "$home" = "/" ] || [ ! -d "$home" ]; then
+  echo 'PUBKEY_USER_NOT_FOUND' >&2
+  exit 3
+fi
+if [ "$(id -u)" != "0" ] && [ "$(id -un 2>/dev/null)" != "$u" ]; then
+  echo '{sentinel}'
+  exit 9
+fi
+ak="$home/.ssh/authorized_keys"
+if [ ! -e "$ak" ]; then
+  echo "PUBKEY_FILE_MISSING $ak"
+  exit 0
+fi
+if [ ! -r "$ak" ]; then
+  echo 'PUBKEY_PERMISSION_DENIED' >&2
+  exit 4
+fi
+echo "PUBKEY_FILE $ak"
+while IFS= read -r line || [ -n "$line" ]; do
+  printf 'PUBKEY_LINE %s\n' "$line"
+done < "$ak"
+"#,
+        u = sq(user),
+        sentinel = SUDO_REQUIRED,
+    )
+}
+
+/// `authorized_keys` 中的一条公钥
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PubkeyEntry {
+    /// 密钥算法（如 ssh-ed25519 / ssh-rsa）
+    pub key_type: String,
+    /// OpenSSH 风格 SHA256 指纹（`SHA256:...`）；base64 主体无法解码时为空串
+    pub fingerprint: String,
+    /// 注释（通常是 user@host）
+    pub comment: String,
+    /// 密钥前的选项（如 command=、from=、no-port-forwarding），没有则为空
+    pub options: String,
+    /// 规范化后的「算法 base64」主体（不含选项与注释）
+    pub key: String,
+    /// 行以 # 开头（被注释禁用/停用）但仍能识别出公钥
+    pub disabled: bool,
+    /// 原始行（去首尾空白），供复制
+    pub raw: String,
+}
+
+/// 读取结果
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PubkeyList {
+    /// `authorized_keys` 的绝对路径
+    pub path: String,
+    /// false 表示文件尚不存在（该用户还没有公钥）
+    pub exists: bool,
+    /// 文件中的公钥条目（注释行、空行、无法识别的行跳过）
+    pub entries: Vec<PubkeyEntry>,
+}
+
+/// 判断 token 是否像公钥算法名（兼容证书类型：`ssh-*-cert-v01@openssh.com`）
+fn looks_like_key_type(tok: &str) -> bool {
+    (tok.starts_with("ssh-")
+        || tok.starts_with("ecdsa-sha2-")
+        || tok.starts_with("sk-ssh-")
+        || tok.starts_with("sk-ecdsa-"))
+        && tok.len() <= 64
+        && !tok.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// 计算 OpenSSH SHA256 指纹：对 base64 解码后的公钥 blob 做 SHA-256 再无填充 base64
+fn fingerprint_of(body: &str) -> String {
+    match base64::engine::general_purpose::STANDARD.decode(body) {
+        Ok(blob) => {
+            let digest = Sha256::digest(&blob);
+            format!(
+                "SHA256:{}",
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+            )
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// 解析单行 `authorized_keys`；空行、纯注释与无法识别的行返回 None。
+/// 支持选项前缀（`from="..." ssh-ed25519 ...`）与被 # 注释掉的禁用公钥。
+pub(super) fn parse_authorized_line(input: &str) -> Option<PubkeyEntry> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (disabled, body_text) = if let Some(rest) = raw.strip_prefix('#') {
+        (true, rest.trim_start_matches('#').trim())
+    } else {
+        (false, raw)
+    };
+    if body_text.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = body_text.split_whitespace().collect();
+    let idx = parts
+        .iter()
+        .position(|t| looks_like_key_type(t))?;
+    let body = *parts.get(idx + 1)?;
+    if body.len() < 16
+        || body.starts_with('=')
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+    {
+        return None;
+    }
+    let key_type = parts[idx].to_string();
+    let comment = parts[idx + 2..].join(" ");
+    let options = parts[..idx].join(" ");
+    Some(PubkeyEntry {
+        key: format!("{key_type} {body}"),
+        fingerprint: fingerprint_of(body),
+        key_type,
+        comment,
+        options,
+        disabled,
+        raw: raw.to_string(),
+    })
+}
+
+/// 解析读取脚本输出
+pub(super) fn list_result(out: &ExecOutput) -> Result<PubkeyList, String> {
+    if out.output.contains(SUDO_REQUIRED) {
+        return Err(SUDO_REQUIRED.into());
+    }
+    if out.timed_out {
+        return Err("读取公钥超时，请稍后重试".into());
+    }
+    if out.output.contains("PUBKEY_USER_NOT_FOUND") {
+        return Err("远端不存在该用户或无法解析其 home 目录".into());
+    }
+    if out.output.contains("PUBKEY_PERMISSION_DENIED") {
+        return Err("没有权限读取目标用户的 authorized_keys".into());
+    }
+    let mut path: Option<String> = None;
+    let mut missing = false;
+    let mut entries = Vec::new();
+    for line in out.output.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(p) = line.strip_prefix("PUBKEY_FILE ") {
+            path = Some(p.trim().to_string());
+        } else if let Some(p) = line.strip_prefix("PUBKEY_FILE_MISSING ") {
+            missing = true;
+            path = Some(p.trim().to_string());
+        } else if let Some(item) = line.strip_prefix("PUBKEY_LINE ") {
+            if let Some(entry) = parse_authorized_line(item) {
+                entries.push(entry);
+            }
+        }
+    }
+    let Some(path) = path else {
+        let detail = out.output.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "读取公钥失败（退出码 {:?}）",
+                out.exit_code.unwrap_or(-1)
+            )
+        } else {
+            format!("读取公钥失败：{detail}")
+        });
+    };
+    Ok(PubkeyList {
+        path,
+        exists: !missing,
+        entries,
+    })
 }
 
 /// 写入结果
@@ -289,4 +478,77 @@ mod tests {
         };
         assert!(deploy_result(&timeout).unwrap_err().contains("超时"));
     }
+
+    #[test]
+    fn parses_authorized_keys_entries() {
+        let e = parse_authorized_line(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILkQ alice@host",
+        )
+        .unwrap();
+        assert_eq!(e.key_type, "ssh-ed25519");
+        assert_eq!(e.comment, "alice@host");
+        assert_eq!(e.options, "");
+        assert!(!e.disabled);
+        assert!(e.fingerprint.starts_with("SHA256:"));
+
+        let opts = parse_authorized_line(
+            "from=\"10.0.0.0/8\",no-pty ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ ops",
+        )
+        .unwrap();
+        assert_eq!(opts.key_type, "ssh-rsa");
+        assert_eq!(opts.options, "from=\"10.0.0.0/8\",no-pty");
+        assert_eq!(opts.comment, "ops");
+
+        let disabled = parse_authorized_line(
+            "# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILkQ old@host",
+        )
+        .unwrap();
+        assert!(disabled.disabled);
+        assert_eq!(disabled.comment, "old@host");
+
+        assert!(parse_authorized_line("").is_none());
+        assert!(parse_authorized_line("# just a comment").is_none());
+        assert!(parse_authorized_line("garbage line").is_none());
+    }
+
+    #[test]
+    fn list_result_handles_missing_and_entries() {
+        let missing = list_result(&out(
+            "PUBKEY_FILE_MISSING /home/alice/.ssh/authorized_keys\n",
+            0,
+        ))
+        .unwrap();
+        assert!(!missing.exists);
+        assert!(missing.entries.is_empty());
+        assert_eq!(missing.path, "/home/alice/.ssh/authorized_keys");
+
+        let got = list_result(&out(
+            "PUBKEY_FILE /root/.ssh/authorized_keys\n\
+             PUBKEY_LINE ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILkQ a@b\n\
+             PUBKEY_LINE \n\
+             PUBKEY_LINE # comment\n",
+            0,
+        ))
+        .unwrap();
+        assert!(got.exists);
+        assert_eq!(got.entries.len(), 1);
+        assert_eq!(got.entries[0].comment, "a@b");
+
+        assert_eq!(
+            list_result(&out(SUDO_REQUIRED, 9)).unwrap_err(),
+            SUDO_REQUIRED
+        );
+        assert!(list_result(&out("PUBKEY_USER_NOT_FOUND", 3))
+            .unwrap_err()
+            .contains("不存在该用户"));
+    }
+
+    #[test]
+    fn list_script_quotes_user() {
+        let s = build_list_script("o'brien");
+        assert!(s.contains("u='o'\\''brien'"));
+        assert!(s.contains("PUBKEY_LINE"));
+        assert!(s.contains(SUDO_REQUIRED));
+    }
+
 }

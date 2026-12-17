@@ -568,6 +568,7 @@ pub fn run() {
             toolbox::toolbox_firewall_remove,
             toolbox::toolbox_firewall_toggle,
             toolbox::toolbox_deploy_pubkey,
+            toolbox::toolbox_list_pubkeys,
             toolbox::toolbox_docker_list,
             toolbox::toolbox_docker_action,
             toolbox::toolbox_docker_network_create,
