@@ -1371,11 +1371,9 @@ function onUpload() {
   if (dirs.length) void uploadLocalPaths(dirs)
   localSelected.value = new Set()
 }
-async function onDownload() {
-  if (!connected.value) { toast('请先建立 SSH 连接', 'warn'); return }
-  const entries = selectedEntries('remote')
-  if (!entries.length) { toast('请先在右侧选择文件', 'warn'); return }
-  const base = localPath.value
+/** 把远端条目下载到指定本地目录：文件直接入队，目录整棵递归（重名自动追加 (1) 后缀） */
+async function downloadEntriesTo(entries: FsEntry[], base: string) {
+  const remoteBase = remotePath.value
   // 目录与文件共用同一张重名表：下载到已有同名文件/文件夹时自动追加 (1)、(2) 后缀
   const taken = await downloadTakenNames(base)
   const dirs = entries.filter(e => e.type === 'dir')
@@ -1384,17 +1382,43 @@ async function onDownload() {
     const localName = pickDownloadName(taken, e.name)
     startTask('down', localName, e.size, {
       localPath: joinPath(base, localName),
-      remotePath: joinPath(remotePath.value, e.name),
+      remotePath: joinPath(remoteBase, e.name),
     })
   }
   // 目录走整棵递归下载（与上传对称）
   if (dirs.length) {
     await downloadRemotePaths(
-      dirs.map(e => joinPath(remotePath.value, e.name)),
+      dirs.map(e => joinPath(remoteBase, e.name)),
       { base, taken },
     )
   }
+}
+
+async function onDownload() {
+  if (!connected.value) { toast('请先建立 SSH 连接', 'warn'); return }
+  const entries = selectedEntries('remote')
+  if (!entries.length) { toast('请先在右侧选择文件', 'warn'); return }
+  await downloadEntriesTo(entries, localPath.value)
   remoteSelected.value = new Set()
+}
+
+/** 右键「下载到…」：弹系统目录面板选落点，只把本次选中的文件/文件夹下到那里；
+ *  不改变顶栏/设置里的默认下载目录（一次性落点），重名同样自动追加 (1) 后缀。 */
+async function downloadToPickedDir(entries: FsEntry[]) {
+  if (!connected.value) { toast('请先建立 SSH 连接', 'warn'); return }
+  if (!entries.length) return
+  if (!isTauri) { toast('浏览器模式下无法选择本机目录', 'warn'); return }
+  try {
+    const picked = await open({ directory: true, title: '选择下载保存目录', defaultPath: localPath.value })
+    if (typeof picked !== 'string' || !picked) return
+    const info = await resolveDownloadDir(picked)
+    if (!info) return
+    await downloadEntriesTo(entries, info.path)
+    remoteSelected.value = new Set()
+    toast(`已开始下载到 ${shortLocal(info.path)}`, 'info', 2200)
+  } catch (e) {
+    toast(String(e), 'warn', 2400)
+  }
 }
 
 /** 把本机绝对路径显示成 ~ 短形式（顶栏空间有限，全路径放不下）；兼容 Windows 反斜杠 */
@@ -2725,6 +2749,7 @@ const ICON = {
   file: 'M14 3H6a2 2 0 00-2 2v14a2 2 0 002 2h12a2 2 0 002-2V9z M14 3v6h6',
   up: 'M12 19V5M5 12l7-7 7 7',
   down: 'M12 5v14M5 12l7 7 7-7',
+  downTo: 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z M12 10v5M9.5 13l2.5 2.5L14.5 13',
   refresh: 'M21 12a9 9 0 11-3-6.7L21 8 M21 3v5h-5',
 }
 
@@ -2770,6 +2795,15 @@ function buildMenu(side: Side, targets: FsEntry[]): MenuItem[] {
         else onDownload()
       },
     })
+    // 远端条目：另给一个「下载到…」——弹系统目录面板选一次性落点（不改默认下载目录）
+    if (!isLocal) {
+      items.push({
+        label: hasDirs ? '下载到…（递归）' : '下载到…',
+        icon: ICON.downTo,
+        disabled: !connected.value,
+        action: () => void downloadToPickedDir(targets),
+      })
+    }
     items.push({ divider: true })
   }
 
