@@ -8,11 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [2.21.0] - 2026-12-17
+## [2.21.1] - 2026-12-17
 
 ### Added
 
+- **Files and folders now have a "Download to…" entry in the context menu**: it opens the system folder picker to choose a one-off destination for this download — files download directly, folders are replicated recursively (including empty directories), and existing names still get a `(1)` / `(2)` suffix. The default download folder in the toolbar and in settings is left untouched
 - **Toolbox "Public Keys" now lets you view existing authorized keys**: click "View existing public keys" to read the target user's `~/.ssh/authorized_keys` (read-only; viewing another user prompts for sudo elevation as needed). Each key shows its algorithm, comment, SHA256 fingerprint and full content with one-click copy; entries with option prefixes or commented out with `#` are labelled accordingly
+
+## [2.21.0] - 2026-12-17
+
+### Added
 
 - **SFTP downloads now support a custom save folder, defaulting to `rhost` inside the system Downloads folder**: the toolbar's "Download to" button opens the system folder picker and remembers the choice, and SFTP settings gain a "Download folder" field (leave empty for the default; supports `~` and paths relative to home, and the folder is created on save). The local file pane's current directory is the download destination, and navigating it also updates the setting
 - **Downloading a file or folder that already exists no longer overwrites it; the new copy gets a `(1)` / `(2)` suffix**: naming matches paste and drag-move (`a.txt → a (1).txt`, `a.tar.gz → a.tar (1).gz`, extensionless or dotfiles → `name (1)`; folders follow the same rule). Names reserved by queued or running downloads are counted when a batch is enqueued; pausing, resuming and retrying the same task keep writing to its original path, so resumable downloads are unaffected
