@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.22.0] - 2026-12-23
+
 ### Added
 
 - **Toolbox "Public Keys" now lets you delete existing authorized keys**: each entry in the existing keys list gains a "Delete" button. After confirmation, the exact line is removed (leading/trailing whitespace ignored; all other lines and comments are kept untouched), and deleting another user's key prompts for sudo elevation as needed. If the file or the target line no longer exists, a notice is shown and the list refreshes. Logins using the removed key are rejected immediately and the deletion cannot be undone
