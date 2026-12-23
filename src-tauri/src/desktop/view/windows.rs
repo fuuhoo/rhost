@@ -37,9 +37,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, HCURSOR, HTCLIENT, HC_ACTION, ICONINFO, IDC_ARROW, LoadCursorW,
     MSLLHOOKSTRUCT, RegisterClassExW, SetCursor, SetWindowPos, SetWindowsHookExW, ShowWindow,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_DROPFILES,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, MA_NOACTIVATE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1315,6 +1316,11 @@ unsafe extern "system" fn window_proc_inner(
             send_pointer(&inner, lparam);
             LRESULT(0)
         }
+        // 鼠标点进远端画面时不要让这个弹窗抢走激活/焦点：
+        // 一旦它成为前台窗口，键盘事件就落到它的窗口过程上，WebView 收不到
+        // 按键，表现为「点了远端画面后键盘不生效」。WS_EX_NOACTIVATE 在
+        // Windows 11 上仍可能被点击激活，这里显式回 MA_NOACTIVATE 兜底。
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
             *inner.buttons.lock().unwrap() |= 1;
             send_pointer(&inner, lparam);
