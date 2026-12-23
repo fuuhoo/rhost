@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Toolbox "Public Keys" now lets you delete existing authorized keys**: each entry in the existing keys list gains a "Delete" button. After confirmation, the exact line is removed (leading/trailing whitespace ignored; all other lines and comments are kept untouched), and deleting another user's key prompts for sudo elevation as needed. If the file or the target line no longer exists, a notice is shown and the list refreshes. Logins using the removed key are rejected immediately and the deletion cannot be undone
+- **SFTP settings gain a download filter (`sftpDownloadFilter`)**: one glob per line (`*` and `?` only, matched case-insensitively against file names, e.g. `*.log`). Matching files are skipped during download without creating a task and a count notice is shown; the filter also applies to recursive folder downloads and cross-pane paste downloads, and no empty folder skeleton is created when every file inside is filtered out. The existing upload blacklist is now labelled "Upload blacklist glob" in settings, with the two applying to upload and download respectively
+- **The workbench bottom file dock now appears automatically once connected**: it stays hidden while not connected and shows up after the connection is established; duplicate search and file-panel shortcut buttons were removed from the title bar and the monitor panel header (keyboard shortcuts and in-dock entries remain)
+- **Group view gains expand-all / collapse-all, and expanded host rows now have Edit and Delete buttons**: an "Expand all / Collapse all" button sits next to the "Groups" button in the toolbar; hovering a host row reveals Edit (opens the connection editor) and a two-step Delete (also closes any open session for that host)
+
+### Fixed
+
+- **SFTP transfer history is now listed newest first**: the most recently queued task appears at the top, and running tasks are no longer buried under completed ones
+- **SFTP inline rename now automatically focuses the input and selects the original name**: fixed the focus failure caused by the rename input living inside a list loop
+
 ## [2.21.1] - 2026-12-17
 
 ### Added
