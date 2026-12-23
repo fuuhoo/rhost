@@ -209,6 +209,9 @@ export interface AppSettings {
   /** 上传黑名单 glob，一行一条，命中则跳过不创建任务
    *  （前端消费：DockPanel isBlacklistedName，仅上传方向；只支持 * 与 ?） */
   sftpBlacklist: string
+  /** 下载过滤 glob，一行一条，命中则跳过不创建下载任务（含目录递归下载与跨侧粘贴下载；
+   *  前端消费：DockPanel isDownloadFilteredName，仅下载方向；只支持 * 与 ?） */
+  sftpDownloadFilter: string
   /** 文件树显示以 . 开头的隐藏文件（本地/远端两侧均生效） */
   sftpShowHidden: boolean
   /** 显示「本地」文件栏。关闭后 SFTP 只剩远端一栏（本机侧的新建/重命名/删除与
@@ -347,6 +350,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sftpIdleTimeoutSec: 300,
   sftpVerifyHash: false,
   sftpBlacklist: '.DS_Store\nThumbs.db',
+  sftpDownloadFilter: '',
   sftpShowHidden: true,
   sftpShowLocalPane: false,
   sftpDownloadDir: '',

@@ -112,7 +112,15 @@ type EditKind = 'mkdir' | 'mkfile' | 'rename'
 interface EditState { side: Side; kind: EditKind; origName?: string }
 const edit = ref<EditState | null>(null)
 const editName = ref('')
-const editInput = ref<HTMLInputElement | null>(null)
+const editInput = ref<HTMLInputElement | HTMLInputElement[] | null>(null)
+
+/** 重命名输入框位于 v-for 内，Vue 会把模板 ref 收成数组；统一取首个可用元素 */
+function focusEditInput(input: HTMLInputElement | HTMLInputElement[] | null, select: boolean) {
+  const el = Array.isArray(input) ? input[0] : input
+  if (!el) return
+  el.focus()
+  if (select) el.select()
+}
 
 /** 开始编辑：新建类名空；重命名回填原名并全选 */
 function startEdit(side: Side, kind: EditKind, target?: FsEntry) {
@@ -124,8 +132,7 @@ function startEdit(side: Side, kind: EditKind, target?: FsEntry) {
     editName.value = ''
   }
   nextTick(() => {
-    editInput.value?.focus()
-    if (kind === 'rename') editInput.value?.select()
+    focusEditInput(editInput.value, kind === 'rename')
   })
 }
 
@@ -746,7 +753,17 @@ function verifyRan(t: Transfer) {
  *  只支持 * 与 ? 两个通配符，按**文件名**（不含目录）匹配且大小写不敏感——macOS
  *  与 Windows 目录里常混有 .DS_Store / Thumbs.db 这类系统文件，故设置项缺省就带这两条 */
 function isBlacklistedName(name: string): boolean {
-  const patterns = String(savedSettings.sftpBlacklist ?? '')
+  return matchesGlobList(savedSettings.sftpBlacklist, name)
+}
+
+/** 下载过滤（设置项 sftpDownloadFilter，一行一条 glob）：命中的文件不创建下载任务。
+ *  匹配规则与上传黑名单一致（按文件名、大小写不敏感，仅支持 * 与 ?），仅作用于下载方向 */
+function isDownloadFilteredName(name: string): boolean {
+  return matchesGlobList(savedSettings.sftpDownloadFilter, name)
+}
+
+function matchesGlobList(raw: string | undefined, name: string): boolean {
+  const patterns = String(raw ?? '')
     .split('\n')
     .map(p => p.trim())
     .filter(p => p !== '')
@@ -771,15 +788,18 @@ const pendingCount = computed(() => transfers.value.filter(t => t.status === 'pe
 const pausedCount = computed(() => transfers.value.filter(t => t.status === 'paused').length)
 const successCount = computed(() => transfers.value.filter(t => t.status === 'success').length)
 
-/* 筛选：全部 / 上传 / 下载 / 已完成 */
+/* 筛选：全部 / 上传 / 下载 / 已完成；倒序展示，最新入队的任务排在最上面 */
 const queueFilter = ref<'all' | 'up' | 'down' | 'done'>('all')
 const filteredTransfers = computed(() => {
   const f = queueFilter.value
-  return transfers.value.filter(t =>
-    f === 'all' ? true
-    : f === 'done' ? t.status === 'success'
-    : t.dir === f,
-  )
+  return transfers.value
+    .filter(t =>
+      f === 'all' ? true
+      : f === 'done' ? t.status === 'success'
+      : t.dir === f,
+    )
+    .slice()
+    .reverse()
 })
 
 /* 传输记录浮层：由顶栏按钮点开，绝对定位覆盖在文件区右上，不再常驻底部占空间。
@@ -1378,7 +1398,18 @@ async function downloadEntriesTo(entries: FsEntry[], base: string) {
   const taken = await downloadTakenNames(base)
   const dirs = entries.filter(e => e.type === 'dir')
   const files = entries.filter(e => e.type !== 'dir')
+  // 下载过滤：命中的文件跳过不入队，并汇总提示（过滤规则在设置 → SFTP）
+  let blocked = 0
   for (const e of files) {
+    if (!isDownloadFilteredName(e.name)) continue
+    blocked++
+    reportLog('info', SFTP_TRANSFER_BLOCKED, '下载命中过滤规则，未创建任务', {
+      name: e.name, size: e.size, dir: 'down', reason: 'download_filter',
+      from: joinPath(remotePath.value, e.name),
+    })
+  }
+  for (const e of files) {
+    if (isDownloadFilteredName(e.name)) continue
     const localName = pickDownloadName(taken, e.name)
     startTask('down', localName, e.size, {
       localPath: joinPath(base, localName),
@@ -1392,6 +1423,7 @@ async function downloadEntriesTo(entries: FsEntry[], base: string) {
       { base, taken },
     )
   }
+  if (blocked) toast(`${blocked} 个文件命中下载过滤规则，未创建任务`, 'info', 2200)
 }
 
 async function onDownload() {
@@ -1599,6 +1631,7 @@ async function downloadRemotePaths(
   let enqueued = 0
   let emptyDirs = 0
   let bytes = 0
+  let filtered = 0
   const failed: string[] = []
   // 先枚举全部目录树再入队：批次号要覆盖整批任务，规模提示也要先知道总量
   const plan: { name: string; size: number; localPath: string; remotePath: string }[] = []
@@ -1611,6 +1644,16 @@ async function downloadRemotePaths(
       failed.push(`${baseNameOf(p)}：${String(e)}`)
       continue
     }
+    // 下载过滤：命中的文件跳过；若目录原本有文件但全部被过滤，则不创建空目录骨架
+    const keep = walk.files.filter(f => {
+      if (!isDownloadFilteredName(baseNameOf(f.rel))) return true
+      filtered++
+      reportLog('info', SFTP_TRANSFER_BLOCKED, '下载命中过滤规则，未创建任务', {
+        name: f.rel, size: f.size, dir: 'down', reason: 'download_filter', from: f.abs,
+      })
+      return false
+    })
+    if (!keep.length && walk.files.length) continue
     // 落点已有同名文件夹（含在飞任务预留）时整棵改名为「name (1)」，
     // 避免新旧内容混在同一目录；根目录新建，下面的文件自然也不会撞名
     const localName = pickDownloadName(taken, walk.name)
@@ -1624,9 +1667,9 @@ async function downloadRemotePaths(
         failed.push(`${walk.name}：${String(e)}`)
         continue
       }
-      if (!walk.files.length) emptyDirs++
+      if (!keep.length) emptyDirs++
     }
-    for (const f of walk.files) {
+    for (const f of keep) {
       plan.push({
         name: walk.isDir ? `${localName}/${f.rel}` : localName,
         size: f.size,
@@ -1637,6 +1680,7 @@ async function downloadRemotePaths(
     }
   }
   if (!plan.length) {
+    if (filtered) toast(`${filtered} 个文件命中下载过滤规则，未创建任务`, 'info', 2200)
     if (failed.length) {
       toast(`${failed.length} 项未能加入队列：${failed[0]}`, 'warn', 3200)
       reportLog('warn', SFTP_TRANSFER_FAILED, '目录下载准备失败', {
@@ -1667,6 +1711,7 @@ async function downloadRemotePaths(
       'info', 5200,
     )
   }
+  if (filtered) toast(`${filtered} 个文件命中下载过滤规则，未创建任务`, 'info', 2200)
   if (failed.length) {
     toast(`${failed.length} 项未能加入队列：${failed[0]}`, 'warn', 3200)
     reportLog('warn', SFTP_TRANSFER_FAILED, '目录下载准备失败', {
@@ -2359,6 +2404,12 @@ async function pasteTargets(side: Side) {
       if (dir === 'up' && isBlacklistedName(j.name)) {
         reportLog('info', SFTP_TRANSFER_BLOCKED, '上传命中黑名单，未创建任务', {
           name: j.name, size: j.size, dir, reason: 'blacklist', from: j.src,
+        })
+        continue
+      }
+      if (dir === 'down' && isDownloadFilteredName(j.name)) {
+        reportLog('info', SFTP_TRANSFER_BLOCKED, '下载命中过滤规则，未创建任务', {
+          name: j.name, size: j.size, dir, reason: 'download_filter', from: j.src,
         })
         continue
       }

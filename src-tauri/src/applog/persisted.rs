@@ -217,6 +217,8 @@ pub(crate) struct SettingsSection {
     sftp_idle_timeout_sec: i64,
     sftp_verify_hash: bool,
     sftp_blacklist: String,
+    /// 下载过滤 glob（一行一条，命中则跳过不创建下载任务；纯前端过滤，Rust 只负责持久化）
+    sftp_download_filter: String,
     sftp_show_hidden: bool,
     /// SFTP 面板是否显示「本地」文件栏（关闭后只剩远端一栏，纯前端布局开关）
     sftp_show_local_pane: bool,
@@ -322,6 +324,7 @@ impl Default for SettingsSection {
             sftp_idle_timeout_sec: 300,
             sftp_verify_hash: false,
             sftp_blacklist: ".DS_Store\nThumbs.db".into(),
+            sftp_download_filter: String::new(),
             sftp_show_hidden: true,
             sftp_show_local_pane: false,
             sftp_download_dir: String::new(),

@@ -419,7 +419,8 @@ const PANELS: PanelDef[] = [
         rows: [
           { key: 'sftpIdleTimeoutSec', title: 'SFTP 会话空闲超时', desc: 'SFTP 子通道长时间没有文件操作时自动关闭释放资源，不会断开 SSH 终端会话，后续传输会自动重建通道；填 0 表示不自动关闭。切换该设置立即作用于当前活动会话，其余标签页在下次激活时生效', kind: 'number', width: 130, min: 0, step: 10, unit: ' 秒', keywords: 'sftp 会话 空闲 超时 自动关闭 释放 通道 重建' },
           { key: 'sftpVerifyHash', title: '传输完成后完整性 Hash 校验', desc: '文件完整传完后，对两侧整文件各算一次 SHA256 比对：不一致任务判「校验失败」并记录失败日志（目标文件保持已写入内容，不自动删除）；0 字节文件跳过校验；断点校验方式选 SHA256 时本项自动强制开启。开启会增加 CPU 与 IO 开销', kind: 'switch', keywords: 'sftp 完整性 hash sha256 校验 哈希 完成 异常 cpu io' },
-          { key: 'sftpBlacklist', title: '文件黑名单 glob 过滤列表', desc: '上传文件时，文件名匹配黑名单规则将自动跳过，不创建上传任务，一行一条 glob 表达式；仅支持 * 与 ? 通配，按文件名（不含目录）大小写不敏感匹配，只作用于上传方向', kind: 'textarea', placeholder: '例如：*.tmp', keywords: 'sftp 黑名单 过滤 glob 跳过 上传 DS_Store Thumbs.db 排除 ignore' },
+          { key: 'sftpBlacklist', title: '上传黑名单 glob 过滤列表', desc: '上传文件时，文件名匹配黑名单规则将自动跳过，不创建上传任务，一行一条 glob 表达式；仅支持 * 与 ? 通配，按文件名（不含目录）大小写不敏感匹配，只作用于上传方向', kind: 'textarea', placeholder: '例如：*.tmp', keywords: 'sftp 黑名单 过滤 glob 跳过 上传 DS_Store Thumbs.db 排除 ignore' },
+          { key: 'sftpDownloadFilter', title: '下载过滤 glob 列表', desc: '下载文件时，文件名匹配过滤规则将自动跳过，不创建下载任务，一行一条 glob 表达式；仅支持 * 与 ? 通配，按文件名（不含目录）大小写不敏感匹配，只作用于下载方向（含目录递归下载与跨侧粘贴下载）；目录内文件全部被过滤时不创建空目录', kind: 'textarea', placeholder: '例如：*.log', keywords: 'sftp 下载 过滤 黑名单 glob 跳过 排除 后缀 log ignore filter' },
         ],
       },
       {
