@@ -1,21 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { appWindow, detectPlatform } from '../../lib/tauri'
-import { comboParts, fmtCombo } from '../../lib/keyHint'
+import { comboParts } from '../../lib/keyHint'
 import AppLogo from '../AppLogo.vue'
 import { showNewConn } from '../../stores/hosts'
 import { savedSettings, showSettings } from '../../stores/settings'
 import { showPalette, showToolbox } from '../../lib/uiBus'
-import { toast } from '../../composables/useToast'
 import {
-  activeSession, appView, dockVisible, monitorVisible, openDock, rightPanelVisible, searchTick, toggleDock,
+  activeSession, appView, dockVisible, monitorVisible, rightPanelVisible, toggleDock,
 } from '../../stores/session'
 
 // macOS 由原生 Overlay 红绿灯渲染（左侧安全区）；Windows/Linux 前端自绘右侧窗口按钮
 const showWinCtrl = detectPlatform() !== 'macos'
 
 // 快捷键提示跟随设置里的绑定值与当前平台（mac 显示 ⌘，Windows/Linux 显示 Ctrl）
-const findHint = computed(() => fmtCombo(savedSettings['key.find']))
 const paletteKeys = computed(() => comboParts(savedSettings['key.palette']))
 
 async function onClose() {
@@ -35,15 +33,6 @@ function onNew() {
 
 function goHome() {
   appView.value = 'home'
-}
-
-function onSearch() {
-  searchTick.value++
-}
-
-function onSftp() {
-  openDock('sftp')
-  toast('已打开「文件」面板', 'info', 1600)
 }
 
 function onToolbox() {
@@ -72,16 +61,6 @@ function onSettings() {
     <button class="tb-btn primary" title="新建连接" @click="onNew">
       <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
       <span class="btn-text">新建</span>
-    </button>
-
-    <!-- 搜索 -->
-    <button class="tb-btn" :title="`搜索日志 (${findHint})`" @click="onSearch">
-      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-    </button>
-
-    <!-- SFTP -->
-    <button class="tb-btn" title="打开文件面板（SFTP）" @click="onSftp">
-      <svg viewBox="0 0 24 24"><path d="M4 7a2 2 0 012-2h3l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H6a2 2 0 01-2-2V7z"/></svg>
     </button>
 
     <!-- 工具箱：Docker / 防火墙 / 端口 / 网络 / 公钥 / 日志 / 时间 / 软件源 -->

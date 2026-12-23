@@ -5,7 +5,7 @@ import { copyText } from '../../stores/keys'
 import {
   METRICS_HEARTBEAT_MS, activeHost, activeHostInfo, activeMetrics, activeNetHist,
   activeReconnectAttempt, activeSession, isDesktopSession, isExternalSession, monitorVisible,
-  connected, disconnectSession, metricsHeartbeat, metricsIoOn, openDock, reconnectTick,
+  connected, disconnectSession, metricsHeartbeat, metricsIoOn, reconnectTick,
   startMetrics, stopMetrics, clearNetHist,
 } from '../../stores/session'
 import { savedSettings } from '../../stores/settings'
@@ -633,13 +633,6 @@ async function onDisconnect() {
           <path d="M21 3v5h-5"/>
           <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/>
           <path d="M8 16H3v5"/>
-        </svg>
-      </button>
-      <button class="ri-icon-btn" title="打开 SFTP 文件管理"
-              @click="openDock(); toast('已打开 SFTP 文件管理', 'info', 1600)">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
         </svg>
       </button>
       <button class="ri-icon-btn danger" title="断开连接" @click="onDisconnect">

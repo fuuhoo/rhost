@@ -63,7 +63,7 @@ onUnmounted(onUp)
 
     <div class="panel-head">
       <div class="panel-title"><span class="title-text">监控</span></div>
-      <!-- MonitorPane 通过 Teleport 注入的操作按钮（重连 / 自动刷新 / SFTP / 断开） -->
+      <!-- MonitorPane 通过 Teleport 注入的操作按钮（重连 / 自动刷新 / 断开） -->
       <div id="mp-head-actions" class="panel-actions" />
       <button class="close-btn" title="折叠监控面板" @click="monitorVisible = false">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"

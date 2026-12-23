@@ -6,7 +6,7 @@ import TerminalPane from '../components/wb/TerminalPane.vue'
 import DesktopPane from '../components/wb/DesktopPane.vue'
 import DockPanel from '../components/wb/DockPanel.vue'
 import QuickConnectModal from '../components/wb/QuickConnectModal.vue'
-import { activeSession, hideChromeWhenFullscreen, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
+import { activeSession, connected, hideChromeWhenFullscreen, dockVisible, isDesktopSession, monitorVisible, sftpFillActive } from '../stores/session'
 
 /** 活动会话是远程桌面（VNC / RDP）时切换到画布渲染器 */
 const activeIsDesktop = computed(() => {
@@ -33,8 +33,9 @@ const activeIsDesktop = computed(() => {
         <!-- 远程桌面（VNC / RDP）：画布渲染器，与终端互斥 -->
         <DesktopPane v-show="!sftpFillActive && activeIsDesktop" />
 
-        <!-- 远程桌面会话不需要底部的文件管理面板：整块屏幕留给画面 -->
-        <DockPanel v-show="(dockVisible || sftpFillActive) && !activeIsDesktop" />
+        <!-- 远程桌面会话不需要底部的文件管理面板：整块屏幕留给画面；
+             未建立连接时也隐藏，连上后随 dockVisible 自动出现 -->
+        <DockPanel v-show="connected && (dockVisible || sftpFillActive) && !activeIsDesktop" />
       </main>
     </div>
 
