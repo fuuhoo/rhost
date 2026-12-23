@@ -27,6 +27,7 @@ use crate::desktop::connect_trace::ConnectTrace;
 use crate::desktop::{
     keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, DesktopSnapshot, Rect,
 };
+use crate::desktop::pacing::{flush_due, try_send_frame, Batch, RETRY_GAP, SendOutcome};
 
 /// RDP 连接选项（对标 motty 的「画质与带宽」类设置）
 #[derive(Debug, Clone, Copy)]
@@ -325,6 +326,62 @@ fn us_scancode(ch: char) -> Option<(u8, bool)> {
         }
     }
     None
+}
+
+/// 一个可打印字符的「按下」事件序列（必要时自动补 Shift 按下/抬起）
+///
+/// `shift_held` 是本机此刻是否已按住 Shift：按住时由本机那次 Shift 按下负责，
+/// 这里不再重复补；未按住时补齐的一组在本次按下结束后立刻抬起，不留下粘键。
+fn char_press_events(sc: u8, needs_shift: bool, shift_held: bool) -> SmallVec<[FastPathInputEvent; 4]> {
+    let mut out = SmallVec::new();
+    let add_shift = needs_shift && !shift_held;
+    if add_shift {
+        out.push(FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2a));
+    }
+    out.push(FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), sc));
+    if add_shift {
+        out.push(FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x2a));
+    }
+    out
+}
+
+/// 字符 → 按下 + 抬起事件序列（用于 IME 提交 / 粘贴文本）
+///
+/// 与单键一致：**能在 US 布局上找到扫描码的字符必须走扫描码**——Windows
+/// 侧的 RDP 服务端基本不处理 Unicode 键盘事件，只发 Unicode 会被直接丢掉，
+/// 表现为「输入法/中文系统下键盘完全打不进字」。查不到扫描码的非 ASCII
+/// 字符（中文等）才退回 Unicode 事件（服务端支持时可用）。
+fn char_text_events(ch: char, shift_held: bool) -> SmallVec<[FastPathInputEvent; 4]> {
+    let mut out = SmallVec::new();
+    // 文本里的控制字符按对应物理键发：换行/回车 = Enter，制表符 = Tab，退格 = Backspace
+    let control = match ch {
+        '\n' | '\r' => Some(0x1c),
+        '\t' => Some(0x0f),
+        '\u{8}' => Some(0x0e),
+        _ => None,
+    };
+    if let Some(sc) = control {
+        out.push(FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), sc));
+        out.push(FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, sc));
+        return out;
+    }
+    if let Some((sc, needs_shift)) = us_scancode(ch) {
+        out.extend(char_press_events(sc, needs_shift, shift_held));
+        out.push(FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, sc));
+        return out;
+    }
+    let cp = ch as u32;
+    if cp != 0 && cp <= 0xffff {
+        out.push(FastPathInputEvent::UnicodeKeyboardEvent(
+            KeyboardFlags::empty(),
+            cp as u16,
+        ));
+        out.push(FastPathInputEvent::UnicodeKeyboardEvent(
+            KeyboardFlags::RELEASE,
+            cp as u16,
+        ));
+    }
+    out
 }
 
 /// 指针形状帧头：`[kind:u8][w:u16][h:u16][hotspot_x:u16][hotspot_y:u16]`
@@ -668,20 +725,12 @@ impl DesktopSession for RdpSession {
                 if is_single {
                     if let Some((sc, needs_shift)) = us_scancode(single.unwrap()) {
                         let shift_held = self.shift.lock().map(|s| *s).unwrap_or(false);
-                        // 远端没按住 Shift 而这个字符需要：按下前补一个 Shift
-                        if needs_shift && !shift_held {
-                            events.push(FastPathInputEvent::KeyboardEvent(
-                                KeyboardFlags::empty(),
-                                0x2a,
-                            ));
-                        }
-                        events.push(FastPathInputEvent::KeyboardEvent(flags, sc));
-                        // 抬起后补一个 Shift（只补自己加的那个）
-                        if needs_shift && !shift_held && down {
-                            events.push(FastPathInputEvent::KeyboardEvent(
-                                KeyboardFlags::RELEASE,
-                                0x2a,
-                            ));
+                        if down {
+                            // 按下：需要 Shift 且远端此刻没按住时，补一组 Shift 按下/抬起。
+                            // 抬起事件绝不能补 Shift（否则只按下不抬起，远端 Shift 会粘住）
+                            events.extend(char_press_events(sc, needs_shift, shift_held));
+                        } else {
+                            events.push(FastPathInputEvent::KeyboardEvent(flags, sc));
                         }
                         self.send_fastpath(events);
                         return Ok(());
@@ -710,27 +759,22 @@ impl DesktopSession for RdpSession {
                 RdpInputEvent::FastPath(SmallVec::from_iter([fast]))
             }
             DesktopInput::Text { text } => {
-                // 文本：逐字符发 Unicode 键盘事件（按下 + 抬起）
+                // 文本：逐字符发「按键」事件（按下 + 抬起）
+                //
+                // ASCII 可打印字符与控制字符必须走扫描码：Windows 侧的 RDP
+                // 服务端基本不处理 Unicode 键盘事件，IME 提交的文本若只发
+                // Unicode 会被丢掉（中文系统下所有按键都经 IME 提交，表现为
+                // 键盘完全失效）。非 ASCII 字符没有扫描码，才退回 Unicode。
                 //
                 // **分批由调用方做**（`desktop_input` 命令层按 8 个字符一批、
                 // 批间让出）：一整串一次灌进去会塞满协议栈的有界输入队列，
                 // 队列满时事件被静默丢弃，远端收到的字符会乱序（中间一段被
                 // 尾段的字符顶掉，长度不变）。这里只负责把**一批**字符变成
-                // unicode 事件。
+                // 事件。
+                let shift_held = self.shift.lock().map(|s| *s).unwrap_or(false);
                 let mut events: SmallVec<[FastPathInputEvent; 4]> = SmallVec::new();
                 for ch in text.chars() {
-                    let cp = ch as u32;
-                    if cp == 0 || cp > 0xffff {
-                        continue;
-                    }
-                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                        KeyboardFlags::empty(),
-                        cp as u16,
-                    ));
-                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                        KeyboardFlags::RELEASE,
-                        cp as u16,
-                    ));
+                    events.extend(char_text_events(ch, shift_held));
                 }
                 self.send_fastpath(events);
                 return Ok(());
@@ -878,6 +922,41 @@ mod tests {
         assert_eq!(us_scancode('Z'), Some((0x2c, true)));
         // 非 ASCII 字符没有 US 布局扫描码：走 Unicode 事件
         assert_eq!(us_scancode('中'), None);
+    }
+
+    #[test]
+    fn 文本里的_ascii_走扫描码而非_unicode() {
+        let key = |flags, sc| FastPathInputEvent::KeyboardEvent(flags, sc);
+        let unicode = |flags, cp| FastPathInputEvent::UnicodeKeyboardEvent(flags, cp);
+        // 普通字母：按下 + 抬起
+        assert_eq!(
+            char_text_events('a', false).as_slice(),
+            &[key(KeyboardFlags::empty(), 0x1e), key(KeyboardFlags::RELEASE, 0x1e)]
+        );
+        // 大写且本机没按 Shift：自动补一组 Shift
+        assert_eq!(
+            char_text_events('A', false).as_slice(),
+            &[
+                key(KeyboardFlags::empty(), 0x2a),
+                key(KeyboardFlags::empty(), 0x1e),
+                key(KeyboardFlags::RELEASE, 0x2a),
+                key(KeyboardFlags::RELEASE, 0x1e),
+            ]
+        );
+        // 本机已按 Shift：不重复补
+        assert_eq!(
+            char_text_events('A', true).as_slice(),
+            &[key(KeyboardFlags::empty(), 0x1e), key(KeyboardFlags::RELEASE, 0x1e)]
+        );
+        // 换行 = Enter；中文没有扫描码，退回 Unicode
+        assert_eq!(char_text_events('\n', false).as_slice(), &[key(KeyboardFlags::empty(), 0x1c), key(KeyboardFlags::RELEASE, 0x1c)]);
+        assert_eq!(
+            char_text_events('中', false).as_slice(),
+            &[
+                unicode(KeyboardFlags::empty(), 0x4e2d),
+                unicode(KeyboardFlags::RELEASE, 0x4e2d),
+            ]
+        );
     }
 
     #[test]
@@ -1033,146 +1112,7 @@ mod tests {
         assert_eq!(physical_size_mm(1280, 0), 0);
     }
 
-    #[test]
-    fn 首屏碎块等拼完整再出帧() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        // 第一块只占 5%：还在首屏，按大范围重绘等待（最后一块后 12ms）
-        b.note(t0 + Duration::from_millis(2), 0.05);
-        assert_eq!(
-            b.flush_at,
-            Some(t0 + Duration::from_millis(14)),
-            "碎块到达后应多等一会儿，别 3ms 就成半成品帧"
-        );
-        // 陆续拼到 30%：仍然按大范围重绘等待
-        b.note(t0 + Duration::from_millis(4), 0.30);
-        assert_eq!(b.flush_at, Some(t0 + Duration::from_millis(16)));
-        // 拼到 90%（整屏基本完整）：改走短静默，尽快呈现整片画面
-        b.note(t0 + Duration::from_millis(6), 0.90);
-        assert_eq!(b.flush_at, Some(t0 + Duration::from_millis(9)));
-    }
 
-    #[test]
-    fn 大范围重绘也有最大等待上限() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        // 每 5ms 来一块、始终只拼到一半：第 100ms 必须兜底出帧，不能无限等
-        for i in 0..20 {
-            b.note(t0 + Duration::from_millis(5 * i), 0.5);
-        }
-        assert_eq!(
-            b.flush_at,
-            Some(t0 + Duration::from_millis(100)),
-            "大范围重绘不能超过 100ms 还不呈现"
-        );
-    }
-
-    #[test]
-    fn 首屏整屏呈现后立刻来的碎块仍按首屏节奏() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        // 尺寸变化后第一条更新往往就是整屏快照：呈现完它只记下「整屏呈现过」
-        b.note(t0, 1.0);
-        b.finish();
-        assert!(
-            b.initial_pending,
-            "单凭一批覆盖整屏不能退出首屏照料（否则后续碎块全走普通档）"
-        );
-        // 紧接着到达的碎块（同一次首屏绘制的后续部分）仍按大合并窗口
-        let t1 = t0 + Duration::from_millis(10);
-        b.note(t1, 0.1);
-        assert_eq!(b.flush_at, Some(t1 + LARGE_QUIET_GAP));
-    }
-
-    #[test]
-    fn 首屏呈现后静默一段时间再来的变化走普通节奏() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        b.note(t0, 1.0);
-        b.finish();
-        // 静默超过 INITIAL_SETTLE 后的更新属于普通交互
-        let t1 = t0 + INITIAL_SETTLE + Duration::from_millis(100);
-        b.note(t1, 0.5);
-        assert!(!b.initial_pending, "首屏呈现且静默后应退出照料");
-        assert_eq!(b.flush_at, Some(t1 + QUIET_GAP));
-    }
-
-    #[test]
-    fn 首屏照料有兜底窗口() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        let t1 = t0 + INITIAL_WINDOW + Duration::from_millis(1);
-        b.note(t1, 0.02);
-        assert!(!b.initial_pending, "超过兜底窗口后不再按首屏合并");
-        assert_eq!(b.flush_at, Some(t1 + QUIET_GAP));
-    }
-
-    #[test]
-    fn 首屏完成后大范围更新也走短节奏() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        b.note(t0, 1.0);
-        b.finish();
-        // 首屏整屏呈现后静默 400ms：之后滚动/拖窗口属于普通交互
-        let base = t0 + Duration::from_millis(400);
-        for i in 0..6 {
-            b.note(base + Duration::from_millis(2 * i), 0.5);
-        }
-        assert!(!b.initial_pending);
-        // 第一块在 base，最近一块在 base+10ms：静默到 base+13ms，上限 base+16ms
-        assert_eq!(
-            b.flush_at,
-            Some(base + Duration::from_millis(13)),
-            "普通大范围更新应按短静默快出帧"
-        );
-    }
-
-    #[test]
-    fn 首屏完成后小变化恢复短静默() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        b.note(t0, 1.0);
-        b.finish();
-        let t1 = t0 + Duration::from_millis(400);
-        b.note(t1, 0.02);
-        assert!(!b.initial_pending);
-        assert_eq!(
-            b.flush_at,
-            Some(t1 + QUIET_GAP),
-            "普通小变化应保持低延迟"
-        );
-    }
-
-    #[test]
-    fn 普通交互最多等十六毫秒() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        b.note(t0, 1.0);
-        b.finish();
-        // 先等首屏静默期过去，再让一大片小变化一块接一块不断来
-        let base = t0 + Duration::from_millis(400);
-        b.note(base, 0.02);
-        assert!(!b.initial_pending);
-        for i in 1..8 {
-            b.note(base + Duration::from_millis(2 * i), 0.03);
-        }
-        // 第一块在 base，最近一块在 base+14：静默到 base+17，但上限 base+16 更早
-        assert_eq!(b.flush_at, Some(base + MAX_HOLD));
-    }
-
-    #[test]
-    fn 统计周期不截断未到期的合并窗口() {
-        let t0 = Instant::now();
-        let mut b = Batch::new(t0);
-        // 统计周期在 t0+5s 醒来；本批第一块在 t0+5s-1ms 到达（首屏档静默 12ms）
-        let note_at = t0 + Duration::from_secs(5) - Duration::from_millis(1);
-        b.note(note_at, 0.05);
-        assert_eq!(b.flush_at, Some(note_at + LARGE_QUIET_GAP));
-        // 统计 tick 到点（t0+5s）时本批还差 11ms 才到期：不应判定该出帧
-        assert!(!flush_due(&b, t0 + Duration::from_secs(5)));
-        // 到点（含恰好等于）才该出帧
-        assert!(flush_due(&b, note_at + LARGE_QUIET_GAP));
-    }
 }
 
 /// 会话主循环：建客户端 → 跑协议栈 + 事件循环。
@@ -1599,158 +1539,9 @@ fn clamp_channel(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
-/// 出帧节奏：把一段时间内到达的变化合成一帧
-///
-/// 协议栈把画面切成小块逐个送来（AVC 通道是 64×64 的方块，位图通道是 128 行的
-/// 横条）；每来一块就编码一帧、传一帧，渲染侧就得跟着重画一次——画面于是
-/// 「一格一格」地变。
-///
-/// 这里按两档节奏合并：
-///
-/// - **普通交互**（包括滚动、拖窗口这类大范围更新）：最后一块到达后再等
-///   3ms 静默就出帧，最晚从第一块算起 16ms（≈60 帧/秒）。把同一批网络包
-///   里的相邻脏块并进一帧，又不会明显增加延迟；空闲时不排任何定时器，
-///   也就不会有轮询。
-/// - **首屏照料**（刚连上、刚换分辨率，服务端还在把第一幅画面拆成多批送来）：
-///   若按 16ms 出帧，屏幕上就只出现刚拼好的一排格子，看起来像格子一帧一帧
-///   刷过去。这一档给更宽的合并窗口（静默 12ms / 最多 100ms），并在本批
-///   累计脏区基本拼满整屏（≥85%）后立刻出帧——画面整片出现，而不是逐排补。
-///
-/// 首屏照料**不是**「拼完整过一次就退出」：服务端在尺寸变化后第一条更新往往
-/// 就是整屏快照（覆盖 100%），按覆盖退出的结果是登录页真正逐块到达的那些
-/// 更新全走普通档，首屏档形同虚设。退出条件按时间/静默走：首屏整屏呈现过
-/// 之后静默满 [`INITIAL_SETTLE`]，或首屏照料超过 [`INITIAL_WINDOW`] 兜底窗口。
-/// 之后即便整屏重绘（滚动、拖窗口）也走普通档——不能把持续的大范围更新
-/// 压成 10 帧/秒，那正是「不跟手」的来源。
-const QUIET_GAP: Duration = Duration::from_millis(3);
-const MAX_HOLD: Duration = Duration::from_millis(16);
-const LARGE_QUIET_GAP: Duration = Duration::from_millis(12);
-const LARGE_MAX_HOLD: Duration = Duration::from_millis(100);
-/// 本批累计脏区覆盖率达到它，这一屏基本拼完整了，尽快出帧
-const COMPLETE_COVERAGE: f64 = 0.85;
-/// 首屏照料兜底窗口：连接/换分辨率后最多照顾这么久
-const INITIAL_WINDOW: Duration = Duration::from_secs(8);
-/// 首屏整屏呈现过之后，静默这么久没有新变化就退出首屏照料
-const INITIAL_SETTLE: Duration = Duration::from_millis(300);
-/// 通道满之后隔多久再试送扣住的帧
-const RETRY_GAP: Duration = Duration::from_millis(5);
 /// `DesktopSize` 之后等真实像素块的兜底时间：服务端迟迟不发整屏重刷时，
 /// 到点把 resize 留下的空白画面发出去，别一直停在旧画面/全黑
 const BLANK_GUARD: Duration = Duration::from_millis(300);
-
-/// 一批变化的合并状态
-///
-/// 每次收到画面更新都调用 [`Batch::note`] 重算 `flush_at`；定时器到点出帧后
-/// 调 [`Batch::finish`] 清空。
-struct Batch {
-    /// 本批第一块变化到达的时刻（用来兜住最大等待）
-    first: Option<Instant>,
-    /// 本批最近一块变化到达的时刻（用来算静默间隙）
-    last: Option<Instant>,
-    /// 本批累计见过的最大脏区覆盖率（比例只会随合并越来越大）
-    coverage: f64,
-    /// 下一帧的发出时刻
-    flush_at: Option<Instant>,
-    /// 刚连上/刚换分辨率：还在首屏照料期
-    initial_pending: bool,
-    /// 首屏照料起点（兜底窗口）
-    initial_at: Instant,
-    /// 最近一次收到变化的时刻（**不**随出帧清空：用来判断静默）
-    last_note: Option<Instant>,
-    /// 首屏已经整屏呈现过至少一次
-    initial_full: bool,
-}
-
-impl Batch {
-    fn new(now: Instant) -> Self {
-        Self {
-            first: None,
-            last: None,
-            coverage: 0.0,
-            flush_at: None,
-            initial_pending: true,
-            initial_at: now,
-            last_note: Some(now),
-            initial_full: false,
-        }
-    }
-
-    /// 记入一块新变化；`coverage` 是合入后画面缓冲的累计脏区比例
-    fn note(&mut self, now: Instant, coverage: f64) {
-        // 退出首屏照料：兜底窗口到了，或者首屏整屏已经呈现过且静默了一段
-        // （这时新来的变化属于之后的交互，不能再享受首屏的大合并窗口）。
-        if self.initial_pending {
-            let timed_out = now.saturating_duration_since(self.initial_at) >= INITIAL_WINDOW;
-            let quiet = self
-                .last_note
-                .map(|at| now.saturating_duration_since(at) >= INITIAL_SETTLE)
-                .unwrap_or(false);
-            if timed_out || (self.initial_full && quiet) {
-                self.initial_pending = false;
-            }
-        }
-        self.last_note = Some(now);
-        let first = *self.first.get_or_insert(now);
-        self.last = Some(now);
-        self.coverage = self.coverage.max(coverage);
-        let complete = self.coverage >= COMPLETE_COVERAGE;
-        let large = self.initial_pending;
-        let (quiet, max_hold) = if large && !complete {
-            (LARGE_QUIET_GAP, LARGE_MAX_HOLD)
-        } else {
-            (QUIET_GAP, MAX_HOLD)
-        };
-        let deadline = (now + quiet).min(first + max_hold);
-        self.flush_at = Some(deadline);
-    }
-
-    /// 首屏/尺寸变化：重新进入「首屏照料」并丢弃上一批未发完的变化
-    fn restart_initial(&mut self, now: Instant) {
-        self.initial_pending = true;
-        self.initial_at = now;
-        self.initial_full = false;
-        self.last_note = Some(now);
-        self.first = None;
-        self.last = None;
-        self.coverage = 0.0;
-        self.flush_at = None;
-    }
-
-    /// 出帧完成：清空本批；本批已覆盖整屏时记下「首屏整屏已呈现」
-    ///
-    /// **不再**因为一批覆盖率达到 85% 就退出首屏照料（见文件顶部说明与
-    /// [`INITIAL_SETTLE`]）：退出只由静默时间与兜底窗口决定。
-    fn finish(&mut self) {
-        if self.initial_pending && self.coverage >= COMPLETE_COVERAGE {
-            self.initial_full = true;
-        }
-        self.first = None;
-        self.last = None;
-        self.coverage = 0.0;
-        self.flush_at = None;
-    }
-}
-
-/// 定时器醒来时这一批是否到期：只认 `flush_at`，统计周期到点不算
-fn flush_due(batch: &Batch, now: Instant) -> bool {
-    batch.flush_at.is_some_and(|at| now >= at)
-}
-
-/// 试图把一帧送进画面通道的结果
-enum SendOutcome {
-    Sent,
-    /// 通道满：帧原样退回，由调用方扣着下次再试（画面帧不能丢）
-    Full(Vec<u8>),
-    Closed,
-}
-
-fn try_send_frame(frames: &tokio::sync::mpsc::Sender<Vec<u8>>, payload: Vec<u8>) -> SendOutcome {
-    match frames.try_send(payload) {
-        Ok(()) => SendOutcome::Sent,
-        Err(tokio::sync::mpsc::error::TrySendError::Full(p)) => SendOutcome::Full(p),
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
-    }
-}
 
 /// 输出事件循环：把协议事件翻译成画面帧 / RTT / 指针形状。
 ///

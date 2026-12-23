@@ -614,10 +614,14 @@ function onKeyDown(ev: KeyboardEvent) {
   if (!id) return
   if (inputReleased.value) return
   if (!paneVisible()) return
+  // 输入法组合中：不拦默认行为，也不重发按键——字符由 compositionend 统一发。
+  //
+  // 必须先判断再 preventDefault：Windows 中文输入法下按键的 key 是 'Process'
+  // （isComposing / keyCode 229），拦掉默认行为会直接吞掉 IME 的输入，既不会
+  // 产生组合提交、也不会走普通按键，远端一个字都收不到。
+  if (composing || ev.isComposing || ev.key === 'Process') return
   // 浏览器默认行为会吃掉这些键（Tab 切焦点、F5 刷新、⌘R 刷新等）
   ev.preventDefault()
-  // 输入法组合中：字符由 compositionend 统一发，这里不重发按键
-  if (composing || ev.isComposing || ev.key === 'Process') return
   pressMods(id, ev)
   heldKeys.set(ev.code, ev.key)
   if (isModCode(ev.code)) heldMods.add(ev.code)
@@ -629,8 +633,8 @@ function onKeyUp(ev: KeyboardEvent) {
   if (!id) return
   if (inputReleased.value) return
   if (!paneVisible()) return
-  ev.preventDefault()
   if (composing || ev.isComposing || ev.key === 'Process') return
+  ev.preventDefault()
   heldKeys.delete(ev.code)
   if (isModCode(ev.code)) heldMods.delete(ev.code)
   void sendDesktopInput(id, { type: 'key', code: ev.code, key: ev.key, down: false })
@@ -1275,9 +1279,31 @@ function onCompositionStart() {
 
 function onCompositionEnd(e: CompositionEvent) {
   composing = false
+  const el = e.target as HTMLInputElement | null
+  if (el) el.value = ''
   const id = activeId.value
   const text = e.data ?? ''
   if (id && text) void sendDesktopInput(id, { type: 'text', text })
+}
+
+/**
+ * IME 直接插入的文字（未走 composition 事件）兜底
+ *
+ * Windows 中文输入法在英文半角等模式下可能直接把字符塞进输入框：既没有
+ * keydown 可转发的普通键（key 是 'Process'），也没有 compositionend。
+ * 这里把输入框里新出现的文字按文本发走并清空；组合提交那一下输入框已在
+ * compositionend 清空，不会重复发送。
+ */
+function onImeInput(ev: Event) {
+  if (composing) return
+  if (ev instanceof InputEvent && (ev.isComposing || /composition/i.test(ev.inputType))) return
+  const el = ev.target as HTMLInputElement | null
+  if (!el) return
+  const text = el.value
+  if (!text) return
+  el.value = ''
+  const id = activeId.value
+  if (id) void sendDesktopInput(id, { type: 'text', text })
 }
 
 /* ============================================================
@@ -1874,6 +1900,7 @@ function reconnect() {
         @focusout="onImeFocusOut"
         @compositionstart="onCompositionStart"
         @compositionend="onCompositionEnd"
+        @input="onImeInput"
       >
       <div v-if="!desktopSessions.length" class="dt-empty">
         <p class="dt-empty-title">没有远程桌面会话</p>

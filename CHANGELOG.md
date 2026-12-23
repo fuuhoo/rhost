@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Smoother VNC remote desktop rendering**: the VNC backend now shares the RDP frame pacing — the hundreds of tiles a server splits one update into are accumulated in the framebuffer and delivered as a single frame instead of painting tile by tile; the event loop was rewritten so it no longer stalls the decoder channel during tile bursts, and incremental refresh requests are now sent once per quiet batch with exponential backoff from 250ms and rate-limited input-triggered refreshes, making first paint and input feedback noticeably faster
+- **Fixed RDP keyboard input on Windows 11**: keydown defaults are no longer prevented while an IME composition is active (on Chinese Windows IME this swallowed all input), plus a fallback forwards characters inserted directly without composition events; RDP text input (IME commits / paste) now sends ASCII and control characters as per-character scancodes and only falls back to Unicode keyboard events for non-ASCII characters (Windows servers ignore Unicode events), and releasing an uppercase letter no longer injects an extra Shift press that left Shift stuck on the remote side
+
 ## [2.22.0] - 2026-12-23
 
 ### Added
