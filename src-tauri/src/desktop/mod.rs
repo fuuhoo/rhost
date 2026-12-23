@@ -12,6 +12,7 @@
 //! `0x11 DesktopTrace`（连接过程轨迹：分段握手耗时）。
 
 pub mod clipboard;
+pub(crate) mod pacing;
 pub mod commands;
 pub mod connect_trace;
 pub mod displays;

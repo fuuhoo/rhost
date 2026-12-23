@@ -12,11 +12,12 @@
 //! RGBA 再下发（前端按 RGBA 贴画布）。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
+use crate::desktop::pacing::{flush_due, try_send_frame, Batch, SendOutcome, RETRY_GAP};
 use crate::desktop::{
     keysym, DesktopFrame, DesktopInfo, DesktopInput, DesktopSession, DesktopSnapshot, Rect,
 };
@@ -30,6 +31,22 @@ const BTN_WHEEL_UP: u8 = 8;
 const BTN_WHEEL_DOWN: u8 = 16;
 const BTN_WHEEL_LEFT: u8 = 32;
 const BTN_WHEEL_RIGHT: u8 = 64;
+
+/// 一批画面事件静默多久后才续要下一帧（VNC 一次请求对应一帧）
+const REFRESH_QUIET: Duration = Duration::from_millis(3);
+/// 两次刷新请求的最小间隔（用户输入限速）
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(16);
+/// 发出请求后迟迟没有画面事件回来的兜底重试：指数退避
+const REFRESH_TIMEOUT_MIN: Duration = Duration::from_millis(250);
+const REFRESH_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
+/// 有画面事件 / 输入后的快速轮询窗口
+const FAST_POLL_WINDOW: Duration = Duration::from_millis(120);
+const FAST_POLL_TICK: Duration = Duration::from_millis(1);
+const IDLE_POLL_TICK: Duration = Duration::from_millis(4);
+/// 画面事件连续到达时的自旋窗口：vnc-rs 输出通道只有 2 个槽位，
+/// 解码一块瓦片约 0.4ms，若两块之间都睡 1ms，一屏 300 多块要拖到近 1 秒；
+/// 事件后这 4ms 内用 yield_now 紧贴取事件，解码线程不会被通道堵住。
+const STREAM_SPIN_WINDOW: Duration = Duration::from_millis(4);
 
 /// VNC 会话
 pub struct VncSession {
@@ -115,40 +132,195 @@ impl VncSession {
     ) {
         let clipboard_tx = self.clipboard_tx.clone();
         tokio::spawn(async move {
-            // RFB 是请求驱动的：不主动要，服务端就不发画面。
-            // 连上后先要一帧；每收到一帧就再要下一帧；空闲时定期续要（防丢帧）。
-            let _ = client.input(vnc::X11Event::Refresh).await;
-            let mut next_refresh = tokio::time::Instant::now() + Duration::from_millis(200);
-            loop {
+            // 画面事件先攒进 DesktopFrame，再按两档节奏合成出帧（与 RDP 共用 Batch）：
+            // VNC 服务端把整屏拆成几百块 128×64 瓦片，逐块编码/投递就会「一格一格」刷。
+            let mut batch = Batch::new(Instant::now());
+            let mut pending: Option<Vec<u8>> = None;
+            let mut retry_at: Option<Instant> = None;
+            // 增量刷新请求的节奏：服务端每回应一次请求才发下一帧，所以既不能
+            // 每收到一块瓦片就续要（会把请求打爆），也不能只在空闲时 200ms 轮询
+            // （刷新率会被压到 5 帧/秒）。
+            let mut refresh = RefreshPacer::new(Instant::now());
+            // 诊断统计（每 5 秒一条）
+            let mut stat_events: u64 = 0;
+            let mut stat_frames: u64 = 0;
+            let mut stat_bytes: u64 = 0;
+            let mut stat_refreshes: u64 = 0;
+            let mut stat_encode_ms: u64 = 0;
+            let mut stat_send_ms: u64 = 0;
+            let mut stat_full: u64 = 0;
+            let mut stat_gap_sum_ms: u64 = 0;
+            let mut stat_gap_max_ms: u64 = 0;
+            let mut last_flush_at = Instant::now();
+            let mut stat_at = Instant::now();
+
+            'session: loop {
+                // 1. 尽快排空引擎事件：vnc-rs 的输出通道只有 2 个槽位，
+                //    我们慢一拍取，解码线程就会被堵住（旧实现每轮空睡 8ms，
+                //    一屏 500 块瓦片要被拖成好几秒）。
+                let mut drained = 0usize;
+                loop {
+                    match client.poll_event().await {
+                        Ok(Some(ev)) => {
+                            let now = Instant::now();
+                            match apply_event(&frame, &clipboard_tx, &exit_tx, &mut batch, ev, now)
+                                .await
+                            {
+                                EventEffect::Stop => break 'session,
+                                EventEffect::Frame => {
+                                    stat_events += 1;
+                                    refresh.note_frame(now);
+                                }
+                                EventEffect::None => {}
+                            }
+                            drained += 1;
+                            if drained >= 512 {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => break 'session,
+                    }
+                }
+
+                // 2. 前端回传的键鼠事件：保序灌入引擎；用户操作后立刻安排刷新
+                let mut inputs = 0usize;
+                while let Ok(ev) = input_rx.try_recv() {
+                    let now = Instant::now();
+                    if client.input(ev).await.is_err() {
+                        break 'session;
+                    }
+                    refresh.note_input(now);
+                    inputs += 1;
+                    if inputs >= 64 {
+                        break;
+                    }
+                }
+
+                // 3. 定时任务：统计、扣住的待发帧重试、本批出帧、续要下一帧
+                let now = Instant::now();
+
+                if now.saturating_duration_since(stat_at) >= Duration::from_secs(5) {
+                    let secs = stat_at.elapsed().as_secs_f64().max(0.001);
+                    if stat_events > 0 || stat_frames > 0 {
+                        log::info!(
+                            "VNC 画面流量：{:.1}s 内 {} 次画面更新 → 合成画面 {} 帧 / {:.1} 帧每秒，载荷 {:.1} KB/s｜刷新请求 {} 次｜合成耗时 {}ms 投递 {}ms 通道满 {} 次｜帧间隔 平均 {}ms 最大 {}ms",
+                            secs,
+                            stat_events,
+                            stat_frames,
+                            stat_frames as f64 / secs,
+                            stat_bytes as f64 / secs / 1024.0,
+                            stat_refreshes,
+                            stat_encode_ms,
+                            stat_send_ms,
+                            stat_full,
+                            if stat_frames > 0 {
+                                stat_gap_sum_ms / stat_frames
+                            } else {
+                                0
+                            },
+                            stat_gap_max_ms,
+                        );
+                    }
+                    stat_events = 0;
+                    stat_frames = 0;
+                    stat_bytes = 0;
+                    stat_refreshes = 0;
+                    stat_encode_ms = 0;
+                    stat_send_ms = 0;
+                    stat_full = 0;
+                    stat_gap_sum_ms = 0;
+                    stat_gap_max_ms = 0;
+                    stat_at = now;
+                }
+
+                // 通道里扣着的上一帧先送：它比新合成的帧更早，不能丢
+                if let Some(payload) = pending.take() {
+                    let t1 = Instant::now();
+                    match try_send_frame(&frames, payload) {
+                        SendOutcome::Sent => retry_at = None,
+                        SendOutcome::Full(p) => {
+                            stat_full += 1;
+                            pending = Some(p);
+                            retry_at = Some(now + RETRY_GAP);
+                        }
+                        SendOutcome::Closed => break 'session,
+                    }
+                    stat_send_ms += t1.elapsed().as_millis() as u64;
+                }
+
+                // 本批到期才合成一帧：统计 tick、重试 tick 都不能截断未到期的合并窗口
+                if pending.is_none() && flush_due(&batch, now) {
+                    batch.finish();
+                    let t0 = Instant::now();
+                    let mut f = frame.lock().await;
+                    let payload = crate::desktop::encode_update(&mut f);
+                    drop(f);
+                    stat_encode_ms += t0.elapsed().as_millis() as u64;
+                    if let Some(payload) = payload {
+                        stat_frames += 1;
+                        stat_bytes += payload.len() as u64;
+                        let gap = last_flush_at.elapsed().as_millis() as u64;
+                        stat_gap_sum_ms += gap;
+                        stat_gap_max_ms = stat_gap_max_ms.max(gap);
+                        last_flush_at = Instant::now();
+                        let t1 = Instant::now();
+                        match try_send_frame(&frames, payload) {
+                            SendOutcome::Sent => retry_at = None,
+                            SendOutcome::Full(p) => {
+                                stat_full += 1;
+                                pending = Some(p);
+                                retry_at = Some(now + RETRY_GAP);
+                            }
+                            SendOutcome::Closed => break 'session,
+                        }
+                        stat_send_ms += t1.elapsed().as_millis() as u64;
+                    }
+                }
+
+                // 续要下一帧：只在一批画面事件静默下来之后发一次增量请求，
+                // 绝不在每块瓦片到达时都发
+                if refresh.due(now) {
+                    let t = Instant::now();
+                    if client.input(vnc::X11Event::Refresh).await.is_err() {
+                        break 'session;
+                    }
+                    refresh.mark_sent(t);
+                    stat_refreshes += 1;
+                }
+
+                // 4. 等待：突发期直接让出（紧贴解码线程取事件），否则等输入 /
+                //    定时器 / 短轮询（vnc-rs 没有事件通知）
+                let now = Instant::now();
+                if refresh.spinning(now) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                let next_tick = now + refresh.tick(now);
+                let wake = [
+                    if pending.is_none() { batch.flush_at } else { None },
+                    retry_at,
+                    refresh.next,
+                    Some(stat_at + Duration::from_secs(5)),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .map_or(next_tick, |t| t.min(next_tick));
                 tokio::select! {
-                    // 前端回传的键鼠事件：保序灌入引擎
-                    Some(ev) = input_rx.recv() => {
-                        if client.input(ev).await.is_err() {
-                            break;
+                    maybe = input_rx.recv() => {
+                        match maybe {
+                            Some(ev) => {
+                                let now = Instant::now();
+                                if client.input(ev).await.is_err() {
+                                    break 'session;
+                                }
+                                refresh.note_input(now);
+                            }
+                            None => break 'session,
                         }
                     }
-                    // 引擎事件：画面矩形 / 尺寸 / 剪贴板
-                    polled = client.poll_event() => {
-                        match polled {
-                            Ok(Some(ev)) => {
-                                if !handle_event(&client, &frame, &frames, &clipboard_tx, &exit_tx, ev).await {
-                                    break;
-                                }
-                                // 收到一帧就续要下一帧（连续更新）
-                                let _ = client.input(vnc::X11Event::Refresh).await;
-                            }
-                            Ok(None) => {
-                                // 暂无事件：定期续要（服务端丢帧或空闲时兜底）
-                                if tokio::time::Instant::now() >= next_refresh {
-                                    let _ = client.input(vnc::X11Event::Refresh).await;
-                                    next_refresh = tokio::time::Instant::now() + Duration::from_millis(200);
-                                }
-                                // 短暂让出，避免空转占满 CPU
-                                tokio::time::sleep(Duration::from_millis(8)).await;
-                            }
-                            Err(_) => break,
-                        }
-                    }
+                    _ = tokio::time::sleep_until(wake.into()) => {}
                 }
             }
             let _ = client.close().await;
@@ -156,41 +328,60 @@ impl VncSession {
     }
 }
 
-/// 处理一个引擎事件。返回 false 表示会话应当结束。
-async fn handle_event(
-    client: &vnc::VncClient,
+/// 一帧画面事件对出帧节奏的影响
+enum EventEffect {
+    /// 与画面无关（剪贴板 / 铃声 / 光标伪编码等）
+    None,
+    /// 改动了帧缓冲，需要计入出帧批次
+    Frame,
+    /// 会话结束
+    Stop,
+}
+
+/// 处理一个引擎事件：只把像素写进帧缓冲并记入批次，不在这里编码/投递帧。
+async fn apply_event(
     frame: &Arc<Mutex<DesktopFrame>>,
-    frames: &mpsc::Sender<Vec<u8>>,
     clipboard_tx: &mpsc::Sender<String>,
     exit_tx: &mpsc::Sender<String>,
+    batch: &mut Batch,
     ev: vnc::VncEvent,
-) -> bool {
+    now: Instant,
+) -> EventEffect {
     match ev {
         vnc::VncEvent::RawImage(rect, data) => {
             // 线路格式就是 BGRA（RFB 像素格式），和后端缓冲、原生视图同序，
             // 直接入帧即可，不用逐像素换通道
             let mut f = frame.lock().await;
             f.put_rect(to_rect(rect), &data);
-            if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                let _ = frames.send(payload).await;
-            }
+            let coverage = f.dirty_coverage();
+            drop(f);
+            batch.note(now, coverage);
+            EventEffect::Frame
         }
         vnc::VncEvent::Copy(dst, src) => {
             let mut f = frame.lock().await;
             f.copy_rect(to_rect(dst), to_rect(src));
-            if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                let _ = frames.send(payload).await;
-            }
+            let coverage = f.dirty_coverage();
+            drop(f);
+            batch.note(now, coverage);
+            EventEffect::Frame
         }
         vnc::VncEvent::SetResolution(screen) => {
             let mut f = frame.lock().await;
-            f.resize(screen.width, screen.height);
-            if let Some(payload) = crate::desktop::encode_update(&mut f) {
-                let _ = frames.send(payload).await;
+            if f.size() != (screen.width, screen.height) {
+                f.resize(screen.width, screen.height);
+                // resize 标出的「整屏全黑」脏区不直接发：紧接着服务端会重刷整屏，
+                // 先发黑帧只会闪一下。清掉后让真实像素块重新累计，按首屏节奏合并。
+                let _ = f.take_dirty();
+                drop(f);
+                batch.restart_initial(now);
+                return EventEffect::Frame;
             }
+            EventEffect::None
         }
         vnc::VncEvent::Text(text) => {
             let _ = clipboard_tx.send(text).await;
+            EventEffect::None
         }
         // 远端光标由服务端画进帧缓冲（未请求 cursor 伪编码）；Tight 的 JPEG
         // 子编码、响铃、多屏布局本版本不处理
@@ -198,17 +389,112 @@ async fn handle_event(
         | vnc::VncEvent::JpegImage(_, _)
         | vnc::VncEvent::Bell
         | vnc::VncEvent::DesktopUpdate(_)
-        | vnc::VncEvent::SetPixelFormat(_) => {}
+        | vnc::VncEvent::SetPixelFormat(_) => EventEffect::None,
         vnc::VncEvent::Error(msg) => {
             log::warn!("VNC 会话错误: {msg}");
             let _ = exit_tx.send(format!("VNC 会话错误: {msg}")).await;
-            return false;
+            EventEffect::Stop
         }
         // 引擎新增事件类型时忽略即可（本版本不依赖）
-        _ => {}
+        _ => EventEffect::None,
     }
-    let _ = client;
-    true
+}
+
+/// 一批画面事件的静默间隔 / 最小刷新间隔
+///
+/// VNC 是请求驱动的：一次增量 `FramebufferUpdateRequest` 对应服务端一次更新
+/// （整屏首帧可能拆成几百块瓦片，但都在同一次回应里连续到达）。因此刷新请求
+/// 必须满足：
+///
+/// - **同一批更新到达期间不能续要**：每次瓦片事件都会把 `next` 往后推
+///   [`REFRESH_QUIET`]，等这批静默下来再发一次请求；
+/// - **发完请求后要等回应**：服务端可能一直挂起请求直到画面变化（TightVNC
+///   这类阻塞式实现），此时不能按固定频率猛发请求；但也不能像旧实现那样
+///   空等 200ms（空回应/丢回应的服务端会把刷新率压到 5 帧/秒），所以用
+///   250ms 起步、最长 1s 的退避兜底；一旦收到画面事件立刻复位；
+/// - **用户输入要立刻看到反馈**：输入事件会触发一次刷新（受
+///   [`MIN_REFRESH_INTERVAL`] 限速，避免鼠标移动风暴把请求打爆）。
+struct RefreshPacer {
+    /// 下一次允许发刷新请求的时刻（None 表示不排）
+    next: Option<Instant>,
+    /// 上一次发出刷新请求的时刻（限速用）
+    last_sent: Instant,
+    /// 当前等待回应的退避时长
+    timeout: Duration,
+    /// 最近一次收到画面事件的时刻
+    last_event: Instant,
+    /// 活跃期内快速轮询的截止时刻
+    fast_until: Option<Instant>,
+    /// 画面事件连续到达时的自旋截止时刻
+    spin_until: Option<Instant>,
+}
+
+impl RefreshPacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            // 握手时 vnc-rs 已经发过初始（非增量）请求；若迟迟无响应则兜底重试
+            next: Some(now + REFRESH_TIMEOUT_MIN),
+            last_sent: now,
+            timeout: REFRESH_TIMEOUT_MIN,
+            last_event: now,
+            fast_until: None,
+            spin_until: None,
+        }
+    }
+
+    /// 收到一块画面事件：把下一帧请求推到这批更新静默之后（同时保留最小请求间隔）
+    fn note_frame(&mut self, now: Instant) {
+        self.last_event = now;
+        self.timeout = REFRESH_TIMEOUT_MIN;
+        self.fast_until = Some(now + FAST_POLL_WINDOW);
+        self.spin_until = Some(now + STREAM_SPIN_WINDOW);
+        let quiet_at = now + REFRESH_QUIET;
+        let rate_at = self.last_sent + MIN_REFRESH_INTERVAL;
+        self.next = Some(quiet_at.max(rate_at));
+    }
+
+    /// 收到用户输入：尽快要一帧画面反馈
+    fn note_input(&mut self, now: Instant) {
+        self.fast_until = Some(now + FAST_POLL_WINDOW);
+        self.timeout = REFRESH_TIMEOUT_MIN;
+        if now.saturating_duration_since(self.last_sent) < MIN_REFRESH_INTERVAL {
+            return;
+        }
+        if now.saturating_duration_since(self.last_event) < REFRESH_QUIET {
+            // 正在收一批更新：由 note_frame 定下的静默点自然触发
+            return;
+        }
+        let due = now + Duration::from_millis(1);
+        self.next = Some(self.next.map_or(due, |t| t.min(due)));
+    }
+
+    /// 是否该发刷新请求
+    fn due(&self, now: Instant) -> bool {
+        self.next.is_some_and(|t| now >= t)
+            && now.saturating_duration_since(self.last_event) >= REFRESH_QUIET
+    }
+
+    /// 刚发出一次刷新请求：进入等待回应，超时未回应则按退避再探
+    fn mark_sent(&mut self, now: Instant) {
+        self.last_sent = now;
+        self.next = Some(now + self.timeout);
+        self.timeout = (self.timeout * 2).min(REFRESH_TIMEOUT_MAX);
+        self.fast_until = Some(now + FAST_POLL_WINDOW);
+    }
+
+    /// 是否处在画面事件连续到达的突发期（此时不睡，靠 yield 紧贴解码线程）
+    fn spinning(&self, now: Instant) -> bool {
+        self.spin_until.is_some_and(|t| now < t)
+    }
+
+    /// 轮询间隔：活跃期 1ms（vnc-rs 输出通道只有 2 个槽位，必须取勤），空闲 4ms
+    fn tick(&self, now: Instant) -> Duration {
+        if self.fast_until.is_some_and(|t| now < t) {
+            FAST_POLL_TICK
+        } else {
+            IDLE_POLL_TICK
+        }
+    }
 }
 
 fn to_rect(r: vnc::Rect) -> Rect {
@@ -310,7 +596,8 @@ impl DesktopSession for VncSession {
             .map_err(|_| "VNC 会话已结束或输入队列已满".to_string())
     }
 
-    fn set_clipboard(&self, text: &str) -> Result<(), String> {        // RFB 的 ServerCutText 是单向的（服务端 → 客户端）；本地剪贴板 → 远端
+    fn set_clipboard(&self, text: &str) -> Result<(), String> {
+        // RFB 的 ServerCutText 是单向的（服务端 → 客户端）；本地剪贴板 → 远端
         // 只能靠「模拟粘贴」：把文本逐字符打进远端。
         let tx = self.input_tx.clone();
         let text = text.to_string();
@@ -389,5 +676,81 @@ mod tests {
         assert_eq!(button_mask(false, false, true), 4);
         assert_eq!(button_mask(true, true, true), 7);
         assert_eq!(button_mask(false, false, false), 0);
+    }
+
+    #[test]
+    fn 刷新请求等一批瓦片静默后才发() {
+        let t0 = Instant::now();
+        let mut p = RefreshPacer::new(t0);
+        // 握手已发过初始请求：250ms 内不重复要
+        assert!(!p.due(t0 + Duration::from_millis(249)));
+        assert!(p.due(t0 + REFRESH_TIMEOUT_MIN));
+        // 一批瓦片陆续到达：每块都把下一次请求推到静默之后
+        let t1 = t0 + Duration::from_millis(300);
+        p.note_frame(t1);
+        p.note_frame(t1 + Duration::from_millis(1));
+        assert!(!p.due(t1 + Duration::from_millis(3)));
+        assert!(p.due(t1 + Duration::from_millis(4)));
+        // 突发期内自旋、活跃期内快速轮询
+        assert!(p.spinning(t1 + Duration::from_millis(4)));
+        assert_eq!(p.tick(t1 + Duration::from_millis(4)), FAST_POLL_TICK);
+        let after_spin = t1 + Duration::from_millis(1) + STREAM_SPIN_WINDOW;
+        assert!(!p.spinning(after_spin));
+        let after_fast = t1 + Duration::from_millis(1) + FAST_POLL_WINDOW;
+        assert_eq!(p.tick(after_fast), IDLE_POLL_TICK);
+    }
+
+    #[test]
+    fn 快速回应后的下一帧请求仍受最小间隔限制() {
+        let t0 = Instant::now();
+        let mut p = RefreshPacer::new(t0);
+        // 刚发出请求 2ms 就收到画面事件：静默点到了也不能立刻再要
+        p.mark_sent(t0);
+        p.note_frame(t0 + Duration::from_millis(2));
+        assert_eq!(p.next, Some(t0 + MIN_REFRESH_INTERVAL));
+        assert!(!p.due(t0 + Duration::from_millis(8)));
+        assert!(p.due(t0 + MIN_REFRESH_INTERVAL));
+    }
+
+    #[test]
+    fn 长时间无回应按退避重试并封顶() {
+        let t0 = Instant::now();
+        let mut p = RefreshPacer::new(t0);
+        p.mark_sent(t0);
+        assert_eq!(p.next, Some(t0 + Duration::from_millis(250)));
+        p.mark_sent(t0 + Duration::from_millis(250));
+        assert_eq!(p.next, Some(t0 + Duration::from_millis(750)));
+        p.mark_sent(t0 + Duration::from_millis(750));
+        assert_eq!(p.next, Some(t0 + Duration::from_millis(1750)));
+        p.mark_sent(t0 + Duration::from_millis(1750));
+        assert_eq!(p.next, Some(t0 + Duration::from_millis(2750)));
+        // 收到画面事件后退避立刻复位
+        p.note_frame(t0 + Duration::from_millis(2800));
+        p.mark_sent(t0 + Duration::from_millis(2804));
+        assert_eq!(
+            p.next,
+            Some(t0 + Duration::from_millis(2804) + REFRESH_TIMEOUT_MIN)
+        );
+    }
+
+    #[test]
+    fn 用户输入触发刷新但受限速与静默约束() {
+        let t0 = Instant::now();
+        let mut p = RefreshPacer::new(t0);
+        let t1 = t0 + Duration::from_millis(100);
+        p.note_input(t1);
+        assert_eq!(p.next, Some(t1 + Duration::from_millis(1)));
+        assert!(!p.due(t1));
+        assert!(p.due(t1 + Duration::from_millis(1)));
+        // 刚发过请求：最小间隔内的输入不再排刷新
+        p.mark_sent(t1 + Duration::from_millis(1));
+        let next_after_send = p.next;
+        p.note_input(t1 + Duration::from_millis(5));
+        assert_eq!(p.next, next_after_send);
+        // 正在收一批更新：输入不打断静默窗口
+        let t2 = t1 + Duration::from_millis(200);
+        p.note_frame(t2);
+        p.note_input(t2 + Duration::from_millis(1));
+        assert_eq!(p.next, Some(t2 + REFRESH_QUIET));
     }
 }
