@@ -9,9 +9,9 @@ import {
   removeGroup,
   type GroupStat,
 } from '../stores/groups'
-import { connTypeFilter, connTypeGroup, filter, groupFilter } from '../stores/hosts'
-import { groupedView } from '../stores/hostDisplay'
-import { openSession } from '../stores/session'
+import { connTypeFilter, connTypeGroup, filter, groupFilter, openEdit, removeHost } from '../stores/hosts'
+import { groupExpanded, groupedView } from '../stores/hostDisplay'
+import { closeHostSessions, openSession } from '../stores/session'
 import type { Host, HostStatus } from '../types'
 
 /* ================= 关键词筛选（与平铺视图共用工具栏搜索框） ================= */
@@ -52,7 +52,7 @@ const visible = computed<GroupStat[]>(() => {
 })
 
 /* ================= 展开收拢分组下的主机 ================= */
-const expanded = ref<Record<string, boolean>>({})
+const expanded = groupExpanded
 
 function isOpen(s: GroupStat) {
   return !!expanded.value[s.def.name]
@@ -72,6 +72,46 @@ watch(q, k => {
 function openHost(h: Host) {
   openSession(h.id)
 }
+
+/* ================= 主机编辑 / 删除（与平铺列表一致） ================= */
+function onEditHost(e: MouseEvent, h: Host) {
+  e.stopPropagation()
+  clearHostConfirm()
+  openEdit(h)
+}
+
+const confirmingHostId = ref<string | null>(null)
+let hostConfirmTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearHostConfirm() {
+  confirmingHostId.value = null
+  if (hostConfirmTimer) {
+    clearTimeout(hostConfirmTimer)
+    hostConfirmTimer = null
+  }
+}
+
+function onDeleteHost(e: MouseEvent, h: Host) {
+  e.stopPropagation()
+  if (confirmingHostId.value === h.id) {
+    clearHostConfirm()
+    void removeHost(h.id)
+    closeHostSessions(h.id)
+    toast(`已删除连接「${h.id}」`, 'ok', 2200)
+    return
+  }
+  confirmingHostId.value = h.id
+  if (hostConfirmTimer) clearTimeout(hostConfirmTimer)
+  hostConfirmTimer = setTimeout(() => {
+    confirmingHostId.value = null
+    hostConfirmTimer = null
+  }, 2600)
+}
+
+onUnmounted(() => {
+  clearConfirm()
+  clearHostConfirm()
+})
 
 const STATUS_LABEL: Record<HostStatus, string> = {
   online: '在线',
@@ -128,8 +168,6 @@ function onDeleteClick(e: MouseEvent, s: GroupStat) {
     confirmTimer = null
   }, 2600)
 }
-
-onUnmounted(clearConfirm)
 
 function accent(s: GroupStat) {
   return { '--accent': COLOR_MAP[s.def.color] }
@@ -227,6 +265,31 @@ function accent(s: GroupStat) {
             <span class="gp-host-meta">{{ h.user }}@{{ h.ip }}:{{ h.port }} · {{ h.os }}</span>
           </span>
           <span class="gp-host-state" :class="h.status">{{ STATUS_LABEL[h.status] }}</span>
+          <span class="proj-actions gp-host-actions" @mouseleave="clearHostConfirm">
+            <button type="button" class="proj-act" title="编辑连接" @click="onEditHost($event, h)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                   stroke-linecap="round" stroke-linejoin="round">
+                <path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path>
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="proj-act del"
+              :class="{ armed: confirmingHostId === h.id }"
+              :title="confirmingHostId === h.id ? '再次点击确认删除' : '删除连接'"
+              @click="onDeleteHost($event, h)"
+            >
+              <svg v-if="confirmingHostId !== h.id" viewBox="0 0 24 24" fill="none"
+                   stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                   stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                <path d="M10 11v6M14 11v6"></path>
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+              </svg>
+              <span v-else class="del-confirm">确认删除</span>
+            </button>
+          </span>
         </div>
       </div>
     </div>

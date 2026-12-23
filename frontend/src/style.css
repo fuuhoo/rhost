@@ -4175,6 +4175,8 @@ html[data-theme="light"] .del-track.track{background:#e8eaee}
 .gp-host-state.warn{color:var(--yellow)}
 .gp-host-state.offline{color:var(--red)}
 .gp-host-state.idle{color:var(--muted-2)}
+.gp-host-actions{display:none}
+.gp-host:hover .gp-host-actions{display:inline-flex}
 /* 列表末尾「新建分组」虚线行 */
 .gp-new{
     display:flex;align-items:center;justify-content:center;gap:7px;

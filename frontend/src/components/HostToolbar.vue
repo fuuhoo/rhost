@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { toast } from '../composables/useToast'
 import { filter, groupFilter, showNewConn, viewStyle } from '../stores/hosts'
-import { groupedView } from '../stores/hostDisplay'
-import { allGroups } from '../stores/groups'
+import { groupExpanded, groupedView } from '../stores/hostDisplay'
+import { allGroups, groupStats } from '../stores/groups'
 import {
   exportConfig,
   importHosts,
@@ -47,6 +47,24 @@ function onSwitch(style: ViewStyle) {
     'info',
     1400,
   )
+}
+
+/* ---- 分组视图：一键展开 / 收起全部分组 ---- */
+const expandableGroups = computed(() => groupStats.value.filter(s => s.total > 0))
+const allExpanded = computed(
+  () =>
+    expandableGroups.value.length > 0 &&
+    expandableGroups.value.every(s => !!groupExpanded.value[s.def.name]),
+)
+
+function toggleAllGroups() {
+  const expanding = !allExpanded.value
+  const next: Record<string, boolean> = {}
+  if (expanding) {
+    for (const s of expandableGroups.value) next[s.def.name] = true
+  }
+  groupExpanded.value = next
+  toast(expanding ? '已展开全部分组' : '已收起全部分组', 'info', 1400)
 }
 
 /** 从 JSON 配置文件导入主机（仅合并主机+分组，不动本地设置/密钥/界面状态） */
@@ -172,6 +190,27 @@ async function onExportHosts() {
           <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
         </svg>
         <span>分组</span>
+      </button>
+
+      <button
+        v-if="groupedView"
+        type="button"
+        class="btn"
+        :title="allExpanded ? '收起全部分组' : '展开全部分组'"
+        @click="toggleAllGroups"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+             stroke-linecap="round" stroke-linejoin="round">
+          <template v-if="allExpanded">
+            <polyline points="17 11 12 6 7 11" />
+            <polyline points="17 18 12 13 7 18" />
+          </template>
+          <template v-else>
+            <polyline points="7 13 12 18 17 13" />
+            <polyline points="7 6 12 11 17 6" />
+          </template>
+        </svg>
+        <span>{{ allExpanded ? '收起全部' : '展开全部' }}</span>
       </button>
 
       <select
