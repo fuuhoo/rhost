@@ -87,6 +87,12 @@ interface PubkeyListResult {
   entries: PubkeyEntry[]
 }
 
+interface PubkeyRemoveResult {
+  path: string
+  /** false 表示该公钥行已不存在，未做改动 */
+  removed: boolean
+}
+
 interface ContainerMount {
   /** bind / volume / tmpfs / npipe / cluster */
   kind: string
@@ -335,11 +341,16 @@ const pubkeyResult = ref<PubkeyDeployResult | null>(null)
 /** 远端 authorized_keys 现有公钥；null 表示尚未读取 */
 const pubkeyList = ref<PubkeyListResult | null>(null)
 const pubkeyListing = ref(false)
+/** 正在删除的公钥原始行；空串表示空闲 */
+const pubkeyRemoving = ref('')
 
 const selectedKey = computed(() => keys.value.find(k => k.id === keySource.value) ?? null)
 
 // 目标用户变了，旧列表属于上一个用户，清掉避免误读
-watch(targetUser, () => { pubkeyList.value = null })
+watch(targetUser, () => {
+  pubkeyList.value = null
+  pubkeyRemoving.value = ''
+})
 
 /** 后端 publicKey 可能已带注释（直接读 .pub 文件），避免重复拼接 */
 function composePublicKey(k: SshKey): string {
@@ -362,6 +373,7 @@ function resetPubkeyForm() {
   manualKey.value = ''
   pubkeyResult.value = null
   pubkeyList.value = null
+  pubkeyRemoving.value = ''
   keySource.value = keys.value[0]?.id ?? 'manual'
 }
 
@@ -391,6 +403,35 @@ async function loadPubkeys() {
 async function copyPubkeyLine(line: string) {
   const ok = await copyText(line)
   toast(ok ? '已复制公钥' : '复制失败', ok ? 'info' : 'err', 1600)
+}
+
+/** 删除现有公钥：按整行精确移除，删除前二次确认，完成后刷新列表 */
+async function removePubkey(e: PubkeyEntry) {
+  const sid = backendId.value
+  if (!sid || pubkeyRemoving.value) return
+  const label = e.comment || e.fingerprint || e.keyType
+  const ok = await confirmDialog(
+    `从 ${deployUser.value} 的 authorized_keys 中删除公钥「${label}」？删除后使用该密钥的登录将被拒绝，且不可恢复。`,
+    '删除公钥',
+    { confirmText: '删除', danger: true },
+  )
+  if (!ok) return
+  pubkeyRemoving.value = e.raw
+  error.value = ''
+  try {
+    const res = await runElevated(pw => invoke<PubkeyRemoveResult>('toolbox_remove_pubkey', {
+      sessionId: sid,
+      publicKey: e.raw,
+      targetUser: deployUser.value,
+      sudoPassword: pw,
+    }))
+    toast(res.removed ? `已删除公钥 ${label}` : '该公钥已不存在', res.removed ? 'ok' : 'info', 2400)
+    await loadPubkeys()
+  } catch (err) {
+    reportError(err)
+  } finally {
+    pubkeyRemoving.value = ''
+  }
 }
 
 async function deployPubkey() {
@@ -2570,6 +2611,11 @@ onUnmounted(() => {
                     <span class="spacer"></span>
                     <span class="pk-fp mono" :title="e.fingerprint">{{ e.fingerprint || '—' }}</span>
                     <button class="tbx-link" @click="copyPubkeyLine(e.raw)">复制</button>
+                    <button
+                      class="tbx-link danger"
+                      :disabled="!!busy || pubkeyListing || !!pubkeyRemoving"
+                      @click="removePubkey(e)"
+                    >{{ pubkeyRemoving === e.raw ? '删除中…' : '删除' }}</button>
                   </div>
                   <div v-if="e.options" class="pk-entry-opts mono" :title="e.options">选项：{{ e.options }}</div>
                   <div class="pk-entry-key mono">{{ e.key }}</div>

@@ -189,6 +189,146 @@ done < "$ak"
     )
 }
 
+/// 校验待删除的公钥行：必须能按 `authorized_keys` 单行解析成功，
+/// 拒绝任意文本，返回去首尾空白后的原始行，供脚本精确匹配。
+pub(super) fn normalize_remove_line(input: &str) -> Result<String, String> {
+    if input.len() > MAX_KEY_LEN {
+        return Err("公钥内容过长".into());
+    }
+    let text = input.trim();
+    if text.contains(['\n', '\r', '\0']) {
+        return Err("公钥必须是单行文本".into());
+    }
+    parse_authorized_line(text)
+        .map(|e| e.raw)
+        .ok_or_else(|| "待删除的公钥行格式不合法".to_string())
+}
+
+/// 生成从 `authorized_keys` 精确删除指定一行的脚本（不改动其他行）。
+/// 匹配时忽略行首尾空白（与列表读取的 trim 口径一致），比较整行文本而非仅密钥主体，
+/// 因此带不同选项/注释的同密钥行互不影响。用户解析与提权判断与写入脚本一致。
+pub(super) fn build_remove_script(user: &str, line: &str) -> String {
+    format!(
+        r#"u={u}
+kl={kl}
+home=$(getent passwd "$u" 2>/dev/null | cut -d: -f6)
+if [ -z "$home" ]; then
+  home=$(awk -F: -v u="$u" '$1==u {{print $6}}' /etc/passwd 2>/dev/null)
+fi
+if [ -z "$home" ] || [ "$home" = "/" ] || [ ! -d "$home" ]; then
+  echo 'PUBKEY_USER_NOT_FOUND' >&2
+  exit 3
+fi
+if [ "$(id -u)" != "0" ] && [ "$(id -un 2>/dev/null)" != "$u" ]; then
+  echo '{sentinel}'
+  exit 9
+fi
+ak="$home/.ssh/authorized_keys"
+if [ ! -e "$ak" ]; then
+  echo "PUBKEY_FILE_MISSING $ak"
+  exit 0
+fi
+tmp="$ak.rhost-tmp.$$"
+KL="$kl" awk '
+function trim(s) {{ sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }}
+{{ if (trim($0) == ENVIRON["KL"]) {{ removed++; next }} print }}
+END {{ if (removed > 0) exit 0; exit 10 }}
+' "$ak" > "$tmp" 2>/dev/null
+rc=$?
+if [ "$rc" = "10" ]; then rm -f "$tmp"; echo "PUBKEY_NOT_FOUND $ak"; exit 0; fi
+if [ "$rc" != "0" ]; then rm -f "$tmp"; echo 'PUBKEY_PERMISSION_DENIED' >&2; exit 4; fi
+if [ -L "$ak" ]; then
+  cat "$tmp" > "$ak" 2>/dev/null || {{ rm -f "$tmp"; echo 'PUBKEY_PERMISSION_DENIED' >&2; exit 4; }}
+  rm -f "$tmp"
+else
+  chmod 600 "$tmp" 2>/dev/null
+  if [ "$(id -u)" = "0" ] && [ "$u" != "root" ]; then
+    group=$(getent passwd "$u" 2>/dev/null | cut -d: -f4)
+    if [ -z "$group" ]; then
+      group=$(awk -F: -v u="$u" '$1==u {{print $4}}' /etc/passwd 2>/dev/null)
+    fi
+    if [ -n "$group" ]; then
+      chown "$u:$group" "$tmp" 2>/dev/null || chown "$u" "$tmp" 2>/dev/null || true
+    else
+      chown "$u" "$tmp" 2>/dev/null || true
+    fi
+  fi
+  mv -f "$tmp" "$ak" 2>/dev/null || {{ rm -f "$tmp"; echo 'PUBKEY_PERMISSION_DENIED' >&2; exit 4; }}
+fi
+command -v restorecon >/dev/null 2>&1 && restorecon "$ak" >/dev/null 2>&1 || true
+echo "PUBKEY_REMOVED $ak"
+"#,
+        u = sq(user),
+        kl = sq(line),
+        sentinel = SUDO_REQUIRED,
+    )
+}
+
+/// 删除结果
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PubkeyRemove {
+    /// `authorized_keys` 的绝对路径
+    pub path: String,
+    /// false 表示目标行已不存在（可能已被其他会话删除），未做改动
+    pub removed: bool,
+}
+
+/// 解析删除脚本输出
+pub(super) fn remove_result(out: &ExecOutput) -> Result<PubkeyRemove, String> {
+    if out.output.contains(SUDO_REQUIRED) {
+        return Err(SUDO_REQUIRED.into());
+    }
+    if out.timed_out {
+        return Err("删除公钥超时，请稍后重试".into());
+    }
+    if let Some(path) = out
+        .output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PUBKEY_REMOVED "))
+    {
+        return Ok(PubkeyRemove {
+            path: path.trim().to_string(),
+            removed: true,
+        });
+    }
+    if let Some(path) = out
+        .output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PUBKEY_NOT_FOUND "))
+    {
+        return Ok(PubkeyRemove {
+            path: path.trim().to_string(),
+            removed: false,
+        });
+    }
+    if let Some(path) = out
+        .output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PUBKEY_FILE_MISSING "))
+    {
+        return Ok(PubkeyRemove {
+            path: path.trim().to_string(),
+            removed: false,
+        });
+    }
+    if out.output.contains("PUBKEY_USER_NOT_FOUND") {
+        return Err("远端不存在该用户或无法解析其 home 目录".into());
+    }
+    if out.output.contains("PUBKEY_PERMISSION_DENIED") {
+        return Err("没有权限修改目标用户的 authorized_keys".into());
+    }
+    let detail = out.output.trim();
+    if detail.is_empty() {
+        Err(format!(
+            "删除公钥失败（退出码 {:?}）",
+            out.exit_code.unwrap_or(-1)
+        ))
+    } else {
+        Err(format!("删除公钥失败：{detail}"))
+    }
+}
+
 /// `authorized_keys` 中的一条公钥
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -551,4 +691,67 @@ mod tests {
         assert!(s.contains(SUDO_REQUIRED));
     }
 
+    #[test]
+    fn normalizes_remove_line() {
+        let line = normalize_remove_line(
+            "  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILkQ alice@host \n",
+        )
+        .unwrap();
+        assert_eq!(line, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILkQ alice@host");
+        // 禁用行（# 注释）也允许删除
+        let disabled = normalize_remove_line(
+            "# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILkQ old@host",
+        )
+        .unwrap();
+        assert!(disabled.starts_with('#'));
+        // 非法 / 多行 / 非公钥行一律拒绝
+        assert!(normalize_remove_line("").is_err());
+        assert!(normalize_remove_line("garbage line").is_err());
+        assert!(normalize_remove_line(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILkQ a\nssh-rsa BBBB"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn remove_script_quotes_user_and_line() {
+        let s = build_remove_script("o'brien", "ssh-ed25519 AAAA o'b");
+        assert!(s.contains("u='o'\\''brien'"));
+        assert!(s.contains("kl='ssh-ed25519 AAAA o'\\''b'"));
+        assert!(s.contains("ENVIRON[\"KL\"]"));
+        assert!(s.contains("PUBKEY_REMOVED"));
+        assert!(s.contains(SUDO_REQUIRED));
+    }
+
+    #[test]
+    fn remove_result_handles_removed_and_missing() {
+        let r = remove_result(&out("PUBKEY_REMOVED /home/alice/.ssh/authorized_keys\n", 0))
+            .unwrap();
+        assert!(r.removed);
+        assert_eq!(r.path, "/home/alice/.ssh/authorized_keys");
+
+        let r = remove_result(&out("PUBKEY_NOT_FOUND /root/.ssh/authorized_keys\n", 0))
+            .unwrap();
+        assert!(!r.removed);
+        assert_eq!(r.path, "/root/.ssh/authorized_keys");
+
+        let r = remove_result(&out(
+            "PUBKEY_FILE_MISSING /home/alice/.ssh/authorized_keys\n",
+            0,
+        ))
+        .unwrap();
+        assert!(!r.removed);
+
+        assert_eq!(
+            remove_result(&out(SUDO_REQUIRED, 9)).unwrap_err(),
+            SUDO_REQUIRED
+        );
+        assert!(remove_result(&out("PUBKEY_USER_NOT_FOUND", 3))
+            .unwrap_err()
+            .contains("不存在该用户"));
+        assert!(remove_result(&out("PUBKEY_PERMISSION_DENIED", 4))
+            .unwrap_err()
+            .contains("没有权限"));
+        assert!(remove_result(&out("", 1)).unwrap_err().contains("删除公钥失败"));
+    }
 }

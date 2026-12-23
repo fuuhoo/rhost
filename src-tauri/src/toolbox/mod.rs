@@ -653,6 +653,82 @@ pub async fn toolbox_list_pubkeys(
     Ok(result)
 }
 
+/// 从远端目标用户的 `authorized_keys` 删除指定一条公钥（按需提权）。
+/// 按整行精确匹配（忽略首尾空白），只移除该行，其他内容原样保留。
+#[tauri::command]
+pub async fn toolbox_remove_pubkey(
+    session_id: String,
+    public_key: String,
+    target_user: String,
+    sudo_password: Option<String>,
+    manager: State<'_, SessionManager>,
+) -> Result<pubkey::PubkeyRemove, String> {
+    let started = Instant::now();
+    let user = pubkey::validate_user(&target_user)?;
+    let line = pubkey::normalize_remove_line(&public_key)?;
+    let key_type = pubkey::parse_authorized_line(&line)
+        .map(|e| e.key_type)
+        .unwrap_or_default();
+    let script = pubkey::build_remove_script(&user, &line);
+    let exec = if sudo_password.is_some() {
+        exec_root(
+            &manager,
+            &session_id,
+            &script,
+            sudo_password.as_deref(),
+            ACTION_TIMEOUT,
+        )
+        .await?
+    } else {
+        let plain = exec_plain(&manager, &session_id, &script, ACTION_TIMEOUT).await?;
+        if plain.out.output.contains(SUDO_REQUIRED) {
+            exec_root(&manager, &session_id, &script, None, ACTION_TIMEOUT).await?
+        } else {
+            plain
+        }
+    };
+    let result = pubkey::remove_result(&exec.out).map_err(|e| {
+        applog::emit(
+            log::Level::Warn,
+            "toolbox",
+            ev::TOOLBOX_PUBKEY_REMOVE,
+            Some(&session_id),
+            "删除公钥失败",
+            Some(serde_json::json!({
+                "target_user": user,
+                "key_type": key_type,
+                "elevated": exec.elevated,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "exit_code": exec.out.exit_code,
+                "timed_out": exec.out.timed_out,
+                "err": e,
+            })),
+        );
+        e
+    })?;
+    applog::emit(
+        log::Level::Info,
+        "toolbox",
+        ev::TOOLBOX_PUBKEY_REMOVE,
+        Some(&session_id),
+        if result.removed {
+            "公钥已删除"
+        } else {
+            "公钥已不存在"
+        },
+        Some(serde_json::json!({
+            "target_user": user,
+            "key_type": key_type,
+            "path": result.path,
+            "removed": result.removed,
+            "elevated": exec.elevated,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "exit_code": exec.out.exit_code,
+        })),
+    );
+    Ok(result)
+}
+
 /// Docker 容器与镜像列表结果
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

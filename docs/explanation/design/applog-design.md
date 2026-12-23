@@ -198,7 +198,7 @@
 | 入队 | `sftp.transfer.enqueue` | INFO | `上传/下载加入队列` name、size、dir（up/down）、from、to |
 | 开始 | `sftp.transfer.start` | INFO | `上传/下载开始` name、size、resume_from（续传偏移，0 为全新） |
 | 完成 | `sftp.transfer.complete` | INFO | `上传/下载完成` name、size、elapsed_ms、speed_bps（B/s）、verify（none/pass/fail/skipped，skipped 为覆盖策略跳过） |
-| 入队前拦下 | `sftp.transfer.blocked` | INFO | `上传命中黑名单，未创建任务` name、size、dir、reason（blacklist）、from（前端消费 `sftpBlacklist`，零字节传输） |
+| 入队前拦下 | `sftp.transfer.blocked` | INFO | `上传命中黑名单，未创建任务` / `下载命中过滤规则，未创建任务` name、size、dir、reason（blacklist / download_filter）、from（前端消费 `sftpBlacklist` / `sftpDownloadFilter`，零字节传输） |
 | 自动重试 | `sftp.transfer.retry` | WARN | `上传/下载失败，自动重试` name、attempt、max、wait_ms、err、transferred、total（仅瞬时错误；取消/跳过/冲突/校验失败不重试） |
 | 失败 | `sftp.transfer.failed` | ERROR | `上传/下载失败` name、err、transferred、total |
 | 取消 | `sftp.transfer.cancel` | WARN | `上传/下载已取消` name、transferred、total |
@@ -259,6 +259,7 @@
 | 防火墙规则变更 | `toolbox.firewall.change` | INFO | 新增/删除：op（add/remove）、port、protocol、action、origin、has_source、exit_code、elapsed_ms；启停：op（enable/disable）、backend、ssh_port、ssh_port_auto_opened |
 | 公钥下发 | `toolbox.pubkey.deploy` | INFO/WARN | 完成：target_user、key_type、path、added、elevated、exit_code、elapsed_ms；失败 WARN 记 err。**kv 不含公钥内容与 sudo 口令** |
 | 公钥查看 | `toolbox.pubkey.list` | INFO/WARN | 完成：target_user、path、exists、count、disabled、elevated、exit_code、elapsed_ms；失败 WARN 记 err。**kv 不含公钥内容与 sudo 口令** |
+| 公钥删除 | `toolbox.pubkey.remove` | INFO/WARN | 完成：target_user、key_type、path、removed、elevated、exit_code、elapsed_ms；失败 WARN 记 err。**kv 不含公钥内容与 sudo 口令** |
 | Docker 列表读取完成 | `toolbox.docker.list` | INFO/WARN | 完成：containers、running（运行中容器数）、images、elevated、elapsed_ms、timed_out；读取失败 WARN 记 exit_code、timed_out、err。**kv 不含 sudo 口令** |
 | Docker 操作 | `toolbox.docker.action` | INFO/WARN | 完成：kind（container/image）、action（start/stop/restart/remove）、target（容器名或镜像引用）、elevated、exit_code、elapsed_ms；失败 WARN 记 err |
 | 容器日志读取 | `toolbox.docker.logs` | INFO/WARN | 读取完成：container、tail、chars、truncated、elevated、elapsed_ms；失败 WARN 记 tail、timestamps、exit_code、err。下载：op=save、path（本地）、bytes。**kv 不含日志正文** |

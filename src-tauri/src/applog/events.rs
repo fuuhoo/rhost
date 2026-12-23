@@ -208,6 +208,8 @@ pub const TOOLBOX_FIREWALL_CHANGE: &str = "toolbox.firewall.change";
 pub const TOOLBOX_PUBKEY_DEPLOY: &str = "toolbox.pubkey.deploy";
 /// 读取远端 authorized_keys 现有公钥（kv 只带目标用户/路径/条目数，不含公钥内容）
 pub const TOOLBOX_PUBKEY_LIST: &str = "toolbox.pubkey.list";
+/// 删除远端 authorized_keys 指定公钥（kv 只带目标用户/类型/路径，不含公钥内容）
+pub const TOOLBOX_PUBKEY_REMOVE: &str = "toolbox.pubkey.remove";
 /// Docker 容器与镜像列表读取完成
 pub const TOOLBOX_DOCKER_LIST: &str = "toolbox.docker.list";
 /// Docker 容器 / 镜像操作（启停、重启、删除）
@@ -389,6 +391,7 @@ mod tests {
             TOOLBOX_FIREWALL_CHANGE,
             TOOLBOX_PUBKEY_DEPLOY,
             TOOLBOX_PUBKEY_LIST,
+            TOOLBOX_PUBKEY_REMOVE,
             TOOLBOX_DOCKER_LIST,
             TOOLBOX_DOCKER_ACTION,
             TOOLBOX_DOCKER_LOGS,
