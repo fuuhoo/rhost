@@ -25,6 +25,10 @@ jobs:
         os: [macos-latest, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60  # 首次无缓存构建可能 30-60min，卡死时及时止损
+    # macOS 托管 runner 经常排队十几分钟也拿不到（账号额度/队列拥堵），
+    # 排队失败会整个卡住发布。macOS 不阻塞发布：产物缺失时 Release 里就没有
+    # dmg，等 runner 恢复了再补一次构建即可。
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - name: Checkout
         # v5 是最小 node24 major：v6 把 credentials 移出 .git/config，v7 默认阻止 fork-PR checkout，不越级
@@ -89,7 +93,9 @@ jobs:
   # 从 CHANGELOG.zh-CN.md 提取当前版本段 + 安装须知前缀拼接 Release body，创建草稿
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    # always()：macOS 作业允许失败（continue-on-error），它拿不到 runner 时
+    # 不该把整个发布卡住；Windows/Linux 产物照常发布，dmg 后续补。
+    if: always() && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
