@@ -157,3 +157,9 @@ debug = 2
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# 本地 vendor 的 ironrdp-cliprdr-native：上游 rev 04bc2fe 的 Windows 剪贴板锁快照会
+# 落后一份清单（服务端先发 Lock 再发 Format List Response，上游只认已确认清单），
+# 导致远端粘贴拿到的是上一次复制的内容。只改了 vendor 里 local_files.rs 的 lock()。
+[patch."https://github.com/Devolutions/IronRDP.git"]
+ironrdp-cliprdr-native = { path = "vendor/ironrdp-cliprdr-native" }

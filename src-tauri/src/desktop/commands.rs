@@ -249,10 +249,18 @@ pub async fn connect_desktop(
     // 会话结束通知（前端据此显示断线浮层）
     let (exit_tx, mut exit_rx) = mpsc::channel::<String>(8);
 
+    // 链路流量计数（带宽角标的数据源）：VNC 直接套在 RFB 字节流上；
+    // RDP 由 rdp.rs 起本地回环代理来量（协议栈自己拨号，不接受外部字节流）
+    let traffic = std::sync::Arc::new(crate::desktop::traffic::TrafficCounter::new());
+
     let session: DesktopHandle = match protocol {
         DesktopProtocol::Vnc => {
+            // 字节流套一层计数：读写各记一路（下行 = 远端画面，上行 = 键鼠/刷新请求）
+            let counted: crate::ssh::session::BoxedStream = Box::new(
+                crate::desktop::traffic::CountingStream::new(opened.stream, traffic.clone()),
+            );
             match crate::desktop::vnc::VncSession::connect(
-                opened.stream,
+                counted,
                 payload.username.clone(),
                 payload.password.clone(),
                 frame_tx,
@@ -319,6 +327,7 @@ pub async fn connect_desktop(
                     rtt_tx,
                     pointer_tx,
                     exit_tx,
+                    traffic.clone(),
                     trace.clone(),
                 )
                 .await?,
@@ -337,8 +346,10 @@ pub async fn connect_desktop(
     let view_registry = registry.inner().clone();
     let frame_sid = sid.clone();
     let frame_info = info.clone();
-    // 帧率统计表要搬进异步任务：State 的借用不能跨 'static
+    // 帧率 / 带宽统计表要搬进异步任务：State 的借用不能跨 'static
     let fps_table = stats.inner().clone();
+    // 带宽采样：每秒取一次链路累计字节的差值（与帧是否到达无关，画面静止时也能归零）
+    let traffic_counter = traffic.clone();
     // 连接轨迹：首帧画面这一段在第一帧像素到达时结束（两种协议都在这里收口）
     let frame_trace = trace.clone();
     tauri::async_runtime::spawn(async move {
@@ -351,64 +362,84 @@ pub async fn connect_desktop(
         let mut sent_ms: u64 = 0;
         let mut sent_max_ms: u64 = 0;
         let mut stat_at = std::time::Instant::now();
-        // 帧率统计：统计点在吐帧处，原生渲染与画布渲染两条路径共用同一来源
+        // 帧率与带宽统一按 1 秒结算：帧数记在吐帧处（原生渲染与画布渲染共用同一来源），
+        // 链路字节取 `TrafficCounter` 的累计差值。
+        //
+        // 以前帧率是在「收到一帧」时顺带结算的：画面一静止就没有帧、不再结算，
+        // 数字会停在最后一次的值上。改成定时结算后，静止时每秒推进 0，几秒内自然归零。
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut fps_frames: u64 = 0;
         let mut fps_at = std::time::Instant::now();
-        while let Some(payload) = frame_rx.recv().await {
-            fps_frames += 1;
-            // 连接轨迹：首帧到了，握手全程结束
-            frame_trace.advance("首帧画面已到达");
-            let now = std::time::Instant::now();
-            if now.duration_since(fps_at) >= std::time::Duration::from_secs(1) {
-                let secs = now.duration_since(fps_at).as_secs_f64().max(0.001);
-                fps_table.push_fps(&frame_sid, (fps_frames as f64 / secs).round() as u32);
-                fps_frames = 0;
-                fps_at = now;
-            }
-            if let Some(view) = view_registry.get(&frame_sid) {
-                if let Some((w, h)) = view.push_frame(&payload) {
-                    if (w, h) != sent_size {
-                        sent_size = (w, h);
-                        cur.width = w;
-                        cur.height = h;
-                        let json = serde_json::json!({
-                            "protocol": cur.protocol,
-                            "name": cur.name,
-                            "encrypted": cur.encrypted,
-                            "width": cur.width,
-                            "height": cur.height,
-                        });
-                        let _ = frame_channel.send(raw(encode_frame(
-                            FRAME_DESKTOP_INFO,
-                            json.to_string().as_bytes(),
-                        )));
+        let mut last_bytes = (0u64, 0u64);
+        loop {
+            tokio::select! {
+                maybe = frame_rx.recv() => {
+                    let Some(payload) = maybe else { break };
+                    fps_frames += 1;
+                    // 连接轨迹：首帧到了，握手全程结束
+                    frame_trace.advance("首帧画面已到达");
+                    if let Some(view) = view_registry.get(&frame_sid) {
+                        if let Some((w, h)) = view.push_frame(&payload) {
+                            if (w, h) != sent_size {
+                                sent_size = (w, h);
+                                cur.width = w;
+                                cur.height = h;
+                                let json = serde_json::json!({
+                                    "protocol": cur.protocol,
+                                    "name": cur.name,
+                                    "encrypted": cur.encrypted,
+                                    "width": cur.width,
+                                    "height": cur.height,
+                                });
+                                let _ = frame_channel.send(raw(encode_frame(
+                                    FRAME_DESKTOP_INFO,
+                                    json.to_string().as_bytes(),
+                                )));
+                            }
+                        }
+                        continue;
+                    }
+                    let send_start = std::time::Instant::now();
+                    // 画布路径：前端的 ImageData 要 RGBA，这里换一次；
+                    // 原生渲染路径不吃这份（画面直接进原生子视图），保持 BGRA 不转换
+                    let rgba = crate::desktop::payload_to_rgba(&payload);
+                    let ok = frame_channel.send(raw(encode_frame(FRAME_DESKTOP, &rgba))).is_ok();
+                    let ms = send_start.elapsed().as_millis() as u64;
+                    sent_frames += 1;
+                    sent_ms += ms;
+                    sent_max_ms = sent_max_ms.max(ms);
+                    if stat_at.elapsed() >= std::time::Duration::from_secs(5) {
+                        log::info!(
+                            "桌面帧投递：5.0s 内投递 {} 帧，平均 {:.1}ms，最慢 {}ms",
+                            sent_frames,
+                            sent_ms as f64 / sent_frames.max(1) as f64,
+                            sent_max_ms
+                        );
+                        sent_frames = 0;
+                        sent_ms = 0;
+                        sent_max_ms = 0;
+                        stat_at = std::time::Instant::now();
+                    }
+                    if !ok {
+                        break;
                     }
                 }
-                continue;
-            }
-            let send_start = std::time::Instant::now();
-            // 画布路径：前端的 ImageData 要 RGBA，这里换一次；
-            // 原生渲染路径不吃这份（画面直接进原生子视图），保持 BGRA 不转换
-            let rgba = crate::desktop::payload_to_rgba(&payload);
-            let ok = frame_channel.send(raw(encode_frame(FRAME_DESKTOP, &rgba))).is_ok();
-            let ms = send_start.elapsed().as_millis() as u64;
-            sent_frames += 1;
-            sent_ms += ms;
-            sent_max_ms = sent_max_ms.max(ms);
-            if stat_at.elapsed() >= std::time::Duration::from_secs(5) {
-                log::info!(
-                    "桌面帧投递：5.0s 内投递 {} 帧，平均 {:.1}ms，最慢 {}ms",
-                    sent_frames,
-                    sent_ms as f64 / sent_frames.max(1) as f64,
-                    sent_max_ms
-                );
-                sent_frames = 0;
-                sent_ms = 0;
-                sent_max_ms = 0;
-                stat_at = std::time::Instant::now();
-            }
-            if !ok {
-                break;
+                _ = tick.tick() => {
+                    let now = std::time::Instant::now();
+                    let secs = now.duration_since(fps_at).as_secs_f64().max(0.001);
+                    fps_table.push_fps(&frame_sid, (fps_frames as f64 / secs).round() as u32);
+                    fps_frames = 0;
+                    fps_at = now;
+                    let cur_bytes = traffic_counter.snapshot();
+                    let rx_bps = (cur_bytes.0.saturating_sub(last_bytes.0) as f64 / secs) as u64;
+                    let tx_bps = (cur_bytes.1.saturating_sub(last_bytes.1) as f64 / secs) as u64;
+                    fps_table.push_traffic(&frame_sid, rx_bps, tx_bps);
+                    last_bytes = cur_bytes;
+                }
             }
         }
     });
@@ -642,12 +673,14 @@ pub async fn desktop_disconnect(
     stats: State<'_, DesktopStats>,
 ) -> Result<(), String> {
     registry.remove(&backend_id);
-    stats.remove(&backend_id);
+    // 先拆会话（帧通道关闭 → 1 秒结算任务退出），再清统计：
+    // 反过来会被那最后一拍结算重新插回一条全 0 的记录
     manager.remove(&backend_id).await;
+    stats.remove(&backend_id);
     Ok(())
 }
 
-/// 桌面画面帧率（帧/秒）
+/// 桌面会话指标：帧率与链路带宽
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopStatsResult {
@@ -656,16 +689,23 @@ pub struct DesktopStatsResult {
     /// 取平均而不是单秒计数：单秒数字会抖（这秒 1 帧、下秒 2 帧），
     /// 看着像在跳。远端画面静止时这个值是 0，前端显示「静止」。
     pub fps: f64,
+    /// 下行带宽（远端 → 本机画面，字节/秒）：最近三秒平均
+    pub rx_bps: f64,
+    /// 上行带宽（本机 → 远端键鼠/请求，字节/秒）：最近三秒平均
+    pub tx_bps: f64,
 }
 
-/// 读取桌面画面帧率
+/// 读取桌面会话指标（帧率与带宽）
 ///
-/// 前端每秒调一次，画左上角角标用。帧率是给人看的仪表，不是需要同步的状态，
+/// 前端每秒调一次，画左上角角标用。这些数字是给人看的仪表，不是需要同步的状态，
 /// 用命令按需读比常驻事件通道省事，也不占 IPC 带宽。
 #[tauri::command]
 pub fn desktop_stats(backend_id: String, stats: State<'_, DesktopStats>) -> DesktopStatsResult {
+    let (rx_bps, tx_bps) = stats.traffic(&backend_id);
     DesktopStatsResult {
         fps: stats.fps(&backend_id),
+        rx_bps,
+        tx_bps,
     }
 }
 

@@ -11,7 +11,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   alignMacroblock, attachDesktop, attachNativeView, backendIds, connectTraces, desktopFps,
   desktopFpsBadge, desktopPointers, desktopRtt, desktopScaleMode, desktopStagePixels,
-  desktopToolbarPinned,
+  desktopToolbarPinned, desktopTraffic,
   detachNativeView, infos, isNativeSuspended, nativeViews, refreshDesktopFps,
   remoteClipboards, remoteClipFiles, sendDesktopInput, setDesktopFpsBadge, setDesktopToolbarPinned,
   setRemoteClipboard, surfaces, unattachDesktop, updateNativeView,
@@ -1195,12 +1195,26 @@ function toggleFpsBadge() {
   setDesktopFpsBadge(!desktopFpsBadge.value)
 }
 
+/** 字节/秒 → 可读文本（B/s、KB/s、MB/s） */
+function fmtBps(bps: number): string {
+  if (!Number.isFinite(bps) || bps < 1) return '0 B/s'
+  if (bps < 1024) return `${Math.round(bps)} B/s`
+  if (bps < 1024 * 1024) {
+    const kb = bps / 1024
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB/s`
+  }
+  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
+}
+
 /**
- * 画面帧率角标文字（左上角）
+ * 画面角标文字（左上角）：帧率 + 链路带宽
  *
- * 口径是「客户端每秒真正上屏多少帧」= 远端每秒重绘多少次：
+ * 帧率口径是「客户端每秒真正上屏多少帧」= 远端每秒重绘多少次：
  * 远端画面静止时没有新帧，数字就是 0——显示「静止」而不是 0 FPS，
  * 免得看着像客户端卡住了。30/60 出现在画面持续变化时（滚动、动画、视频）。
+ *
+ * 带宽口径是会话链路的真实字节流量（最近三秒平均）：↓ 下行（远端画面），
+ * ↑ 上行（键鼠输入、刷新请求、剪贴板等）；RDP / VNC 同口径。
  */
 const fpsText = computed(() => {
   const id = activeId.value
@@ -1209,7 +1223,10 @@ const fpsText = computed(() => {
   if (fps == null) return ''
   // 后端给的是最近三秒的平均帧率：远端不再重绘时它会慢慢归零，
   // 归零后显示「静止」，免得被误读成渲染故障
-  return fps >= 0.5 ? `${Math.round(fps)} FPS` : '静止'
+  const head = fps >= 0.5 ? `${Math.round(fps)} FPS` : '静止'
+  const t = desktopTraffic.get(id)
+  if (!t) return head
+  return `${head} · ↓ ${fmtBps(t.rxBps)} ↑ ${fmtBps(t.txBps)}`
 })
 
 /**
@@ -1811,19 +1828,20 @@ function reconnect() {
         >剪贴板共享</button>
         <button v-else :class="{ on: clipSync }" title="把远端剪贴板复制到本机" @click="toggleClipSync">剪贴板</button>
         <button v-if="!isRdp" title="把本机剪贴板送到远端" @click="pushClipboard">送出</button>
-        <!-- 帧率角标开关：角标画在画面左上角 -->
-        <button :class="{ on: desktopFpsBadge }" title="画面左上角的实时帧率" @click="toggleFpsBadge">FPS</button>
+        <!-- 帧率 / 带宽角标开关：角标画在画面左上角 -->
+        <button :class="{ on: desktopFpsBadge }" title="画面左上角的实时帧率与带宽" @click="toggleFpsBadge">FPS</button>
         <!-- 钉住：工具条常驻，不再自动隐藏 -->
         <button :class="{ on: desktopToolbarPinned }" title="钉住工具条（不再自动隐藏）" @click="togglePin">钉住</button>
         <button class="danger" title="断开连接" @click="disconnect(activeId)">断开</button>
       </div>
 
-      <!-- 帧率角标：画面左上角（默认打开，工具条里可关）。
-           口径：远端每秒重绘并上屏的帧数；画面静止时显示「静止」。 -->
+      <!-- 帧率 / 带宽角标：画面左上角（默认打开，工具条里可关）。
+           帧率口径：远端每秒重绘并上屏的帧数；画面静止时显示「静止」。
+           带宽口径：会话链路的真实上下行流量（最近三秒平均）。 -->
       <div
         v-if="activeId && desktopFpsBadge && fpsText"
         class="dt-fps"
-        title="画面帧率：远端每秒重绘并上屏的帧数。画面静止时没有新帧，显示「静止」。"
+        title="画面帧率与链路带宽：帧率为远端每秒重绘并上屏的帧数（静止时显示「静止」）；↓ 下行 = 远端画面，↑ 上行 = 键鼠与刷新请求"
       >{{ fpsText }}</div>
       <!-- 连接过程卡片（对标 motty 的连接卡片）：
            连接中显示阶段轨道与每段耗时，失败时顶上失败面板。 -->

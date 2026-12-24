@@ -840,7 +840,7 @@ mod windows {
 
     use ::windows::Win32::System::Ole::OleInitialize;
     use ironrdp_cliprdr::backend::{
-        ClipboardMessage, ClipboardMessageProxy, CliprdrBackendFactory,
+        ClipboardMessage, ClipboardMessageProxy, CliprdrBackend, CliprdrBackendFactory,
     };
     use ironrdp_cliprdr_native::WinClipboard;
     use tauri::AppHandle;
@@ -868,7 +868,11 @@ mod windows {
 
     impl ClipboardMessageProxy for RdpClipboardProxy {
         fn send_clipboard_message(&self, message: ClipboardMessage) {
-            // 记一笔：CLIPRDR 通道是「静默」的，不记日志的话出问题时无从查起
+            // 记一笔：CLIPRDR 通道是「静默」的，不记日志的话出问题时无从查起。
+            //
+            // 文件粘贴失败时最关键的是这三步：远端来问格式数据（FormatData）、
+            // 远端来要文件字节（FileContentsRequest）、我们回给远端的字节
+            // （FileContentsResponse）。少记任何一步，都只能靠猜。
             match &message {
                 ClipboardMessage::SendInitiateCopy(formats) => {
                     log::info!(
@@ -877,7 +881,11 @@ mod windows {
                     );
                 }
                 ClipboardMessage::SendInitiateFileCopy(files) => {
-                    log::info!("RDP 剪贴板：向远端通告 {} 个本机文件", files.len());
+                    log::info!(
+                        "RDP 剪贴板：向远端通告 {} 个本机文件：{}",
+                        files.len(),
+                        file_names(files)
+                    );
                 }
                 ClipboardMessage::SendInitiatePaste(format) => {
                     log::info!(
@@ -885,11 +893,189 @@ mod windows {
                         format.value()
                     );
                 }
-                _ => {}
+                ClipboardMessage::SendFormatData(resp) => {
+                    log::info!(
+                        "RDP 剪贴板：回给远端格式数据 {} 字节{}",
+                        resp.data().len(),
+                        if resp.is_error() { "（出错）" } else { "" }
+                    );
+                }
+                ClipboardMessage::SendFileContentsRequest(req) => {
+                    log::info!(
+                        "RDP 剪贴板：远端要文件内容：流 {} 位置 {} 请求 {} 字节",
+                        req.stream_id,
+                        req.position,
+                        req.requested_size
+                    );
+                }
+                ClipboardMessage::SendFileContentsResponse(resp) => {
+                    if resp.is_error() {
+                        log::warn!(
+                            "RDP 剪贴板：回给远端的文件内容出错（流 {}）",
+                            resp.stream_id()
+                        );
+                    } else {
+                        log::info!(
+                            "RDP 剪贴板：回给远端的文件内容 {} 字节（流 {}）",
+                            resp.data().len(),
+                            resp.stream_id()
+                        );
+                    }
+                }
+                ClipboardMessage::Error(e) => {
+                    log::warn!("RDP 剪贴板：后端报错 {e}");
+                }
             }
             if let Err(e) = self.input.send_clipboard(message) {
                 log::warn!("RDP 剪贴板消息入队失败: {e}");
             }
+        }
+    }
+
+    /// 文件清单的可读摘要：名字 + 大小（大小未知时如实标注）
+    fn file_names(files: &[ironrdp_cliprdr::pdu::FileDescriptor]) -> String {
+        files
+            .iter()
+            .map(|f| {
+                let size = match f.file_size {
+                    Some(n) => format!("{} 字节", n),
+                    None => "大小未知".to_string(),
+                };
+                format!("{}（{}）", f.name, size)
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+
+    /// 观测包装：记录 Cliprdr 回调的顺序（排查文件清单快照错位用）
+    ///
+    /// 不改变行为，只在 debug 级别记下上层（协议栈）回调过来的先后顺序——
+    /// 尤其是 `on_format_list_response`（原生层据此把「当前文件清单」换成
+    /// 新的一份）与 `on_lock`（原生层据此给锁挂快照）谁先到。
+    struct ObservedFactory {
+        inner: Box<dyn CliprdrBackendFactory + Send>,
+    }
+
+    impl std::fmt::Debug for ObservedFactory {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ObservedFactory").finish_non_exhaustive()
+        }
+    }
+
+    impl CliprdrBackendFactory for ObservedFactory {
+        fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
+            Box::new(ObservedBackend {
+                inner: self.inner.build_cliprdr_backend(),
+            })
+        }
+    }
+
+    struct ObservedBackend {
+        inner: Box<dyn CliprdrBackend>,
+    }
+
+    impl std::fmt::Debug for ObservedBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ObservedBackend").finish_non_exhaustive()
+        }
+    }
+
+    impl ironrdp_core::AsAny for ObservedBackend {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    impl CliprdrBackend for ObservedBackend {
+        fn temporary_directory(&self) -> &str {
+            self.inner.temporary_directory()
+        }
+        fn client_capabilities(&self) -> ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags {
+            self.inner.client_capabilities()
+        }
+        fn on_ready(&mut self) {
+            log::debug!("RDP 剪贴板回调：on_ready");
+            self.inner.on_ready();
+        }
+        fn on_request_format_list(&mut self) {
+            log::debug!("RDP 剪贴板回调：on_request_format_list");
+            self.inner.on_request_format_list();
+        }
+        fn on_format_list_response(&mut self, ok: bool) {
+            log::debug!("RDP 剪贴板回调：on_format_list_response ok={ok}");
+            self.inner.on_format_list_response(ok);
+        }
+        fn on_process_negotiated_capabilities(
+            &mut self,
+            capabilities: ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags,
+        ) {
+            self.inner.on_process_negotiated_capabilities(capabilities);
+        }
+        fn on_remote_copy(&mut self, available_formats: &[ironrdp_cliprdr::pdu::ClipboardFormat]) {
+            self.inner.on_remote_copy(available_formats);
+        }
+        fn on_format_data_request(&mut self, request: ironrdp_cliprdr::pdu::FormatDataRequest) {
+            self.inner.on_format_data_request(request);
+        }
+        fn on_format_data_response(
+            &mut self,
+            response: ironrdp_cliprdr::pdu::FormatDataResponse<'_>,
+        ) {
+            self.inner.on_format_data_response(response);
+        }
+        fn on_file_contents_request(
+            &mut self,
+            request: ironrdp_cliprdr::pdu::FileContentsRequest,
+        ) {
+            log::debug!(
+                "RDP 剪贴板回调：on_file_contents_request stream={} index={} flags={:?} pos={} size={} data_id={:?}",
+                request.stream_id,
+                request.index,
+                request.flags,
+                request.position,
+                request.requested_size,
+                request.data_id
+            );
+            self.inner.on_file_contents_request(request);
+        }
+        fn on_file_contents_response(
+            &mut self,
+            response: ironrdp_cliprdr::pdu::FileContentsResponse<'_>,
+        ) {
+            self.inner.on_file_contents_response(response);
+        }
+        fn on_lock(&mut self, data_id: ironrdp_cliprdr::pdu::LockDataId) {
+            log::debug!("RDP 剪贴板回调：on_lock data_id={}", data_id.0);
+            self.inner.on_lock(data_id);
+        }
+        fn on_unlock(&mut self, data_id: ironrdp_cliprdr::pdu::LockDataId) {
+            log::debug!("RDP 剪贴板回调：on_unlock data_id={}", data_id.0);
+            self.inner.on_unlock(data_id);
+        }
+        fn on_remote_file_list(
+            &mut self,
+            files: &[ironrdp_cliprdr::pdu::FileDescriptor],
+            clip_data_id: Option<u32>,
+        ) {
+            self.inner.on_remote_file_list(files, clip_data_id);
+        }
+        fn on_outgoing_locks_cleared(
+            &mut self,
+            clip_data_ids: &[ironrdp_cliprdr::pdu::LockDataId],
+        ) {
+            self.inner.on_outgoing_locks_cleared(clip_data_ids);
+        }
+        fn on_outgoing_locks_expired(
+            &mut self,
+            clip_data_ids: &[ironrdp_cliprdr::pdu::LockDataId],
+        ) {
+            self.inner.on_outgoing_locks_expired(clip_data_ids);
+        }
+        fn now_ms(&self) -> u64 {
+            self.inner.now_ms()
         }
     }
 
@@ -913,7 +1099,10 @@ mod windows {
         // 「我们的窗口在前台、由本进程写 CF_HDROP」，不开这个会被焦点抑制掉
         // （远端粘贴不到）；远端写进来的内容由上游的 owns_clipboard 挡掉，不会来回弹。
         clipboard.set_announce_while_active(true);
-        let factory = clipboard.backend_factory();
+        // 套一层观测后端：只为在 debug 日志里看清回调顺序（不改变行为）
+        let factory: Box<dyn CliprdrBackendFactory + Send> = Box::new(ObservedFactory {
+            inner: clipboard.backend_factory(),
+        });
         BRIDGE.with(|slot| *slot.borrow_mut() = Some(clipboard));
         log::info!("RDP 剪贴板桥已接上（Windows 原生监听窗口，主线程）");
         Ok(factory)

@@ -109,6 +109,7 @@ impl RdpSession {
         rtt_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         pointer_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         exit_tx: tokio::sync::mpsc::Sender<String>,
+        traffic: std::sync::Arc<crate::desktop::traffic::TrafficCounter>,
         trace: ConnectTrace,
     ) -> Result<Self, String> {
         let frame = Arc::new(Mutex::new(DesktopFrame::new()));
@@ -144,6 +145,8 @@ impl RdpSession {
             Arc::new(std::sync::Mutex::new(None));
         let inplace_task = inplace_resize.clone();
         let pending_task = pending_size.clone();
+        // 链路流量计数器：会话主循环里起本地回环代理来量（代理只活在那个线程的运行时里）
+        let traffic_task = traffic;
         let host = host.to_string();
         let port = port;
         let username = username.to_string();
@@ -179,6 +182,7 @@ impl RdpSession {
                     trace_task,
                     inplace_task,
                     pending_task,
+                    traffic_task,
                 )
                 .await;
             });
@@ -749,7 +753,18 @@ impl DesktopSession for RdpSession {
                         let Some(ks) = keysym::from_key(&key) else {
                             return Ok(());
                         };
-                        let cp = if ks > 0xff { ks - 0x0100_0000 } else { ks };
+                        // 只有 Unicode 形式的 keysym（0x01000000 + 码点）才能折算成字符；
+                        // 命名键（0xffxx，如 Control/Enter/方向键）走到这里说明没有对应
+                        // 的扫描码，用 Unicode 事件也表达不了，直接跳过。
+                        // （以前对所有 >0xff 的 ks 都减 0x01000000，命名键会下溢——
+                        // dev 版开了溢出检查，直接 panic）
+                        let cp = if ks >= 0x0100_0000 {
+                            ks - 0x0100_0000
+                        } else if ks <= 0xff {
+                            ks
+                        } else {
+                            return Ok(());
+                        };
                         if cp == 0 || cp > 0xffff {
                             return Ok(());
                         }
@@ -1139,14 +1154,37 @@ async fn run_session(
     trace: ConnectTrace,
     inplace_resize: Arc<std::sync::atomic::AtomicBool>,
     pending_size: Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+    traffic: std::sync::Arc<crate::desktop::traffic::TrafficCounter>,
 ) {
     let mut degraded = false;
     // 剪贴板桥（macOS 需要自建）：守护对象在会话结束时自动回主线程拆桥
     let mut bridge: Option<crate::desktop::clipboard::ClipboardBridge> = None;
     // ironrdp 内部的日志走 tracing：接上我们自己的 log，查协议栈行为时看得见
     crate::desktop::trace_bridge::init_from_env();
+    // 链路流量计数：协议栈（ironrdp-client）自己去拨号、不接受外部字节流，所以在本地起一个
+    // 只监听 127.0.0.1 的透传代理，协议栈连代理、代理连远端，双向转发时按方向记账。
+    // 起不来（端口绑不上等）就不统计带宽，照常直连，不能让仪表影响连接本身。
+    //
+    // 注意：服务端下发 TS 重定向（转到另一台机器）时协议栈会直接拨新目标、绕过代理，
+    // 那之后这条会话的带宽就不再计入——直连一般遇不到，遇到也只是仪表停更。
+    let proxy = match crate::desktop::traffic::LoopbackProxy::start(host, port, traffic).await {
+        Ok(p) => Some(p),
+        Err(e) => {
+            log::warn!("RDP 流量统计代理不可用（{e}），本次会话不显示带宽");
+            None
+        }
+    };
+    if let Some(p) = proxy.as_ref() {
+        log::debug!("RDP 流量统计代理：127.0.0.1:{} → {host}:{port}", p.port());
+    }
     loop {
-        let config = match build_config(host, port, username, password, opts) {
+        // 经本地统计代理拨号（没起来就直连远端）。TLS / NLA 都在协议栈里做，
+        // 默认证书校验不看主机名也不发 SNI，所以目的地写成 127.0.0.1 不影响握手。
+        let (dial_host, dial_port) = match proxy.as_ref() {
+            Some(p) => (p.host(), p.port()),
+            None => (host, port),
+        };
+        let config = match build_config(dial_host, dial_port, username, password, opts) {
             Ok(c) => c,
             Err(e) => {
                 trace.fail(&e);

@@ -23,6 +23,7 @@ pub mod rdp;
 pub mod stats;
 pub mod timing;
 pub mod trace_bridge;
+pub mod traffic;
 pub mod transport;
 pub mod vnc;
 pub mod view;

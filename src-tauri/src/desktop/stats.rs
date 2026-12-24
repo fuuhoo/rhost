@@ -1,10 +1,13 @@
-//! 桌面画面帧率统计：后端会话 id → 最近一次结算的帧数（帧/秒）。
+//! 桌面会话运行指标：画面帧率（帧/秒）与网络带宽（下行/上行字节每秒）。
 //!
-//! 统计点在**协议后端吐帧处**：原生渲染与画布渲染两条路径共用同一个来源，
-//! 数字含义一致（远端画面每秒更新多少帧），不会因为换了渲染路径就变样。
+//! 统计点在**协议后端吐帧处**（帧率）与**链路字节计数**（带宽，见 `desktop::traffic`）：
+//! 原生渲染与画布渲染两条路径共用同一个来源，数字含义一致；RDP / VNC 也共用同一口径。
 //!
 //! 前端按需用 `desktop_stats` 命令来读（每秒一次），不做事件推送：
-//! 帧率是给人看的仪表，不是需要同步的状态，一秒一次的 invoke 最省事。
+//! 这些数字是给人看的仪表，不是需要同步的状态，一秒一次的 invoke 最省事。
+//!
+//! 两项都是最近 3 秒的平均（每 1 秒结算一次由采样任务推入）：单秒计数会抖，
+//! 取几秒平均数字更稳；画面静止 / 没有流量时采样任务照常推进 0，几秒内自然归零。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,27 +48,85 @@ impl FpsWindow {
     }
 }
 
-/// 帧率统计表（会话 id → 帧率窗口）
+/// 单个会话的速率窗口：最近若干个「每秒结算值」（字节/秒）
+#[derive(Default)]
+struct RateWindow {
+    slots: [u64; FPS_WINDOW],
+    filled: usize,
+    next: usize,
+}
+
+impl RateWindow {
+    fn push(&mut self, bytes_per_sec: u64) {
+        self.slots[self.next] = bytes_per_sec;
+        self.next = (self.next + 1) % FPS_WINDOW;
+        if self.filled < FPS_WINDOW {
+            self.filled += 1;
+        }
+    }
+
+    /// 窗口平均（字节/秒）
+    fn avg(&self) -> f64 {
+        if self.filled == 0 {
+            return 0.0;
+        }
+        let sum: u64 = self.slots[..self.filled].iter().sum();
+        sum as f64 / self.filled as f64
+    }
+}
+
+/// 单个会话的指标：帧率 + 下行 / 上行带宽
+#[derive(Default)]
+struct SessionWindow {
+    fps: FpsWindow,
+    rx: RateWindow,
+    tx: RateWindow,
+}
+
+/// 会话指标统计表（会话 id → 指标窗口）
 #[derive(Clone, Default)]
 pub struct DesktopStats {
-    fps: Arc<Mutex<HashMap<String, FpsWindow>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionWindow>>>,
 }
 
 impl DesktopStats {
-    /// 记一次每秒结算的结果（帧数）
+    /// 记一次每秒结算的帧数
     pub fn push_fps(&self, id: &str, frames: u32) {
-        let mut map = self.fps.lock().unwrap();
-        map.entry(id.to_string()).or_default().push(frames);
+        let mut map = self.sessions.lock().unwrap();
+        map.entry(id.to_string()).or_default().fps.push(frames);
+    }
+
+    /// 记一次每秒结算的带宽（下行 / 上行，字节/秒）
+    pub fn push_traffic(&self, id: &str, rx_bps: u64, tx_bps: u64) {
+        let mut map = self.sessions.lock().unwrap();
+        let w = map.entry(id.to_string()).or_default();
+        w.rx.push(rx_bps);
+        w.tx.push(tx_bps);
     }
 
     /// 取最近几秒的平均帧率；还没有记录返回 0
     pub fn fps(&self, id: &str) -> f64 {
-        self.fps.lock().unwrap().get(id).map(|w| w.avg()).unwrap_or(0.0)
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|w| w.fps.avg())
+            .unwrap_or(0.0)
+    }
+
+    /// 取最近几秒的平均带宽（下行字节/秒, 上行字节/秒）；还没有记录返回 (0, 0)
+    pub fn traffic(&self, id: &str) -> (f64, f64) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|w| (w.rx.avg(), w.tx.avg()))
+            .unwrap_or((0.0, 0.0))
     }
 
     /// 会话结束：清掉统计
     pub fn remove(&self, id: &str) {
-        self.fps.lock().unwrap().remove(id);
+        self.sessions.lock().unwrap().remove(id);
     }
 }
 
@@ -101,5 +162,24 @@ mod tests {
         // 第四次滚动掉最早那个样本
         s.push_fps("a", 0);
         assert!((s.fps("a") - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 带宽按上下行分别取最近三秒平均() {
+        let s = DesktopStats::default();
+        assert_eq!(s.traffic("a"), (0.0, 0.0));
+        s.push_traffic("a", 1000, 10);
+        s.push_traffic("a", 2000, 20);
+        s.push_traffic("a", 3000, 30);
+        assert_eq!(s.traffic("a"), (2000.0, 20.0));
+        // 窗口滚动：最早那秒被顶掉
+        s.push_traffic("a", 0, 0);
+        assert_eq!(s.traffic("a"), (5000.0 / 3.0, 50.0 / 3.0));
+        // 帧率与带宽互不影响，清理时一起清掉
+        s.push_fps("a", 12);
+        assert!((s.fps("a") - 12.0).abs() < 1e-9);
+        s.remove("a");
+        assert_eq!(s.traffic("a"), (0.0, 0.0));
+        assert_eq!(s.fps("a"), 0.0);
     }
 }

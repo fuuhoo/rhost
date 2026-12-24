@@ -57,6 +57,13 @@ pub struct VncSession {
     input_tx: mpsc::Sender<vnc::X11Event>,
     /// 远端剪贴板 → 前端
     clipboard_tx: mpsc::Sender<String>,
+    /// 会话所在线程池的运行时句柄
+    ///
+    /// 输入事件会从**主线程**（原生视图的 Win32 窗口过程）进来，那里没有
+    /// Tokio 运行时上下文，直接 `tokio::spawn` 会 panic：
+    /// 「there is no reactor running」。所以在建立会话时把句柄存下来，
+    /// 需要异步投递时用它。
+    rt: tokio::runtime::Handle,
 }
 
 impl VncSession {
@@ -116,6 +123,7 @@ impl VncSession {
             info: info.clone(),
             input_tx,
             clipboard_tx,
+            rt: tokio::runtime::Handle::current(),
         };
         session.spawn_event_loop(client, frame, input_rx, frames, exit_tx);
         Ok(session)
@@ -153,6 +161,9 @@ impl VncSession {
             let mut stat_gap_max_ms: u64 = 0;
             let mut last_flush_at = Instant::now();
             let mut stat_at = Instant::now();
+            // 首帧计时：连接建立到第一帧真正投出去用了多久（用户感知到的「连上」）
+            let session_start = Instant::now();
+            let mut first_frame_done = false;
 
             'session: loop {
                 // 1. 尽快排空引擎事件：vnc-rs 的输出通道只有 2 个槽位，
@@ -260,6 +271,14 @@ impl VncSession {
                     if let Some(payload) = payload {
                         stat_frames += 1;
                         stat_bytes += payload.len() as u64;
+                        if !first_frame_done {
+                            first_frame_done = true;
+                            log::info!(
+                                "VNC 首帧：连接建立后 {}ms 送出第一帧（此前收到 {} 次画面更新）",
+                                session_start.elapsed().as_millis(),
+                                stat_events
+                            );
+                        }
                         let gap = last_flush_at.elapsed().as_millis() as u64;
                         stat_gap_sum_ms += gap;
                         stat_gap_max_ms = stat_gap_max_ms.max(gap);
@@ -551,11 +570,17 @@ impl DesktopSession for VncSession {
                     bottons: 0,
                 });
                 // 两个事件必须保序：先发按下的，再发复位的
-                let tx = self.input_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(press).await;
-                    let _ = tx.send(release).await;
-                });
+                //
+                // 这里不用 `tokio::spawn`：原生视图的滚轮钩子跑在主线程
+                // （Win32 窗口过程），那里没有 Tokio 运行时上下文，
+                // `tokio::spawn` 会 panic（there is no reactor running）直接把
+                // 应用带崩。同一条队列本身就是 FIFO，两次 try_send 天然保序。
+                self.input_tx
+                    .try_send(press)
+                    .map_err(|_| "VNC 会话已结束或输入队列已满".to_string())?;
+                self.input_tx
+                    .try_send(release)
+                    .map_err(|_| "VNC 会话已结束或输入队列已满".to_string())?;
                 return Ok(());
             }
             DesktopInput::Key { key, down, .. } => {
@@ -566,8 +591,11 @@ impl DesktopSession for VncSession {
             }
             DesktopInput::Text { text } => {
                 // RFB 没有「输入文本」消息：逐字符按 keysym 发按下/抬起
+                //
+                // 用会话自己的运行时句柄投递：这个入口也可能从主线程进来
+                // （原生视图的键盘钩子），那里没有 Tokio 上下文。
                 let tx = self.input_tx.clone();
-                tokio::spawn(async move {
+                self.rt.spawn(async move {
                     for ch in text.chars() {
                         let Some(ks) = keysym::from_key(&ch.to_string()) else {
                             continue;
@@ -601,7 +629,7 @@ impl DesktopSession for VncSession {
         // 只能靠「模拟粘贴」：把文本逐字符打进远端。
         let tx = self.input_tx.clone();
         let text = text.to_string();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             for ch in text.chars() {
                 let Some(ks) = keysym::from_key(&ch.to_string()) else {
                     continue;
@@ -644,7 +672,7 @@ impl DesktopSession for VncSession {
 
     fn close(&self) {
         let client = self.client.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let _ = client.close().await;
         });
     }

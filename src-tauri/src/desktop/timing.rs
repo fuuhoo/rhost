@@ -146,6 +146,8 @@ async fn run_once(app: AppHandle, width: u16, height: u16) -> Result<(), String>
             rtt_tx,
             pointer_tx,
             exit_tx,
+            // 探针只量连接耗时，不要带宽统计（计数器照给，没人读）
+            std::sync::Arc::new(crate::desktop::traffic::TrafficCounter::new()),
             // 探针不关心连接卡片：给一条不带推送端的轨迹
             ConnectTrace::new(RDP_STAGES, None),
         )

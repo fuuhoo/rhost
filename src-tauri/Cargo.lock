@@ -3041,7 +3041,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-cliprdr-native"
 version = "0.9.0"
-source = "git+https://github.com/Devolutions/IronRDP.git?rev=04bc2feee339750e88d4592b110fcf4a4ac49c12#04bc2feee339750e88d4592b110fcf4a4ac49c12"
 dependencies = [
  "block2 0.5.1",
  "ironrdp-cliprdr",

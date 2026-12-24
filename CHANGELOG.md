@@ -8,11 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Desktop overlay badge now also shows real-time bandwidth**: next to the frame rate, the top-left badge shows the session's actual downlink/uplink traffic (`↓` remote picture, `↑` keyboard/mouse and refresh requests, averaged over the last 3 seconds) with the same definition for RDP and VNC — VNC counts directly on the RFB byte stream, RDP meters through a local loopback relay; frame rate and bandwidth are both settled once per second, so the numbers decay to "静止" (idle) when the session goes quiet
+
 ### Fixed
 
 - **Smoother VNC remote desktop rendering**: the VNC backend now shares the RDP frame pacing — the hundreds of tiles a server splits one update into are accumulated in the framebuffer and delivered as a single frame instead of painting tile by tile; the event loop was rewritten so it no longer stalls the decoder channel during tile bursts, and incremental refresh requests are now sent once per quiet batch with exponential backoff from 250ms and rate-limited input-triggered refreshes, making first paint and input feedback noticeably faster
 - **Fixed RDP keyboard input on Windows 11**: keydown defaults are no longer prevented while an IME composition is active (on Chinese Windows IME this swallowed all input), plus a fallback forwards characters inserted directly without composition events; RDP text input (IME commits / paste) now sends ASCII and control characters as per-character scancodes and only falls back to Unicode keyboard events for non-ASCII characters (Windows servers ignore Unicode events), and releasing an uppercase letter no longer injects an extra Shift press that left Shift stuck on the remote side
 - **Fixed keyboard becoming unresponsive after clicking the remote screen**: clicking the Windows native render view stole foreground and keyboard focus (the view became the active focused window), so key messages landed in its window procedure and the WebView never received keydown. The native window procedure now handles `WM_MOUSEACTIVATE` and returns `MA_NOACTIVATE`, keeping focus on the WebView so regular keys, Ctrl combinations and IME commits all reach the remote side after clicking the screen
+- **Fixed VNC wheel-scroll crash**: wheel events arriving from the native view's window procedure (UI thread, no Tokio runtime) called `tokio::spawn` and panicked with "there is no reactor running", taking the app down; it now dispatches through the runtime handle stored on the session, and wheel press/release are queued in order
+- **Fixed RDP shared-clipboard file paste to the remote**: upstream `ironrdp-cliprdr-native` only snapshots the acknowledged file list, while the Windows server sends Lock before the Format List Response, so pasting on the remote always yielded the previously copied file (or "unspecified error" when that file could not be read); the crate is now vendored locally with the lock snapshot taking the newest pending list, wired in via `[patch]`
+- **Fixed integer underflow panic in RDP key handling (dev builds)**: named keysyms (≥ 0xffxx) reaching the no-scancode fallback subtracted the Unicode offset and underflowed (panic in dev, silently dropped key in release)
 
 ## [2.22.0] - 2026-12-23
 

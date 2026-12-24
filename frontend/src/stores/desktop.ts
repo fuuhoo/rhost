@@ -38,22 +38,27 @@ export const FRAME_DESKTOP_TRACE = 0x11
 /** 会话 id → 画面帧率（帧/秒） */
 export const desktopFps = reactive(new Map<string, number>())
 
+/** 会话 id → 链路带宽（字节/秒）：下行 = 远端画面，上行 = 键鼠/刷新请求 */
+export const desktopTraffic = reactive(new Map<string, { rxBps: number; txBps: number }>())
+
 /** 帧率角标开关（默认打开） */
 export const desktopFpsBadge = ref(true)
 
 /** 桌面工具条钉住状态（默认不钉：鼠标靠近画面顶部才显示） */
 export const desktopToolbarPinned = ref(false)
 
-/** 读一次后端统计（画面帧率） */
+/** 读一次后端指标（画面帧率 + 链路带宽） */
 export async function refreshDesktopFps(id: string) {
   const backendId = backendIds.get(id)
   if (!backendId) return
   try {
-    const res = await invoke<{ fps: number }>('desktop_stats', { backendId })
+    const res = await invoke<{ fps: number; rxBps?: number; txBps?: number }>('desktop_stats', { backendId })
     desktopFps.set(id, res?.fps ?? 0)
+    desktopTraffic.set(id, { rxBps: res?.rxBps ?? 0, txBps: res?.txBps ?? 0 })
   } catch {
     // 后端没有这个命令（旧版本）时角标留 0，不影响画面
     desktopFps.set(id, 0)
+    desktopTraffic.set(id, { rxBps: 0, txBps: 0 })
   }
 }
 
@@ -313,6 +318,7 @@ export function clearDesktop(id: string) {
   connectTraces.delete(id)
   nativeViews.delete(id)
   desktopFps.delete(id)
+  desktopTraffic.delete(id)
   // 原生视图的「让位中」标记与上次上报的矩形：会话重连后它们都过期了。
   // 残留的让位标记会让画布上屏继续早退（画面停在最后一帧）。
   suspendedViews.delete(id)
