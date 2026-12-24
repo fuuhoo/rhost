@@ -51,6 +51,8 @@ async fn desktop_rdp_receives_framebuffer() {
     let (rtt_tx, _rtt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (pointer_tx, _pointer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (exit_tx, _exit_rx) = tokio::sync::mpsc::channel::<String>(8);
+    // 链路流量计数器（界面角标的数据源）：测试里不需要统计，给个空计数器
+    let traffic = std::sync::Arc::new(rhost_lib::desktop::traffic::TrafficCounter::new());
     let session = match RdpSession::connect(
         None,
         &rdp_host(),
@@ -64,6 +66,7 @@ async fn desktop_rdp_receives_framebuffer() {
         rtt_tx,
         pointer_tx,
         exit_tx,
+        traffic,
         ConnectTrace::new(RDP_STAGES, None),
     )
     .await
