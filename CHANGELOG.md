@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.23.0] - 2026-12-24
+
 ### Added
 
 - **Desktop overlay badge now also shows real-time bandwidth**: next to the frame rate, the top-left badge shows the session's actual downlink/uplink traffic (`↓` remote picture, `↑` keyboard/mouse and refresh requests, averaged over the last 3 seconds) with the same definition for RDP and VNC — VNC counts directly on the RFB byte stream, RDP meters through a local loopback relay; frame rate and bandwidth are both settled once per second, so the numbers decay to "静止" (idle) when the session goes quiet
