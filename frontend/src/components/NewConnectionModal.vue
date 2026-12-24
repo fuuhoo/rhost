@@ -133,16 +133,16 @@ const FORMS: Record<ConnType, { cards: CardDef[] }> = {
           { label: '分组', name: 'group', span: 1, type: 'select', get options() { return groupOpts.value } },
           { label: '主机地址', name: 'host', span: 2, required: true, placeholder: '192.168.1.10 或 example.com' },
           { label: '端口', name: 'port', span: 1, required: true, value: '5900', type: 'number' },
-          { label: '用户名', name: 'user', span: 1, placeholder: '可留空', hint: '多数 VNC 服务端不需要账号' },
+          { label: '用户名', name: 'user', span: 1, placeholder: '可留空（macOS 屏幕共享需填）', hint: '多数 VNC 服务端不需要账号；macOS 屏幕共享（Apple 远程桌面）需填 macOS 账号' },
           { label: '标签', name: 'tags', span: 2, type: 'tags', placeholder: '输入标签后回车，如：内网' },
         ],
       },
       {
         id: 'auth', title: '口令与传输', icon: 'lock',
-        desc: 'VNC 传统认证为 DES 加密、口令最多 8 位，且画面本身不加密——建议给该主机配一条跳板路由，经 SSH 隧道连接。',
+        desc: 'VNC 传统认证为 DES 加密、口令最多 8 位，且画面本身不加密——建议给该主机配一条跳板路由，经 SSH 隧道连接。macOS 屏幕共享走 Apple 远程桌面认证：需填 macOS 账号的用户名与密码。',
         summary: v => v.password ? '已设口令' : '无口令',
         fields: [
-          { label: 'VNC 口令', name: 'password', span: 2, type: 'password', placeholder: '留空表示服务端不校验口令' },
+          { label: 'VNC 口令', name: 'password', span: 2, type: 'password', placeholder: '可留空，连接时服务端要求再输入' },
         ],
       },
       {

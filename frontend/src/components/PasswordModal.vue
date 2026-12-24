@@ -2,20 +2,33 @@
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { passwordPromptState, submitPassword, cancelPassword } from '../composables/usePasswordPrompt'
 
-const { visible, message, title, placeholder } = passwordPromptState
+const { visible, message, title, placeholder, needUsername, username, usernamePlaceholder } =
+  passwordPromptState
 const value = ref('')
 const shown = ref(false)
 const inputEl = ref<HTMLInputElement | null>(null)
+const userEl = ref<HTMLInputElement | null>(null)
 
 watch(visible, v => {
   if (!v) return
   value.value = ''
   shown.value = false
-  nextTick(() => setTimeout(() => inputEl.value?.focus(), 120))
+  nextTick(() =>
+    setTimeout(() => {
+      // 账号+密码模式先聚焦用户名框，普通模式直接聚焦密码框
+      if (needUsername.value) userEl.value?.focus()
+      else inputEl.value?.focus()
+    }, 120),
+  )
 })
 
 function onSubmit() {
   submitPassword(value.value)
+}
+
+/** 用户名框里回车：跳到密码框而不是直接提交（别带着空密码提交） */
+function focusPassword() {
+  inputEl.value?.focus()
 }
 
 function onKey(e: KeyboardEvent) {
@@ -24,6 +37,12 @@ function onKey(e: KeyboardEvent) {
     e.preventDefault()
     cancelPassword()
   } else if (e.key === 'Enter') {
+    // 焦点在用户名框时只跳到密码框（输入框自身的 keydown 已 stop，这里兜底）
+    if (needUsername.value && document.activeElement === userEl.value) {
+      e.preventDefault()
+      focusPassword()
+      return
+    }
     e.preventDefault()
     onSubmit()
   }
@@ -58,6 +77,20 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
       </div>
 
       <div class="pw-body">
+        <!-- 账号+密码模式（如 Apple 远程桌面 / macOS 屏幕共享）：先填用户名 -->
+        <div v-if="needUsername" class="pw-wrap">
+          <input
+            ref="userEl"
+            v-model="username"
+            type="text"
+            :placeholder="usernamePlaceholder"
+            autocomplete="username"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            @keydown.enter.prevent.stop="focusPassword"
+          />
+        </div>
         <div class="pw-wrap">
           <!-- 口令用普通文本框 + CSS 掩码，不用 type="password"：
                macOS 的 secure text field 拒绝合成按键（自动化与部分
@@ -127,6 +160,10 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
   position: relative;
   display: flex;
   align-items: center;
+}
+/* 用户名 + 密码两行之间留出间距 */
+.pw-wrap + .pw-wrap {
+  margin-top: 10px;
 }
 .pw-wrap input {
   width: 100%;

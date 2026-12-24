@@ -32,21 +32,27 @@ const BTN_WHEEL_DOWN: u8 = 16;
 const BTN_WHEEL_LEFT: u8 = 32;
 const BTN_WHEEL_RIGHT: u8 = 64;
 
-/// 一批画面事件静默多久后才续要下一帧（VNC 一次请求对应一帧）
-const REFRESH_QUIET: Duration = Duration::from_millis(3);
-/// 两次刷新请求的最小间隔（用户输入限速）
+/// 两次刷新请求的最小间隔
+///
+/// 收到一轮服务端回应（`FramebufferUpdateEnd`）后立刻续要下一个增量请求，
+/// 这里只保底限速：防止「秒回空更新」的服务端把请求打成死循环。
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(16);
-/// 发出请求后迟迟没有画面事件回来的兜底重试：指数退避
+/// 发出请求后迟迟没有回应的兜底重试：指数退避
 const REFRESH_TIMEOUT_MIN: Duration = Duration::from_millis(250);
 const REFRESH_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
-/// 有画面事件 / 输入后的快速轮询窗口
-const FAST_POLL_WINDOW: Duration = Duration::from_millis(120);
-const FAST_POLL_TICK: Duration = Duration::from_millis(1);
-const IDLE_POLL_TICK: Duration = Duration::from_millis(4);
-/// 画面事件连续到达时的自旋窗口：vnc-rs 输出通道只有 2 个槽位，
-/// 解码一块瓦片约 0.4ms，若两块之间都睡 1ms，一屏 300 多块要拖到近 1 秒；
-/// 事件后这 4ms 内用 yield_now 紧贴取事件，解码线程不会被通道堵住。
-const STREAM_SPIN_WINDOW: Duration = Duration::from_millis(4);
+/// 用户输入后这么久之内算「交互中」：这期间出帧走短节奏（低延迟优先），
+/// 之后远程自发的连续重绘才允许跨轮合并成整帧（见 `pacing::Batch`）
+const INTERACTIVE_INPUT_WINDOW: Duration = Duration::from_millis(150);
+
+/// 认证类错误前缀：服务器要求密码/账号，但这次没带密码
+///
+/// 前端（`session.ts`）看到这个前缀会弹密码框让用户输入，再带着新密码重连。
+pub const AUTH_REQUIRED_PREFIX: &str = "AUTH_REQUIRED:";
+/// 认证类错误前缀：服务器要求「用户名+密码」账号认证（如 Apple 远程桌面），
+/// 而这次没填用户名；前端据此弹用户名+密码框（而不只是密码框）
+pub const AUTH_CREDENTIALS_REQUIRED_PREFIX: &str = "AUTH_CREDENTIALS_REQUIRED:";
+/// 认证类错误前缀：带了密码/凭据但被服务端拒绝
+pub const AUTH_FAILED_PREFIX: &str = "AUTH_FAILED:";
 
 /// VNC 会话
 pub struct VncSession {
@@ -78,6 +84,8 @@ impl VncSession {
     ) -> Result<Self, String> {
         let pw = password.unwrap_or_default();
         let user = username.unwrap_or_default();
+        let has_user = !user.is_empty();
+        let has_password = !pw.is_empty();
         let mut connector = vnc::VncConnector::new(stream)
             .set_auth_method({
                 let pw = pw.clone();
@@ -100,7 +108,7 @@ impl VncSession {
             .map_err(|e| format!("VNC 参数无效: {e}"))?
             .try_start()
             .await
-            .map_err(|e| format!("VNC 握手失败: {e}"))?
+            .map_err(|e| vnc_handshake_error(e, has_user, has_password))?
             .finish()
             .map_err(|e| format!("VNC 连接失败: {e}"))?;
 
@@ -145,12 +153,18 @@ impl VncSession {
             let mut batch = Batch::new(Instant::now());
             let mut pending: Option<Vec<u8>> = None;
             let mut retry_at: Option<Instant> = None;
-            // 增量刷新请求的节奏：服务端每回应一次请求才发下一帧，所以既不能
-            // 每收到一块瓦片就续要（会把请求打爆），也不能只在空闲时 200ms 轮询
-            // （刷新率会被压到 5 帧/秒）。
+            // 刷新请求节奏：收到一轮回应（FramebufferUpdateEnd）立刻续要下一个增量
+            // 请求（请求流水线），服务端不用等我们静默几毫秒才收到下一次请求
             let mut refresh = RefreshPacer::new(Instant::now());
+            // 最近一次用户输入（键鼠/滚轮）：决定现在算不算「交互中」——交互中出帧
+            // 走短节奏保低延迟；远程自发的连续重绘才允许跨轮合并成整帧
+            let mut last_input: Option<Instant> = None;
+            // 引擎事件通知：解码线程每投递一条事件就 notify 一次，等待时事件驱动唤醒，
+            // 不再按 1ms/4ms 轮询（旧实现在瓦片流里每取一块都可能先睡 1ms）
+            let notify = client.event_notify();
             // 诊断统计（每 5 秒一条）
             let mut stat_events: u64 = 0;
+            let mut stat_updates: u64 = 0;
             let mut stat_frames: u64 = 0;
             let mut stat_bytes: u64 = 0;
             let mut stat_refreshes: u64 = 0;
@@ -166,26 +180,45 @@ impl VncSession {
             let mut first_frame_done = false;
 
             'session: loop {
-                // 1. 尽快排空引擎事件：vnc-rs 的输出通道只有 2 个槽位，
-                //    我们慢一拍取，解码线程就会被堵住（旧实现每轮空睡 8ms，
-                //    一屏 500 块瓦片要被拖成好几秒）。
+                // 1. 尽快排空引擎事件：解码在后台线程做，结果先缓冲在输出通道里；
+                //    这里只负责把瓦片搬进帧缓冲
                 let mut drained = 0usize;
+                let mut updates_done: u64 = 0;
+                // 本轮回应里是否真的带了画面变化（决定回应结束后是否立刻续要）
+                let mut round_frames: u64 = 0;
+                let mut last_round_had_frames = false;
                 loop {
                     match client.poll_event().await {
                         Ok(Some(ev)) => {
                             let now = Instant::now();
-                            match apply_event(&frame, &clipboard_tx, &exit_tx, &mut batch, ev, now)
-                                .await
+                            let coalesce_ok = last_input.map_or(true, |t| {
+                                now.saturating_duration_since(t) > INTERACTIVE_INPUT_WINDOW
+                            });
+                            match apply_event(
+                                &frame,
+                                &clipboard_tx,
+                                &exit_tx,
+                                &mut batch,
+                                ev,
+                                now,
+                                coalesce_ok,
+                            )
+                            .await
                             {
                                 EventEffect::Stop => break 'session,
                                 EventEffect::Frame => {
                                     stat_events += 1;
-                                    refresh.note_frame(now);
+                                    round_frames += 1;
+                                }
+                                EventEffect::UpdateEnd => {
+                                    updates_done += 1;
+                                    last_round_had_frames = round_frames > 0;
+                                    round_frames = 0;
                                 }
                                 EventEffect::None => {}
                             }
                             drained += 1;
-                            if drained >= 512 {
+                            if drained >= 2048 {
                                 break;
                             }
                         }
@@ -194,13 +227,21 @@ impl VncSession {
                     }
                 }
 
-                // 2. 前端回传的键鼠事件：保序灌入引擎；用户操作后立刻安排刷新
+                // 2. 一轮回应收完：带了画面变化的立刻续要下一个增量请求（请求流水线）；
+                //    空回应不复位退避（见 RefreshPacer::note_round）
+                if updates_done > 0 {
+                    stat_updates += updates_done;
+                    refresh.note_round(Instant::now(), last_round_had_frames);
+                }
+
+                // 3. 前端回传的键鼠事件：保序灌入引擎；用户操作后立刻安排刷新
                 let mut inputs = 0usize;
                 while let Ok(ev) = input_rx.try_recv() {
                     let now = Instant::now();
                     if client.input(ev).await.is_err() {
                         break 'session;
                     }
+                    last_input = Some(now);
                     refresh.note_input(now);
                     inputs += 1;
                     if inputs >= 64 {
@@ -208,16 +249,17 @@ impl VncSession {
                     }
                 }
 
-                // 3. 定时任务：统计、扣住的待发帧重试、本批出帧、续要下一帧
+                // 4. 定时任务：统计、扣住的待发帧重试、本批出帧、续要下一帧
                 let now = Instant::now();
 
                 if now.saturating_duration_since(stat_at) >= Duration::from_secs(5) {
                     let secs = stat_at.elapsed().as_secs_f64().max(0.001);
-                    if stat_events > 0 || stat_frames > 0 {
+                    if stat_events > 0 || stat_frames > 0 || stat_updates > 0 {
                         log::info!(
-                            "VNC 画面流量：{:.1}s 内 {} 次画面更新 → 合成画面 {} 帧 / {:.1} 帧每秒，载荷 {:.1} KB/s｜刷新请求 {} 次｜合成耗时 {}ms 投递 {}ms 通道满 {} 次｜帧间隔 平均 {}ms 最大 {}ms",
+                            "VNC 画面流量：{:.1}s 内 {} 次画面更新（{} 轮回应）→ 合成画面 {} 帧 / {:.1} 帧每秒，载荷 {:.1} KB/s｜刷新请求 {} 次｜合成耗时 {}ms 投递 {}ms 通道满 {} 次｜帧间隔 平均 {}ms 最大 {}ms",
                             secs,
                             stat_events,
+                            stat_updates,
                             stat_frames,
                             stat_frames as f64 / secs,
                             stat_bytes as f64 / secs / 1024.0,
@@ -234,6 +276,7 @@ impl VncSession {
                         );
                     }
                     stat_events = 0;
+                    stat_updates = 0;
                     stat_frames = 0;
                     stat_bytes = 0;
                     stat_refreshes = 0;
@@ -297,8 +340,8 @@ impl VncSession {
                     }
                 }
 
-                // 续要下一帧：只在一批画面事件静默下来之后发一次增量请求，
-                // 绝不在每块瓦片到达时都发
+                // 续要下一帧：收到上一轮回应（FramebufferUpdateEnd）时已排好；
+                // 这里只管到点发出（回应结束时立刻发，或超时兜底 / 用户输入后补一发）
                 if refresh.due(now) {
                     let t = Instant::now();
                     if client.input(vnc::X11Event::Refresh).await.is_err() {
@@ -308,14 +351,9 @@ impl VncSession {
                     stat_refreshes += 1;
                 }
 
-                // 4. 等待：突发期直接让出（紧贴解码线程取事件），否则等输入 /
-                //    定时器 / 短轮询（vnc-rs 没有事件通知）
+                // 5. 等待：引擎事件（解码线程 Notify 唤醒）/ 前端输入 / 最近的定时点。
+                //    事件驱动，不再按 1ms/4ms 轮询；Notify 会存一个许可，通知不会丢。
                 let now = Instant::now();
-                if refresh.spinning(now) {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                let next_tick = now + refresh.tick(now);
                 let wake = [
                     if pending.is_none() { batch.flush_at } else { None },
                     retry_at,
@@ -325,8 +363,9 @@ impl VncSession {
                 .into_iter()
                 .flatten()
                 .min()
-                .map_or(next_tick, |t| t.min(next_tick));
+                .unwrap_or_else(|| now + Duration::from_secs(1));
                 tokio::select! {
+                    _ = notify.notified() => {}
                     maybe = input_rx.recv() => {
                         match maybe {
                             Some(ev) => {
@@ -334,6 +373,7 @@ impl VncSession {
                                 if client.input(ev).await.is_err() {
                                     break 'session;
                                 }
+                                last_input = Some(now);
                                 refresh.note_input(now);
                             }
                             None => break 'session,
@@ -353,6 +393,8 @@ enum EventEffect {
     None,
     /// 改动了帧缓冲，需要计入出帧批次
     Frame,
+    /// 一轮服务端回应（FramebufferUpdate）解码完毕
+    UpdateEnd,
     /// 会话结束
     Stop,
 }
@@ -365,6 +407,7 @@ async fn apply_event(
     batch: &mut Batch,
     ev: vnc::VncEvent,
     now: Instant,
+    coalesce_ok: bool,
 ) -> EventEffect {
     match ev {
         vnc::VncEvent::RawImage(rect, data) => {
@@ -374,7 +417,7 @@ async fn apply_event(
             f.put_rect(to_rect(rect), &data);
             let coverage = f.dirty_coverage();
             drop(f);
-            batch.note(now, coverage);
+            batch.note_adaptive(now, coverage, coalesce_ok);
             EventEffect::Frame
         }
         vnc::VncEvent::Copy(dst, src) => {
@@ -382,9 +425,11 @@ async fn apply_event(
             f.copy_rect(to_rect(dst), to_rect(src));
             let coverage = f.dirty_coverage();
             drop(f);
-            batch.note(now, coverage);
+            batch.note_adaptive(now, coverage, coalesce_ok);
             EventEffect::Frame
         }
+        // 一轮服务端回应收完（空更新也会发）：交给主循环立刻续要下一请求
+        vnc::VncEvent::FramebufferUpdateEnd => EventEffect::UpdateEnd,
         vnc::VncEvent::SetResolution(screen) => {
             let mut f = frame.lock().await;
             if f.size() != (screen.width, screen.height) {
@@ -419,20 +464,18 @@ async fn apply_event(
     }
 }
 
-/// 一批画面事件的静默间隔 / 最小刷新间隔
+/// 刷新请求节奏器（请求-回应式：一次增量请求对应服务端一轮回应）
 ///
-/// VNC 是请求驱动的：一次增量 `FramebufferUpdateRequest` 对应服务端一次更新
-/// （整屏首帧可能拆成几百块瓦片，但都在同一次回应里连续到达）。因此刷新请求
-/// 必须满足：
+/// 有了 vnc-rs 的 `FramebufferUpdateEnd` 边界事件之后，节奏很简单：
 ///
-/// - **同一批更新到达期间不能续要**：每次瓦片事件都会把 `next` 往后推
-///   [`REFRESH_QUIET`]，等这批静默下来再发一次请求；
-/// - **发完请求后要等回应**：服务端可能一直挂起请求直到画面变化（TightVNC
-///   这类阻塞式实现），此时不能按固定频率猛发请求；但也不能像旧实现那样
-///   空等 200ms（空回应/丢回应的服务端会把刷新率压到 5 帧/秒），所以用
-///   250ms 起步、最长 1s 的退避兜底；一旦收到画面事件立刻复位；
-/// - **用户输入要立刻看到反馈**：输入事件会触发一次刷新（受
-///   [`MIN_REFRESH_INTERVAL`] 限速，避免鼠标移动风暴把请求打爆）。
+/// - **回应收完立刻续要**（请求流水线）：服务端只在收到请求后才发下一轮，
+///   旧实现要等这批瓦片「静默 3ms」才续要，服务端在这段时间干等；现在一看到
+///   一轮回应结束就立刻发下一个增量请求（仍受 [`MIN_REFRESH_INTERVAL`] 限速，
+///   防止秒回空更新的服务端把请求打成死循环）；
+/// - **发完请求后等回应**：服务端可能挂起请求直到画面变化（TightVNC 这类
+///   阻塞式实现），这时不能按固定频率猛发，所以保留 250ms 起步、最长 1s 的
+///   退避兜底；一旦收到回应立刻复位；
+/// - **用户输入要立刻看到反馈**：输入事件触发一次刷新（同样受最小间隔约束）。
 struct RefreshPacer {
     /// 下一次允许发刷新请求的时刻（None 表示不排）
     next: Option<Instant>,
@@ -440,47 +483,42 @@ struct RefreshPacer {
     last_sent: Instant,
     /// 当前等待回应的退避时长
     timeout: Duration,
-    /// 最近一次收到画面事件的时刻
-    last_event: Instant,
-    /// 活跃期内快速轮询的截止时刻
-    fast_until: Option<Instant>,
-    /// 画面事件连续到达时的自旋截止时刻
-    spin_until: Option<Instant>,
 }
 
 impl RefreshPacer {
     fn new(now: Instant) -> Self {
         Self {
-            // 握手时 vnc-rs 已经发过初始（非增量）请求；若迟迟无响应则兜底重试
+            // 握手时 vnc-rs 已经发过初始（非增量）请求；若迟迟无回应则兜底重试
             next: Some(now + REFRESH_TIMEOUT_MIN),
             last_sent: now,
             timeout: REFRESH_TIMEOUT_MIN,
-            last_event: now,
-            fast_until: None,
-            spin_until: None,
         }
     }
 
-    /// 收到一块画面事件：把下一帧请求推到这批更新静默之后（同时保留最小请求间隔）
-    fn note_frame(&mut self, now: Instant) {
-        self.last_event = now;
-        self.timeout = REFRESH_TIMEOUT_MIN;
-        self.fast_until = Some(now + FAST_POLL_WINDOW);
-        self.spin_until = Some(now + STREAM_SPIN_WINDOW);
-        let quiet_at = now + REFRESH_QUIET;
-        let rate_at = self.last_sent + MIN_REFRESH_INTERVAL;
-        self.next = Some(quiet_at.max(rate_at));
+    /// 一轮回应（FramebufferUpdate）收完
+    ///
+    /// 带了画面变化的：立刻续要下一轮并复位退避；空回应（服务端只是应答了
+    /// 挂起的增量请求）**不**复位退避也不提前续要——空闲时刷新请求会按
+    /// 250ms→1s 退避，从约 4 次/秒降到约 1 次/秒；此时服务端侧仍挂着一条
+    /// 待处理请求，画面真正变化时照样立刻应答，不增加延迟。
+    fn note_round(&mut self, now: Instant, had_frames: bool) {
+        if had_frames {
+            self.on_update_end(now);
+        }
     }
 
-    /// 收到用户输入：尽快要一帧画面反馈
+    /// 一轮服务端回应（FramebufferUpdate）收完：立刻续要下一轮
+    ///
+    /// 距上次发出不足 [`MIN_REFRESH_INTERVAL`] 的，按最小间隔顺延。
+    fn on_update_end(&mut self, now: Instant) {
+        self.timeout = REFRESH_TIMEOUT_MIN;
+        self.next = Some(now.max(self.last_sent + MIN_REFRESH_INTERVAL));
+    }
+
+    /// 收到用户输入：若当前没有刚发出的请求在等回应，尽快要一帧反馈
     fn note_input(&mut self, now: Instant) {
-        self.fast_until = Some(now + FAST_POLL_WINDOW);
         self.timeout = REFRESH_TIMEOUT_MIN;
         if now.saturating_duration_since(self.last_sent) < MIN_REFRESH_INTERVAL {
-            return;
-        }
-        if now.saturating_duration_since(self.last_event) < REFRESH_QUIET {
-            // 正在收一批更新：由 note_frame 定下的静默点自然触发
             return;
         }
         let due = now + Duration::from_millis(1);
@@ -490,7 +528,6 @@ impl RefreshPacer {
     /// 是否该发刷新请求
     fn due(&self, now: Instant) -> bool {
         self.next.is_some_and(|t| now >= t)
-            && now.saturating_duration_since(self.last_event) >= REFRESH_QUIET
     }
 
     /// 刚发出一次刷新请求：进入等待回应，超时未回应则按退避再探
@@ -498,21 +535,89 @@ impl RefreshPacer {
         self.last_sent = now;
         self.next = Some(now + self.timeout);
         self.timeout = (self.timeout * 2).min(REFRESH_TIMEOUT_MAX);
-        self.fast_until = Some(now + FAST_POLL_WINDOW);
     }
+}
 
-    /// 是否处在画面事件连续到达的突发期（此时不睡，靠 yield 紧贴解码线程）
-    fn spinning(&self, now: Instant) -> bool {
-        self.spin_until.is_some_and(|t| now < t)
-    }
-
-    /// 轮询间隔：活跃期 1ms（vnc-rs 输出通道只有 2 个槽位，必须取勤），空闲 4ms
-    fn tick(&self, now: Instant) -> Duration {
-        if self.fast_until.is_some_and(|t| now < t) {
-            FAST_POLL_TICK
-        } else {
-            IDLE_POLL_TICK
+/// VNC 握手/认证错误 → 给前端的错误串
+///
+/// 认证类错误带机器可读前缀（[`AUTH_REQUIRED_PREFIX`] 服务器要求密码但这次没带，
+/// [`AUTH_FAILED_PREFIX`] 带了密码/凭据但被服务端拒绝），前端据此弹密码框让用户
+/// 输入后重试；其余错误保持 `VNC 握手失败: …` 原文。
+///
+/// 特殊处理：
+/// - macOS 屏幕共享（RFB 003.889，Apple 远程桌面）在没填用户名时会走传统 VNC
+///   认证（安全类型 2），但服务端回一个意外的结果码（实测 0x01000000，被
+///   vnc-rs 报成 `Unknown authentication result: 16777216`）；这本质是认证被拒，
+///   而且正确姿势是填 macOS 账号用户名走 ARD 认证（安全类型 30），所以提示里说清楚；
+/// - ARD 认证失败（`Apple Remote Desktop authentication failed: …`）说明用户名
+///   或密码不对，提示检查 macOS 账号与密码。
+fn vnc_handshake_error(e: vnc::VncError, has_user: bool, has_password: bool) -> String {
+    match e {
+        vnc::VncError::NoPassword => format!("{AUTH_REQUIRED_PREFIX} 服务器要求输入密码"),
+        vnc::VncError::WrongPassword => {
+            if has_password {
+                format!("{AUTH_FAILED_PREFIX} 密码错误，请重新输入")
+            } else {
+                format!("{AUTH_REQUIRED_PREFIX} 服务器要求输入密码")
+            }
         }
+        vnc::VncError::ArdAuthFailed(reason) => {
+            if has_password {
+                format!(
+                    "{AUTH_FAILED_PREFIX} Apple 远程桌面认证失败：{reason}。请检查用户名与密码（macOS 屏幕共享需要 macOS 账号的用户名与密码）"
+                )
+            } else {
+                format!(
+                    "{AUTH_REQUIRED_PREFIX} 服务器要求 Apple 远程桌面认证（macOS 屏幕共享）：请输入密码（用户名需为 macOS 账号）"
+                )
+            }
+        }
+        vnc::VncError::General(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            // macOS 屏幕共享（Apple 远程桌面）没填用户名时，客户端会落到传统 VNC
+            // 认证（安全类型 2），服务端回一个意外的结果码（实测 0x01000000，
+            // 被 vnc-rs 报成 Unknown authentication result）——本质是这台服务器
+            // 要「账号+密码」，得让用户补上 macOS 账号与密码
+            if !has_user
+                && (lower.contains("unknown authentication result")
+                    || msg.starts_with("Security type apart from Vnc Auth"))
+            {
+                return format!(
+                    "{AUTH_CREDENTIALS_REQUIRED_PREFIX} 服务器要求用户名+密码认证（疑似 Apple 远程桌面 / macOS 屏幕共享）"
+                );
+            }
+            let auth_like = lower.contains("unknown authentication result")
+                || lower.contains("authentication")
+                || lower.contains("auth")
+                || lower.contains("password")
+                || lower.contains("credential")
+                || msg.contains("认证")
+                || msg.contains("密码");
+            if auth_like {
+                if has_password {
+                    format!("{AUTH_FAILED_PREFIX} 服务器拒绝了认证（{msg}）")
+                } else {
+                    // 没带密码时服务端的英文原文常常是「密码不对」，直接展示会让人
+                    // 以为是输错了——统一说成「要求密码认证」，由前端弹框询问
+                    format!("{AUTH_REQUIRED_PREFIX} 服务器要求密码认证")
+                }
+            } else {
+                format!("VNC 握手失败: VNC Error with message: {msg}")
+            }
+        }
+        vnc::VncError::InvalidSecurityTyep(t) => format!(
+            "VNC 握手失败: 服务端的认证方式（类型 {t}）不受支持（如为 macOS 屏幕共享/Apple 远程桌面，请在连接设置里填写用户名与密码）"
+        ),
+        vnc::VncError::ArdNotOffered => {
+            if has_password {
+                format!(
+                    "{AUTH_FAILED_PREFIX} 服务器未提供 Apple 远程桌面认证（安全类型 30），请检查用户名/密码或该主机的认证方式"
+                )
+            } else {
+                format!("VNC 握手失败: {e}（服务器未提供 Apple 远程桌面认证，请检查该主机的认证方式）")
+            }
+        }
+        other => format!("VNC 握手失败: {other}"),
     }
 }
 
@@ -707,34 +812,30 @@ mod tests {
     }
 
     #[test]
-    fn 刷新请求等一批瓦片静默后才发() {
+    fn 收到回应结束后立刻续要下一请求() {
         let t0 = Instant::now();
         let mut p = RefreshPacer::new(t0);
         // 握手已发过初始请求：250ms 内不重复要
         assert!(!p.due(t0 + Duration::from_millis(249)));
         assert!(p.due(t0 + REFRESH_TIMEOUT_MIN));
-        // 一批瓦片陆续到达：每块都把下一次请求推到静默之后
+        // 收到一轮回应（距上次请求早已超过最小间隔）：立刻续要下一请求
         let t1 = t0 + Duration::from_millis(300);
-        p.note_frame(t1);
-        p.note_frame(t1 + Duration::from_millis(1));
-        assert!(!p.due(t1 + Duration::from_millis(3)));
-        assert!(p.due(t1 + Duration::from_millis(4)));
-        // 突发期内自旋、活跃期内快速轮询
-        assert!(p.spinning(t1 + Duration::from_millis(4)));
-        assert_eq!(p.tick(t1 + Duration::from_millis(4)), FAST_POLL_TICK);
-        let after_spin = t1 + Duration::from_millis(1) + STREAM_SPIN_WINDOW;
-        assert!(!p.spinning(after_spin));
-        let after_fast = t1 + Duration::from_millis(1) + FAST_POLL_WINDOW;
-        assert_eq!(p.tick(after_fast), IDLE_POLL_TICK);
+        p.on_update_end(t1);
+        assert!(p.due(t1), "回应结束时应当立刻续要下一轮");
+        // 发完后进入等待回应（250ms），再次收到回应同样立刻续要
+        p.mark_sent(t1);
+        let t2 = t1 + Duration::from_millis(40);
+        p.on_update_end(t2);
+        assert!(p.due(t2));
     }
 
     #[test]
-    fn 快速回应后的下一帧请求仍受最小间隔限制() {
+    fn 秒回时受最小请求间隔约束() {
         let t0 = Instant::now();
         let mut p = RefreshPacer::new(t0);
-        // 刚发出请求 2ms 就收到画面事件：静默点到了也不能立刻再要
         p.mark_sent(t0);
-        p.note_frame(t0 + Duration::from_millis(2));
+        // 刚发出请求 2ms 就收到一轮回应：仍受最小间隔限速，不能立刻再发
+        p.on_update_end(t0 + Duration::from_millis(2));
         assert_eq!(p.next, Some(t0 + MIN_REFRESH_INTERVAL));
         assert!(!p.due(t0 + Duration::from_millis(8)));
         assert!(p.due(t0 + MIN_REFRESH_INTERVAL));
@@ -752,8 +853,8 @@ mod tests {
         assert_eq!(p.next, Some(t0 + Duration::from_millis(1750)));
         p.mark_sent(t0 + Duration::from_millis(1750));
         assert_eq!(p.next, Some(t0 + Duration::from_millis(2750)));
-        // 收到画面事件后退避立刻复位
-        p.note_frame(t0 + Duration::from_millis(2800));
+        // 收到回应后退避立刻复位
+        p.on_update_end(t0 + Duration::from_millis(2800));
         p.mark_sent(t0 + Duration::from_millis(2804));
         assert_eq!(
             p.next,
@@ -762,7 +863,25 @@ mod tests {
     }
 
     #[test]
-    fn 用户输入触发刷新但受限速与静默约束() {
+    fn 空回应不复位退避() {
+        let t0 = Instant::now();
+        let mut p = RefreshPacer::new(t0);
+        p.mark_sent(t0);
+        p.mark_sent(t0 + Duration::from_millis(250));
+        assert_eq!(p.next, Some(t0 + Duration::from_millis(750)));
+        // 空回应（没有画面帧）：不立刻续要，也不把退避打回 250ms
+        p.note_round(t0 + Duration::from_millis(300), false);
+        assert_eq!(p.next, Some(t0 + Duration::from_millis(750)));
+        assert!(!p.due(t0 + Duration::from_millis(300)));
+        // 带画面变化的回应：立刻续要并复位退避
+        p.note_round(t0 + Duration::from_millis(800), true);
+        assert!(p.due(t0 + Duration::from_millis(800)));
+        p.mark_sent(t0 + Duration::from_millis(800));
+        assert_eq!(p.next, Some(t0 + Duration::from_millis(1050)));
+    }
+
+    #[test]
+    fn 用户输入尽快触发刷新但受限速() {
         let t0 = Instant::now();
         let mut p = RefreshPacer::new(t0);
         let t1 = t0 + Duration::from_millis(100);
@@ -775,10 +894,47 @@ mod tests {
         let next_after_send = p.next;
         p.note_input(t1 + Duration::from_millis(5));
         assert_eq!(p.next, next_after_send);
-        // 正在收一批更新：输入不打断静默窗口
-        let t2 = t1 + Duration::from_millis(200);
-        p.note_frame(t2);
-        p.note_input(t2 + Duration::from_millis(1));
-        assert_eq!(p.next, Some(t2 + REFRESH_QUIET));
+        // 超过最小间隔后的输入：尽快补一发（不等到超时重试）
+        p.note_input(t1 + Duration::from_millis(40));
+        assert_eq!(p.next, Some(t1 + Duration::from_millis(41)));
+    }
+
+    #[test]
+    fn 认证错误带上机器可读前缀() {
+        // 服务器要密码但没带
+        let no_pw = vnc_handshake_error(vnc::VncError::NoPassword, false, false);
+        assert!(no_pw.starts_with(AUTH_REQUIRED_PREFIX));
+        let wrong_empty = vnc_handshake_error(vnc::VncError::WrongPassword, false, false);
+        assert!(wrong_empty.starts_with(AUTH_REQUIRED_PREFIX));
+        // 带了密码但被拒
+        let wrong = vnc_handshake_error(vnc::VncError::WrongPassword, false, true);
+        assert!(wrong.starts_with(AUTH_FAILED_PREFIX));
+        // macOS 屏幕共享没填用户名时被服务端拒（实测 0x01000000）：需要用户名+密码
+        let mac = vnc_handshake_error(
+            vnc::VncError::General("Unknown authentication result: 16777216".to_string()),
+            false,
+            false,
+        );
+        assert!(mac.starts_with(AUTH_CREDENTIALS_REQUIRED_PREFIX));
+        // 填了用户名但 ARD 认证被拒：密码或账号不对
+        let ard = vnc_handshake_error(
+            vnc::VncError::ArdAuthFailed("Authentication or authorization failure".to_string()),
+            true,
+            true,
+        );
+        assert!(ard.starts_with(AUTH_FAILED_PREFIX));
+        assert!(ard.contains("macOS"));
+        // ARD 要求密码但没带（填了用户名、密码空）
+        let ard_empty = vnc_handshake_error(
+            vnc::VncError::ArdAuthFailed("connection closed".to_string()),
+            true,
+            false,
+        );
+        assert!(ard_empty.starts_with(AUTH_REQUIRED_PREFIX));
+        // 非认证错误保持原文、不带认证前缀
+        let other = vnc_handshake_error(vnc::VncError::ConnectError, false, false);
+        assert!(other.starts_with("VNC 握手失败:"));
+        assert!(!other.starts_with(AUTH_REQUIRED_PREFIX));
+        assert!(!other.starts_with(AUTH_FAILED_PREFIX));
     }
 }

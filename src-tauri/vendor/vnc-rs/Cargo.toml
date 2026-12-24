@@ -1,0 +1,57 @@
+[package]
+edition = "2021"
+name = "vnc-rs"
+version = "0.6.1"
+authors = [
+    "Jovi Hsu <jv.hsu@outlook.com>",
+    "Petr Beneš <petr.benes@gendigital.com>",
+    "Djamel TORCHE <djamel.torche@gmail.com>",
+    "Peter Rekdal Khan-Sunde <peter.sunde@gmail.com>",
+    "Ding <michael19950415@outlook.com>",
+]
+description = "An async implementation of VNC client side protocol"
+homepage = "https://github.com/HsuJv/vnc-rs"
+documentation = "https://docs.rs/vnc-rs"
+readme = "README.md"
+keywords = ["vnc"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/HsuJv/vnc-rs"
+
+# 本地 vendor 版：与 crates.io 上的 0.6.1 逐文件一致，只做了 Rhost 需要的三处小补丁：
+#   1. `VncEvent::FramebufferUpdateEnd`：一轮 FramebufferUpdate（一次请求回应）解码完后
+#      发一个边界事件——上层据此在「回应收完」的瞬间续发下一个刷新请求（请求流水线），
+#      并按「完整一轮更新」来合并出帧；空更新（0 个矩形）也会发。
+#   2. 输出通道 2 → 64：解码线程不再因为我们偶尔慢一拍取事件而阻塞。
+#   3. `VncClient::event_notify()`：事件入队后发通知，上层可以 `Notify::notified()`
+#      做事件驱动等待，不用按 1ms/4ms 轮询。
+
+[lib]
+name = "vnc"
+path = "src/lib.rs"
+
+[dependencies]
+aes = "0.8"
+async_io_stream = "0.3"
+flate2 = "^1"
+futures = "0.3"
+getrandom = "0.2"
+md-5 = "0.10"
+num-bigint = "0.4"
+thiserror = "^1"
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing = { version = "^0.1", features = ["log"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "^1", features = ["full"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+tokio = { version = "^1", features = [
+    "sync",
+    "macros",
+    "io-util",
+    "rt",
+    "time",
+] }
+wasm-bindgen-futures = "0.4"

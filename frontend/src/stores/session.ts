@@ -1,7 +1,7 @@
 import { computed, reactive, ref, shallowRef, triggerRef, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type { Host } from '../types'
-import { hosts, setHostOs } from './hosts'
+import { hosts, setHostOs, updateHost } from './hosts'
 import { resolveJumpChain, type JumpChainHop } from './jumps'
 import {
   applyDesktopClipboard, applyDesktopClipboardFiles, applyDesktopFrame, applyDesktopInfo,
@@ -15,7 +15,7 @@ import { hexToSgr, type TermPalette } from '../lib/termThemes'
 import { clearSessionTunnels, handleTunnelFrame, restoreOnReconnect, startSavedOnConnect, tunnelSnapshots } from './tunnels'
 import { isTauri } from '../lib/tauri'
 import { onConfigLoad, patchUiState } from './appConfig'
-import { promptPassword } from '../composables/usePasswordPrompt'
+import { promptCredentials, promptPassword } from '../composables/usePasswordPrompt'
 import { confirmHostKey, parseHostKeyError } from '../composables/useHostKeyPrompt'
 import { toast } from '../composables/useToast'
 import { forgetSudo } from '../lib/toolboxSudo'
@@ -1309,10 +1309,64 @@ async function connectBackend(
 }
 
 /**
+ * 桌面连接用的已存密码：只看内存缓存与系统钥匙串，**不弹框**。
+ *
+ * 没带密码就照常去连——服务端真要求密码时，连接会以 `AUTH_REQUIRED:` /
+ * `AUTH_FAILED:` 失败，再由 connectDesktopBackend 弹框询问并重试；这样不需要
+ * 密码的 VNC 服务器不会被一上来就弹框打扰。外部连接不读钥匙串（与
+ * resolvePassword 一致）。
+ */
+async function storedDesktopPassword(host: Host): Promise<string> {
+  if (host.password) return host.password
+  if (host.external) return ''
+  if (isTauri) {
+    try {
+      const stored = await invoke<string | null>('get_connection_password', { id: host.id })
+      if (stored) {
+        host.password = stored
+        return stored
+      }
+    } catch (e) {
+      console.warn('get_connection_password 失败:', e)
+    }
+  }
+  return ''
+}
+
+type DesktopAuthKind = 'required' | 'credentials' | 'failed'
+
+/**
+ * 把桌面连接失败信息归类成认证类错误。
+ *
+ * 后端（vnc.rs / rdp.rs）在认证类错误前加了机器可读前缀：
+ * - `AUTH_REQUIRED:` 服务器要密码但这次没带（或密码为空）；
+ * - `AUTH_CREDENTIALS_REQUIRED:` 服务器要「用户名+密码」账号认证（如 Apple 远程
+ *   桌面 / macOS 屏幕共享），而这次没填用户名；
+ * - `AUTH_FAILED:` 带了凭据但被服务端拒绝（密码或账号不对）。
+ *
+ * `passwordUsed` 为空时把「带了凭据被拒」降级为「需要密码」：RDP 用空密码去连
+ * 同样表现为登录失败，这时应该先问用户要密码，而不是直接报认证失败。
+ */
+function classifyDesktopAuthError(
+  raw: string,
+  passwordUsed: string,
+): { kind: DesktopAuthKind; text: string } | null {
+  const msg = String(raw ?? '')
+  const m = /AUTH_(CREDENTIALS_REQUIRED|REQUIRED|FAILED):\s*([\s\S]*)$/.exec(msg)
+  if (!m) return null
+  let kind: DesktopAuthKind =
+    m[1] === 'CREDENTIALS_REQUIRED' ? 'credentials' : m[1] === 'REQUIRED' ? 'required' : 'failed'
+  if (kind === 'failed' && !passwordUsed) kind = 'required'
+  return { kind, text: (m[2] || '').trim() }
+}
+
+/**
  * 远程桌面连接：命令 connect_desktop，帧走 0x0B/0x0C/0x0D。
  *
  * 传输方式：目标主机若配了跳板路由则经跳板（viaJump），否则直连（direct）。
- * 凭据沿用钥匙串/弹框那一条路（与 SSH 密码同源）。
+ * 凭据沿用钥匙串/弹框那一条路（与 SSH 密码同源）：先拿已存密码（不弹框）去连；
+ * 服务端要求密码/账号而没带、或带了被拒时，弹框收集后重试（最多 3 次尝试），
+ * 新凭据写回主机与钥匙串。
  */
 async function connectDesktopBackend(s: Session) {
   if (!isTauri) {
@@ -1329,11 +1383,16 @@ async function connectDesktopBackend(s: Session) {
   // 上一次的连接轨迹（多半是失败的面板）作废：这次从头数
   connectTraces.delete(s.id)
 
-  const channel = new Channel<number[] | ArrayBuffer | Uint8Array>()
-  channel.onmessage = raw => {
-    if (gen !== connectGen.get(s.id)) return
-    handleFrame(s.id, toU8(raw))
+  // 每次尝试用独立 Channel：失败那一轮迟到的轨迹/帧不会混进重试成功的会话
+  const makeChannel = () => {
+    const ch = new Channel<number[] | ArrayBuffer | Uint8Array>()
+    ch.onmessage = raw => {
+      if (gen !== connectGen.get(s.id)) return
+      handleFrame(s.id, toU8(raw))
+    }
+    return ch
   }
+  let lastPassword = ''
 
   try {
     // 跳板链：有路由则经跳板连接桌面（凭据随每一跳收集）
@@ -1353,13 +1412,14 @@ async function connectDesktopBackend(s: Session) {
       throw e
     }
 
-    const password = await resolvePassword(s.host)
+    let password = await storedDesktopPassword(s.host)
+    lastPassword = password
     // RDP 画质与缩放：远端缩放「匹配显示器」时传本机显示缩放（Retina 为 200）。
     // 这是远端会话的 DPI 缩放（desktopScaleFactor），服务端据此决定远端界面
     // 的大小；设备物理像素密度是另一个字段，协议栈只收 100/140/180，传 200
     // 会让整条连接直接失败。
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
-    // 远端缩放：'match' 跟本机显示器，其余是 DPI 档位（100~500，对标 motty 的 scaleLevels）
+    // 远端缩放：'match' 跟本机显示器，其余是 DPI 档位（100~500）
     const scalePercent =
       s.host.rdpScale === 'match'
         ? Math.round(dpr * 100)
@@ -1385,30 +1445,129 @@ async function connectDesktopBackend(s: Session) {
     // 注意跟随目标是**画面区**而不是窗口：窗口里还有标题栏、页签栏、工具条
     // 面板，它们都在画面区之外，按窗口请求会让远端比画面区大，只能缩着显示。
     const desktopSize = fixed ?? (await desiredDesktopPixels())
-    const res = await invoke<{ backendId: string; protocol: string; encrypted: boolean; name: string }>(
-      'connect_desktop',
-      {
-        payload: {
-          protocol: s.host.connType,
-          host: s.host.ip,
-          port: s.host.port,
-          username: s.host.user,
-          password,
-          transportMode: jumpChain.length ? 'viaJump' : 'direct',
-          jumpChain,
-          // 画质与带宽选项（对标桌面客户端）
-          colorDepth: s.host.rdpColorDepth ?? 32,
-          lossyCompression: !!s.host.rdpLossy,
-          desktopScaleFactor: scalePercent,
-          // 剪贴板共享（CLIPRDR）
-          clipboard: !!s.host.rdpClipboard,
-          // 远端桌面尺寸（物理像素）：与窗口 1:1，服务端不必缩放
-          width: desktopSize.width,
-          height: desktopSize.height,
-        },
-        channel,
-      },
-    )
+
+    const isVnc = (s.host.connType || '').toLowerCase() === 'vnc'
+    const target = `${s.host.ip}:${s.host.port}`
+    type DesktopConnectResult = {
+      backendId: string
+      protocol: string
+      encrypted: boolean
+      name: string
+    }
+    let res: DesktopConnectResult | null = null
+    // 最多 3 次尝试：认证失败/缺密码时弹框收集凭据后重试（取消则中止）
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        if (gen !== connectGen.get(s.id)) return
+        // 上一次（失败）尝试的轨迹作废，轨迹面板只显示这次成功的过程
+        connectTraces.delete(s.id)
+      }
+      try {
+        res = await invoke<DesktopConnectResult>('connect_desktop', {
+          payload: {
+            protocol: s.host.connType,
+            host: s.host.ip,
+            port: s.host.port,
+            username: s.host.user,
+            password,
+            transportMode: jumpChain.length ? 'viaJump' : 'direct',
+            jumpChain,
+            // 画质与带宽选项（对标桌面客户端）
+            colorDepth: s.host.rdpColorDepth ?? 32,
+            lossyCompression: !!s.host.rdpLossy,
+            desktopScaleFactor: scalePercent,
+            // 剪贴板共享（CLIPRDR）
+            clipboard: !!s.host.rdpClipboard,
+            // 远端桌面尺寸（物理像素）：与窗口 1:1，服务端不必缩放
+            width: desktopSize.width,
+            height: desktopSize.height,
+          },
+          channel: makeChannel(),
+        })
+        break
+      } catch (e) {
+        const raw = String(e)
+        const auth = classifyDesktopAuthError(raw, password)
+        // 非认证错误、会话已切走、或自动重连流程中（不弹窗打扰）→ 直接上抛
+        if (!auth || gen !== connectGen.get(s.id) || reconnectAttemptMap.has(s.id)) throw e
+        if (attempt >= 2) throw e
+
+        // 需要用户名+密码：VNC 的 Apple 远程桌面（macOS 屏幕共享）这类；
+        // RDP 没填用户名时同理。其余情况只问密码。
+        const askUser = auth.kind === 'credentials' || (!isVnc && !s.host.user)
+        let note = ''
+        let cred: { username: string; password: string } | null = null
+        // 空提交不算数：继续弹并提示，直到填了或取消
+        while (!cred) {
+          const who = `${s.host.user ? s.host.user + '@' : ''}${target}`
+          const msg =
+            `${auth.text}\n请输入 ${who} 的${askUser ? '用户名与密码' : '密码'}：` +
+            (note ? `\n${note}` : '')
+          if (askUser) {
+            const r = await promptCredentials(
+              msg,
+              auth.kind === 'failed' ? '认证失败，请重新输入' : '需要用户名与密码',
+              s.host.user,
+            )
+            if (r == null) {
+              s.disconnectReason = '连接失败：已取消输入凭据'
+              s.retryAt = null
+              setSessionState(s.id, 'offline')
+              return
+            }
+            if (!r.username || !r.password) {
+              note = '用户名和密码都不能为空，请重新输入。'
+              continue
+            }
+            cred = { username: r.username, password: r.password }
+          } else {
+            const pw = await promptPassword(
+              msg,
+              auth.kind === 'failed' ? '认证失败，请重新输入密码' : '需要密码',
+              '输入密码',
+            )
+            if (pw == null) {
+              s.disconnectReason = '连接失败：已取消输入密码'
+              s.retryAt = null
+              setSessionState(s.id, 'offline')
+              return
+            }
+            if (pw === '') {
+              note = '密码不能为空，请重新输入。'
+              continue
+            }
+            cred = { username: s.host.user, password: pw }
+          }
+        }
+        if (gen !== connectGen.get(s.id)) return
+        password = cred.password
+        lastPassword = password
+        // 用户名补全/变更：写回会话主机并落盘（外部连接不落盘）
+        if (cred.username !== s.host.user) {
+          s.host.user = cred.username
+          if (!s.host.external) {
+            try {
+              const updated = await updateHost(
+                s.host.id,
+                { user: cred.username, connType: s.host.connType },
+                s.host.connType ?? 'vnc',
+              )
+              if (updated) s.host = updated
+            } catch (err) {
+              console.warn('保存桌面连接用户名失败:', err)
+            }
+          }
+        }
+        // 新凭据写回内存与系统钥匙串（下次连接免询问）；外部连接不写钥匙串
+        s.host.password = cred.password
+        if (!s.host.external) {
+          invoke('save_connection_password', { id: s.host.id, password: cred.password }).catch(err =>
+            console.error('save_connection_password 失败:', err),
+          )
+        }
+      }
+    }
+    if (!res) throw new Error('连接未返回结果')
     if (gen !== connectGen.get(s.id)) {
       void invoke('desktop_disconnect', { backendId: res.backendId }).catch(() => {})
       return
@@ -1424,10 +1583,13 @@ async function connectDesktopBackend(s: Session) {
   } catch (e) {
     if (gen !== connectGen.get(s.id)) return
     const msg = String(e)
-    s.disconnectReason = `连接失败：${msg}`
+    // 认证类错误：浮层只显示人话正文（去掉机器前缀）；这类错误不进入自动重连
+    // （否则会反复撞同一堵墙），等用户点重连再弹框收集凭据
+    const authErr = classifyDesktopAuthError(msg, lastPassword)
+    s.disconnectReason = `连接失败：${authErr ? authErr.text : msg}`
     s.retryAt = null
     setSessionState(s.id, 'offline')
-    if (reconnectAttemptMap.has(s.id)) scheduleAutoReconnect(s.id)
+    if (!authErr && reconnectAttemptMap.has(s.id)) scheduleAutoReconnect(s.id)
   } finally {
     desktopConnecting.delete(s.id)
   }

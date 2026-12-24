@@ -21,6 +21,14 @@
 //! 之后静默满 [`INITIAL_SETTLE`]，或首屏照料超过 [`INITIAL_WINDOW`] 兜底窗口。
 //! 之后即便整屏重绘（滚动、拖窗口）也走普通档——不能把持续的大范围更新
 //! 压成 10 帧/秒，那正是「不跟手」的来源。
+//!
+//! - **跨轮合并**（VNC 专用，经 [`Batch::note_adaptive`] 的 `coalesce_ok` 开启）：
+//!   首屏之后远程自发的大范围重绘（新开窗口、切换页面），VNC 服务端会把它
+//!   拆成十几轮增量逐轮送来，每轮只有一小片新脏区；每轮完就出帧，屏幕上
+//!   就一块一块替换（拖影/逐块展开）。无用户输入时给这一档更宽的合并窗口
+//!   （静默 60ms / 最多 160ms），把相邻几轮攒成整片再上屏；但连续不停的大
+//!   范围更新（视频、动画）合并超过 [`COALESCE_MAX_STREAM`] 就回退普通节奏，
+//!   等静默 [`COALESCE_RESET_QUIET`] 后下一次再重新允许。
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +44,17 @@ pub(crate) const INITIAL_WINDOW: Duration = Duration::from_secs(8);
 pub(crate) const INITIAL_SETTLE: Duration = Duration::from_millis(300);
 /// 通道满之后隔多久再试送扣住的帧
 pub(crate) const RETRY_GAP: Duration = Duration::from_millis(5);
+/// 跨轮合并的触发门槛：本批累计脏区覆盖率达到它才算「大范围重绘」
+/// （小修小补如光标闪烁、输入框插入符仍走普通档，保持低延迟）
+pub(crate) const COALESCE_COVERAGE: f64 = 0.02;
+/// 跨轮合并的静默窗口：最后一块到达后再等这么久没新块就出帧
+pub(crate) const COALESCE_QUIET_GAP: Duration = Duration::from_millis(60);
+/// 跨轮合并的最大等待：从本批第一块算起最多压这么久，不能无限等
+pub(crate) const COALESCE_MAX_HOLD: Duration = Duration::from_millis(160);
+/// 连续跨轮合并的最长持续时间：超过后回退普通节奏（防视频/动画被压成低帧率）
+pub(crate) const COALESCE_MAX_STREAM: Duration = Duration::from_millis(700);
+/// 这波重绘静默这么久之后，下一块才算新的一波（重新允许跨轮合并）
+pub(crate) const COALESCE_RESET_QUIET: Duration = Duration::from_millis(300);
 
 /// 一批变化的合并状态
 ///
@@ -58,6 +77,8 @@ pub(crate) struct Batch {
     last_note: Option<Instant>,
     /// 首屏已经整屏呈现过至少一次
     initial_full: bool,
+    /// 跨轮合并的起点（连续大范围重绘从何时开始合并；静默后清空）
+    coalesce_from: Option<Instant>,
 }
 
 impl Batch {
@@ -71,11 +92,19 @@ impl Batch {
             initial_at: now,
             last_note: Some(now),
             initial_full: false,
+            coalesce_from: None,
         }
     }
 
     /// 记入一块新变化；`coverage` 是合入后画面缓冲的累计脏区比例
+    ///
+    /// 不允许跨轮合并（RDP 与 VNC 交互中的行为）。
     pub(crate) fn note(&mut self, now: Instant, coverage: f64) {
+        self.note_adaptive(now, coverage, false);
+    }
+
+    /// 记入一块新变化，`coalesce_ok` 为 true 时允许「跨轮合并」（见文件顶部说明）
+    pub(crate) fn note_adaptive(&mut self, now: Instant, coverage: f64, coalesce_ok: bool) {
         // 退出首屏照料：兜底窗口到了，或者首屏整屏已经呈现过且静默了一段
         // （这时新来的变化属于之后的交互，不能再享受首屏的大合并窗口）。
         if self.initial_pending {
@@ -88,14 +117,39 @@ impl Batch {
                 self.initial_pending = false;
             }
         }
+        // 跨轮合并状态：静默够久说明上一波重绘已经结束，重新允许合并
+        if self
+            .last_note
+            .map_or(true, |at| now.saturating_duration_since(at) >= COALESCE_RESET_QUIET)
+        {
+            self.coalesce_from = None;
+        }
         self.last_note = Some(now);
         let first = *self.first.get_or_insert(now);
         self.last = Some(now);
         self.coverage = self.coverage.max(coverage);
         let complete = self.coverage >= COMPLETE_COVERAGE;
         let large = self.initial_pending;
-        let (quiet, max_hold) = if large && !complete {
-            (LARGE_QUIET_GAP, LARGE_MAX_HOLD)
+        if large && !complete {
+            let deadline = (now + LARGE_QUIET_GAP).min(first + LARGE_MAX_HOLD);
+            self.flush_at = Some(deadline);
+            return;
+        }
+        // 跨轮合并只在「非首屏、本批还没拼满、这块变化本身就占一大片、当前无用户
+        // 输入」时启用；连续合并超过上限说明是持续动画/视频，回退普通节奏
+        let mut coalesce_now = coalesce_ok && !large && !complete && coverage >= COALESCE_COVERAGE;
+        if coalesce_now {
+            match self.coalesce_from {
+                Some(from) => {
+                    if now.saturating_duration_since(from) > COALESCE_MAX_STREAM {
+                        coalesce_now = false;
+                    }
+                }
+                None => self.coalesce_from = Some(now),
+            }
+        }
+        let (quiet, max_hold) = if coalesce_now {
+            (COALESCE_QUIET_GAP, COALESCE_MAX_HOLD)
         } else {
             (QUIET_GAP, MAX_HOLD)
         };
@@ -113,6 +167,7 @@ impl Batch {
         self.last = None;
         self.coverage = 0.0;
         self.flush_at = None;
+        self.coalesce_from = None;
     }
 
     /// 出帧完成：清空本批；本批已覆盖整屏时记下「首屏整屏已呈现」
@@ -297,5 +352,79 @@ mod tests {
         assert!(!flush_due(&b, t0 + Duration::from_secs(5)));
         // 到点（含恰好等于）才该出帧
         assert!(flush_due(&b, note_at + LARGE_QUIET_GAP));
+    }
+
+    #[test]
+    fn 非首屏大范围重绘在无输入时跨轮合并() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        b.note(t0, 1.0);
+        b.finish();
+        // 首屏静默期之后，远程自发的大范围重绘（覆盖率 10%）
+        let base = t0 + Duration::from_millis(400);
+        b.note_adaptive(base, 0.10, true);
+        assert!(!b.initial_pending);
+        assert_eq!(
+            b.flush_at,
+            Some(base + COALESCE_QUIET_GAP),
+            "大范围重绘应按跨轮合并窗口等待，不要一轮就出半成品帧"
+        );
+        // 下一轮瓦片 20ms 后到：静默窗口顺延，但受最大等待约束
+        b.note_adaptive(base + Duration::from_millis(20), 0.20, true);
+        assert_eq!(b.flush_at, Some(base + Duration::from_millis(80)));
+        for i in 2..20 {
+            b.note_adaptive(base + Duration::from_millis(20 * i), 0.30, true);
+        }
+        assert_eq!(
+            b.flush_at,
+            Some(base + COALESCE_MAX_HOLD),
+            "跨轮合并不能超过最大等待"
+        );
+    }
+
+    #[test]
+    fn 用户输入期间大范围重绘不合并() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        b.note(t0, 1.0);
+        b.finish();
+        let base = t0 + Duration::from_millis(400);
+        b.note_adaptive(base, 0.50, false);
+        assert!(!b.initial_pending);
+        assert_eq!(
+            b.flush_at,
+            Some(base + QUIET_GAP),
+            "交互中（coalesce_ok=false）要低延迟出帧"
+        );
+        // 小变化（低于门槛）即便允许也不合并
+        b.finish();
+        b.note_adaptive(base + Duration::from_millis(20), 0.01, true);
+        assert_eq!(b.flush_at, Some(base + Duration::from_millis(20) + QUIET_GAP));
+    }
+
+    #[test]
+    fn 持续大范围重绘超过合并上限后回退普通节奏() {
+        let t0 = Instant::now();
+        let mut b = Batch::new(t0);
+        b.note(t0, 1.0);
+        b.finish();
+        // 每 50ms 来一轮大范围重绘：前 700ms 内合并，之后回退普通节奏
+        let base = t0 + Duration::from_millis(400);
+        for i in 0..=15 {
+            let at = base + Duration::from_millis(50 * i);
+            b.note_adaptive(at, 0.2, true);
+            let expected = if at.saturating_duration_since(base) > COALESCE_MAX_STREAM {
+                at + QUIET_GAP
+            } else {
+                at + COALESCE_QUIET_GAP
+            };
+            assert_eq!(b.flush_at, Some(expected), "第 {i} 轮的出帧时刻不对");
+            b.finish();
+        }
+        // 这波更新停下超过静默重置时间后，新一波大范围重绘重新允许合并
+        let t2 = base + Duration::from_millis(50 * 15) + COALESCE_RESET_QUIET
+            + Duration::from_millis(100);
+        b.note_adaptive(t2, 0.2, true);
+        assert_eq!(b.flush_at, Some(t2 + COALESCE_QUIET_GAP));
     }
 }

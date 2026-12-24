@@ -261,6 +261,19 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 
 /// 连接失败原因：把协议栈原文翻成人话
 fn friendly_connect_error(raw: &str) -> String {
+    // Windows 账号/密码被拒（CredSSP/NLA）：带机器可读前缀，前端据此弹
+    // 密码框让用户重新输入（没带密码时）/ 提示认证失败（带了密码仍被拒）
+    if raw.contains("STATUS_LOGON_FAILURE")
+        || raw.contains("STATUS_WRONG_PASSWORD")
+        || raw.contains("STATUS_NO_SUCH_USER")
+        || raw.contains("STATUS_ACCOUNT_")
+        || raw.contains("STATUS_PASSWORD_EXPIRED")
+    {
+        return format!(
+            "{} 服务端拒绝了凭据：Windows 账号或口令不对（或该账号不允许远程登录）",
+            crate::desktop::vnc::AUTH_FAILED_PREFIX
+        );
+    }
     if raw.contains("LogonDenied")
         || raw.contains("UnknownCredentials")
         || raw.contains("MessageAltered")

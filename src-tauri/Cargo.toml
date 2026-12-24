@@ -163,3 +163,9 @@ opt-level = 3
 # 导致远端粘贴拿到的是上一次复制的内容。只改了 vendor 里 local_files.rs 的 lock()。
 [patch."https://github.com/Devolutions/IronRDP.git"]
 ironrdp-cliprdr-native = { path = "vendor/ironrdp-cliprdr-native" }
+
+# 本地 vendor 的 vnc-rs 0.6.1：上游没有「一轮 FramebufferUpdate 解码结束」的边界事件、
+# 事件输出通道只有 2 个槽位且只能轮询取事件。为了做刷新请求流水线与跨轮合帧，
+# vendor 并补了 FramebufferUpdateEnd 事件、Notify 通知与输出通道扩容（见 vendor/vnc-rs/Cargo.toml）。
+[patch.crates-io]
+vnc-rs = { path = "vendor/vnc-rs" }
