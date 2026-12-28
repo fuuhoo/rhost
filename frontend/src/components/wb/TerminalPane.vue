@@ -14,7 +14,7 @@ import ContextMenu, { type MenuItem } from './ContextMenu.vue'
 import { toast } from '../../composables/useToast'
 import { registerTerm, unregisterTerm } from '../../lib/termRegistry'
 import { termFindTick } from '../../lib/uiBus'
-import { ENTER_LABEL, comboParts, fmtCombo } from '../../lib/keyHint'
+import { ENTER_LABEL, MOD, comboParts, fmtCombo } from '../../lib/keyHint'
 import { addToAiChat } from '../../stores/aiQuote'
 import { hosts } from '../../stores/hosts'
 import { clampBgImgBlur, clampBgImgOpacity, resolveTerminalFontFamily, savedSettings, termBgImageTint, termPalette } from '../../stores/settings'
@@ -366,16 +366,37 @@ function mountTerminal(id: string) {
   const resultsDisp = search.onDidChangeResults(e => {
     if (activeSessionId.value === id) findResult.value = { index: e.resultIndex, count: e.resultCount }
   })
-  // 自动识别终端文本里的 http(s) 链接（hover 下划线，点击激活）。
-  // handler 必须走 Tauri opener 调系统浏览器——插件默认的 window.open
+  // 自动识别终端文本里的 http(s) 链接（hover 下划线，按住 Ctrl/⌘ 点击才打开）。
+  // 不再「点一下就跳」：链接文字经常和复制、选词、光标定位打架，裸点一律让给终端本来的
+  // 行为。handler 必须走 Tauri opener 调系统浏览器——插件默认的 window.open
   // 在 Tauri WebView 内不可靠；插件正则仅匹配 http(s) 且经 URL 校验。
-  term.loadAddon(new WebLinksAddon((_ev, uri) => {
+  term.loadAddon(new WebLinksAddon((ev: MouseEvent, uri) => {
+    if (!ev.ctrlKey && !ev.metaKey) {
+      // 裸点一下不打开，给一句提示：之前点一下就跳浏览器，太容易误触
+      toast(`按住 ${MOD} 再点击打开链接`, 'info', 1800)
+      return
+    }
     openUrl(uri).catch((err: unknown) => {
       console.error('[opener] openUrl failed for', uri, err)
       toast(`无法打开链接：${err instanceof Error ? err.message : String(err)}`, 'warn')
     })
   }))
   term.open(el)
+
+  // Windows / Linux 上的 Ctrl+C 复制：xterm 默认把 Ctrl+C 当成 ETX（向远端发 SIGINT），
+  // 并且自己 preventDefault 掉 keydown，浏览器原生的 copy 事件根本不会触发——有选区时
+  // 按 Ctrl+C 既没复制出去、还顺手打断了远端进程。这里接管：有选区就复制并拦下 ETX，
+  // 没选区照旧发 SIGINT（与 Windows Terminal 等终端一致）；Ctrl+Shift+C 无论有无选区都只做
+  // 复制、不发字节。macOS 的 ⌘C 由浏览器原生 copy 事件接管（含 trimOnCopy 修剪），不归这里管。
+  term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
+    if (e.type !== 'keydown') return true
+    if (!e.ctrlKey || e.metaKey || e.altKey) return true
+    if (e.key.toLowerCase() !== 'c') return true
+    if (!e.shiftKey && !term.hasSelection()) return true
+    if (term.hasSelection()) copySelection(id)
+    e.preventDefault()
+    return false
+  })
   // 注册到模块级注册表：AI 面板（App 层）读终端缓冲组装会话上下文用
   registerTerm(id, term)
   // open 后根元素必然存在，提前取出供监听注册/清理使用
