@@ -184,8 +184,15 @@ where
                 Err(err) => {
                     // sudo 免密可用但脚本本身失败（如只读文件系统）→ 原样报；
                     // sudo 不存在等环境原因 → 明确告诉用户是权限问题且提权也不可用
-                    if err.contains("未安装 sudo") || err.contains("需要 TTY") {
-                        Err(format!("权限不足：当前登录用户对目标路径无写权限（{raw}）；且无法 sudo 提权：{err}"))
+                    // 目标若是 Windows OpenSSH 服务端，默认 shell 为 cmd/PowerShell，
+                    // 跑 POSIX `command -v sudo ...` 会返回 ParserError / 命令语法错误；
+                    // 不要把这些原始报错甩给用户，直接说明是权限不足且该目标不支持 Linux sudo。
+                    if err.contains("ParserError") || err.contains("CategoryInfo") || err.contains("未找到命令") {
+                        Err(format!(
+                            "权限不足：当前登录用户对目标路径无写权限；目标主机不是类 Unix 环境（不支持 Linux sudo 提权）。请改用具备写权限的账号连接"
+                        ))
+                    } else if err.contains("未安装 sudo") || err.contains("需要 TTY") {
+                        Err(format!("权限不足：当前登录用户对目标路径无写权限；且无法 sudo 提权：{err}"))
                     } else {
                         Err(err)
                     }
@@ -307,5 +314,147 @@ mod tests {
     fn mkdir_all_empty_list_still_valid_shape() {
         let s = script_mkdir_all(&["/a".into(), "/b".into()]);
         assert_eq!(s, "mkdir -p -- '/a' '/b'");
+    }
+
+    /// 真实 SSH/SFTP + sudo 端到端用例（默认跳过）。
+    /// 用法：指向一台有「普通用户 + sudo 需密码 + root 拥有的 /etc/docker」的 Linux 主机：
+    /// RHOST_LIVE_HOST=127.0.0.1 RHOST_LIVE_PORT=10022 RHOST_LIVE_USER=tester \
+    ///   RHOST_LIVE_PASSWORD='…' cargo test --lib live_sftp_sudo_flow -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live e2e: requires a Linux SSH host"]
+    async fn live_sftp_sudo_flow() {
+        use crate::ssh::{AuthMethod, HostKeyPolicy, SessionConfig};
+        use std::time::Duration;
+
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let pw = env("RHOST_LIVE_PASSWORD", "");
+        assert!(!pw.is_empty(), "必须通过 RHOST_LIVE_PASSWORD 传入测试用户的 sudo 密码");
+        let cfg = SessionConfig {
+            host: env("RHOST_LIVE_HOST", "127.0.0.1"),
+            port: env("RHOST_LIVE_PORT", "10022").parse().unwrap(),
+            username: env("RHOST_LIVE_USER", "tester"),
+            auth: AuthMethod::Password(pw.clone()),
+            cols: 120,
+            rows: 32,
+            motd: false,
+            color_prompt: false,
+            env: vec![],
+            motd_logo: String::new(),
+            keepalive: None,
+            connect_timeout: Some(Duration::from_secs(15)),
+            host_key: HostKeyPolicy::SkipForTests,
+            single_channel: false,
+            sftp_only: false,
+            jump_chain: Vec::new(),
+        };
+        let manager = SessionManager::new();
+        let (sid, _rx) = manager.create(cfg).await.expect("SSH 连接失败");
+        let sub = format!("/etc/docker/.rhost-e2e-{}", std::process::id());
+        let _ = run_root_script(&manager, &sid, &format!("rm -rf {}", sq(&sub)), Some(&pw), "预清理", Duration::from_secs(15)).await;
+
+        // 1) 普通 SFTP 新建 root 目录下的文件夹 → 无密码返回 SUDO_REQUIRED 哨兵
+        let dir1 = sub.clone();
+        let err = run_write(
+            &manager, &sid, None,
+            || manager.sftp_mkdir(&sid, dir1.clone()),
+            &script_mkdir(&dir1), "新建文件夹",
+        ).await.unwrap_err();
+        assert_eq!(err, SUDO_REQUIRED, "普通 SFTP 权限不足应先返回 SUDO_REQUIRED 哨兵，实际: {err}");
+        println!("[1] 无密码新建 /etc/docker 下目录 → 正确返回 SUDO_REQUIRED");
+
+        // 2) 错误 sudo 密码 → 返回 SUDO_INCORRECT 哨兵（前端据此提示密码错误）
+        let err2 = run_write(
+            &manager, &sid, Some("wrong-pw-000".into()),
+            || manager.sftp_mkdir(&sid, dir1.clone()),
+            &script_mkdir(&dir1), "新建文件夹",
+        ).await.unwrap_err();
+        assert_eq!(err2, SUDO_INCORRECT, "密码错误应返回 SUDO_INCORRECT，实际: {err2}");
+        println!("[2] 错误 sudo 密码 → 正确返回 SUDO_PASSWORD_INCORRECT");
+
+        // 3) 正确 sudo 密码新建目录成功，属主 root
+        run_write(
+            &manager, &sid, Some(pw.clone()),
+            || manager.sftp_mkdir(&sid, dir1.clone()),
+            &script_mkdir(&dir1), "新建文件夹",
+        ).await.expect("带密码 sudo mkdir 失败");
+        let out = manager.exec_collect(&sid, &format!("stat -c '%U:%G' {}", sq(&dir1)), Duration::from_secs(10)).await.unwrap();
+        assert_eq!(out.output.trim(), "root:root", "sudo 建的目录属主应为 root:root，实际: {}", out.output);
+        println!("[3] 带密码 sudo mkdir 成功，属主 = {}", out.output.trim());
+
+        // 4) 普通有权限目录不走 sudo，新建目录属主仍是当前普通用户 tester
+        let plain_dir = format!("/home/tester/.rhost-e2e-plain-{}", std::process::id());
+        run_write(
+            &manager, &sid, None,
+            || manager.sftp_mkdir(&sid, plain_dir.clone()),
+            &script_mkdir(&plain_dir), "新建文件夹",
+        ).await.expect("普通目录新建失败");
+        let out = manager.exec_collect(&sid, &format!("stat -c '%U' {}", sq(&plain_dir)), Duration::from_secs(10)).await.unwrap();
+        assert_eq!(out.output.trim(), "tester", "普通目录下建的目录不能被 sudo 污染成 root，实际属主: {}", out.output);
+        println!("[4] 普通目录无密码直通成功，属主 = {}（未污染）", out.output.trim());
+
+        // 5) 新建文件 create_file
+        let f1 = format!("{sub}/orig.txt");
+        run_write(
+            &manager, &sid, Some(pw.clone()),
+            || manager.sftp_create_file(&sid, f1.clone()),
+            &script_create_file(&f1), "新建文件",
+        ).await.expect("sudo 新建文件失败");
+        let st = manager.sftp_stat(&sid, f1.clone()).await.unwrap();
+        assert!(st.exists && st.size == 0);
+        println!("[5] sudo 新建空文件成功");
+
+        // 6) 修改已有 root 文件内容（上传覆盖 → 暂存 + sudo cat 落位，保留属主）
+        let target = format!("{sub}/daemon.json");
+        run_root_script(&manager, &sid, &format!("printf 'old-content' > {} && chmod 640 {}", sq(&target), sq(&target)), Some(&pw), "造初始文件", Duration::from_secs(15)).await.unwrap();
+        let local_file = std::env::temp_dir().join(format!("rhost-e2e-up-{}.txt", std::process::id()));
+        let new_content = "新内容 v2\n/etc/docker daemon.json from e2e\n";
+        tokio::fs::write(&local_file, new_content).await.unwrap();
+
+        // 普通 SFTP 直接上传覆盖必须报权限不足
+        let plain_up = manager.sftp_upload(
+            &sid, 9001, local_file.to_string_lossy().into_owned(), target.clone(),
+            Some(64), Some(false), None, None, tauri::ipc::Channel::new(|_| Ok(())),
+        ).await;
+        assert!(plain_up.as_ref().err().map(|e| is_permission_denied(&e.to_string())).unwrap_or(false), "普通上传覆盖 root 文件应权限失败，实际: {:?}", plain_up);
+
+        // 不带密码调 upload_via_staging 不可直接用（后端 ipc 层在无密码路径会先预检免密再返回 SUDO_REQUIRED），
+        // 这里直接带密码走 upload_via_staging
+        upload_via_staging(
+            &manager, &sid, 9002, local_file.to_string_lossy().into_owned(), target.clone(),
+            Some(64), None, None, Some(pw.as_str()), tauri::ipc::Channel::new(|_| Ok(())),
+        ).await.expect("sudo 暂存落位上传失败");
+        let after = exec_root(&manager, &sid, &format!("cat {} && echo '' && stat -c '%U:%G %a' {}", sq(&target), sq(&target)), Some(&pw), Duration::from_secs(10)).await.unwrap();
+        assert!(after.out.output.contains(new_content.trim()), "覆盖后文件内容不一致: {:?}", after.out.output);
+        assert!(after.out.output.contains("root:root 640"), "覆盖后原属主或权限未保留: {:?}", after.out.output);
+        println!("[6] sudo 暂存上传覆盖已有 root 文件成功：内容已更新，属主权限保持 root:root 640");
+
+        // 7) 重命名 + chmod + 删除
+        let renamed = format!("{sub}/renamed.json");
+        run_write(
+            &manager, &sid, Some(pw.clone()),
+            || manager.sftp_rename(&sid, target.clone(), renamed.clone()),
+            &script_rename(&target, &renamed), "重命名",
+        ).await.expect("sudo rename 失败");
+        assert!(!manager.sftp_stat(&sid, target.clone()).await.unwrap().exists);
+        assert!(manager.sftp_stat(&sid, renamed.clone()).await.unwrap().exists);
+
+        run_write(
+            &manager, &sid, Some(pw.clone()),
+            || manager.sftp_set_perm(&sid, renamed.clone(), 0o600, false, "all".into()),
+            &script_set_perm(&renamed, 0o600, false, "all"), "修改权限",
+        ).await.expect("sudo chmod 失败");
+        let m = manager.exec_collect(&sid, &format!("stat -c '%a' {}", sq(&renamed)), Duration::from_secs(10)).await.unwrap();
+        assert_eq!(m.output.trim(), "600");
+
+        run_write(
+            &manager, &sid, Some(pw.clone()),
+            || manager.sftp_remove(&sid, format!("{sub}")),
+            &script_remove(&sub), "删除",
+        ).await.expect("sudo 删除失败");
+        assert!(!manager.sftp_stat(&sid, sub.clone()).await.unwrap().exists);
+        println!("[7] sudo 重命名 / chmod / 递归删除全部通过，远端测试目录已清理");
+
+        let _ = tokio::fs::remove_file(&local_file).await;
+        let _ = manager.sftp_remove(&sid, plain_dir.clone()).await;
     }
 }
