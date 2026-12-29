@@ -13,6 +13,8 @@ import JumpRoutesPanel from './JumpRoutesPanel.vue'
 import FileIcon from './FileIcon.vue'
 import PermModal from './PermModal.vue'
 import { detectPlatform, isTauri } from '../../lib/tauri'
+import { errText } from '../../lib/errText'
+import { invokeSftpWrite, withSudoRetry, isSudoRequired } from '../../lib/sftpSudo'
 import { fmtCombo } from '../../lib/keyHint'
 import { dropToCss, watchFileDrop } from '../../lib/fileDrop'
 import { getSnapshot, onConfigLoad, patchUiState } from '../../stores/appConfig'
@@ -170,7 +172,8 @@ async function confirmEdit() {
     void refreshSide(st.side)
   } catch (e) {
     const verb = st.kind === 'rename' ? '重命名' : st.kind === 'mkdir' ? '新建文件夹' : '新建文件'
-    toast(`${verb}失败：${(e as Error).message}`, 'warn')
+    const msg = errText(e)
+    toast(`${verb}失败：${msg}`, msg.includes('已取消') ? 'info' : 'warn', 4200)
   }
 }
 
@@ -573,7 +576,10 @@ async function invokeSide(
     const cmd = ({ mkdir: 'sftp_mkdir', create_file: 'sftp_create_file', rename: 'sftp_rename', remove: 'sftp_remove', copy: 'sftp_copy' } as const)[kind]
     const backendId = activeSession.value?.backendId
     if (!backendId) throw new Error('未连接')
-    await invoke(cmd, { sessionId: backendId, ...args })
+    const label = ({ mkdir: '新建文件夹', create_file: '新建文件', rename: '重命名/移动', remove: '删除', copy: '复制' } as const)[kind]
+    const target = args.path ?? args.newPath ?? args.dst ?? args.oldPath ?? ''
+    // 远程写操作统一走 sudo 回退包装：普通权限先直连 SFTP，权限不足再自动试免密 sudo / 弹密码框
+    await invokeSftpWrite(cmd, args, backendId, label, target)
   }
 }
 function sortEntries(entries: FsEntry[], sort: SortState): FsEntry[] {
@@ -1043,7 +1049,7 @@ async function runTask(t: Transfer, backendId: string) {
     reportLog('error', SFTP_TRANSFER_FAILED, `${dirLabel}失败`, {
       name: t.name, err: msg, transferred: Math.round(t.size * t.pct / 100), total: t.size,
     })
-    if (!t.batchId) toast(`${dirLabel}失败：${taskName(t)}`, 'warn', 2200)
+    if (!t.batchId) toast(`${dirLabel}失败：${msg.length > 96 ? msg.slice(0, 96) + '…' : msg}`, 'warn', 3600)
     batchSettle(t, 'fail')
     settle(false)
   }
@@ -1102,7 +1108,7 @@ async function runTask(t: Transfer, backendId: string) {
     t.pct = p.total > 0 ? (p.transferred / p.total) * 100 : (p.done ? 100 : t.pct)
     t.speed = p.speed
   }
-  const buildArgs = (resolve?: 'overwrite' | 'skip') => {
+  const buildArgs = (resolve?: 'overwrite' | 'skip', sudoPassword?: string) => {
     // 编辑回写：强制覆盖 + 关掉断点续传。副本与远端常年只差几个字节、大小不变，
     // 而 resume 开启时后端有一条「目标已存在且与本地等大 → 视为已完成」的快路径，
     // 会把这次保存直接判成不用传（详见 src-tauri/src/ssh/sftp.rs upload_file 的快路径）
@@ -1110,9 +1116,10 @@ async function runTask(t: Transfer, backendId: string) {
       ? { ...transferPolicy(resolve), overwritePolicy: 'overwrite' as const }
       : transferPolicy(resolve)
     const resume = t.forceOverwrite ? false : savedSettings.sftpResume
-    return t.dir === 'up'
+    const baseArgs = t.dir === 'up'
       ? { sessionId: backendId, taskId: t.id, localPath: t.localPath, remotePath: t.remotePath, chunkKb: savedSettings.sftpChunkKb, resume, policy, channel }
       : { sessionId: backendId, taskId: t.id, remotePath: t.remotePath, localPath: t.localPath, chunkKb: savedSettings.sftpChunkKb, resume, policy, channel }
+    return sudoPassword !== undefined ? { ...baseArgs, sudoPassword } : baseArgs
   }
 
   const maxRetry = Math.max(0, Math.trunc(savedSettings.sftpRetryCount) || 0)
@@ -1122,7 +1129,13 @@ async function runTask(t: Transfer, backendId: string) {
   let attempt = 0
   for (;;) {
     try {
-      await invoke(cmd, buildArgs(t.resolve))
+      if (t.dir === 'up') {
+        // 上传到 root 目录时：普通 SFTP 先试，权限不足由 withSudoRetry 弹 sudo 密码框，
+        // 拿到密码后后端走 /tmp 暂存 + sudo 落位（覆盖确认在上面冲突分支已完成）
+        await withSudoRetry(backendId, t.remotePath, '上传', pw => invoke(cmd, buildArgs(t.resolve, pw)))
+      } else {
+        await invoke(cmd, buildArgs(t.resolve))
+      }
       finishTask()
       break
     } catch (e) {
@@ -1201,6 +1214,7 @@ function isTransientError(msg: string): boolean {
   if (msg.includes('已取消') || msg.includes('Cancelled')) return false
   if (msg.startsWith('SFTP_SKIPPED:') || msg.startsWith('SFTP_CONFLICT:')) return false
   if (msg.startsWith('SFTP_VERIFY_FAILED:')) return false
+  if (isSudoRequired(msg)) return false
   if (msg.includes('超过 AI 传输上限')) return false
   if (msg === '未建立 SSH 连接' || msg === '传输路径缺失') return false
   return true
@@ -1554,12 +1568,11 @@ async function uploadLocalPaths(absPaths: string[]) {
     })
     if (walk.isDir) {
       try {
-        await invoke('sftp_mkdir_all', {
-          sessionId: backendId,
+        await invokeSftpWrite('sftp_mkdir_all', {
           paths: [dstRoot, ...walk.dirs.map(d => joinPath(dstRoot, d))],
-        })
+        }, backendId, '新建文件夹', dstRoot)
       } catch (e) {
-        failed.push(`${walk.name}：${String(e)}`)
+        failed.push(`${walk.name}：${errText(e)}`)
         continue
       }
       if (!keep.length) emptyDirs++
@@ -2239,7 +2252,7 @@ async function deleteTargets(side: Side, targets: FsEntry[]) {
       try {
         await invokeSide(side, 'remove', { path: joinPath(sidePath(side), t.name) })
       } catch (e) {
-        failure = { name: t.name, message: (e as Error).message }
+        failure = { name: t.name, message: errText(e) }
         break
       }
       done += 1
@@ -2247,7 +2260,7 @@ async function deleteTargets(side: Side, targets: FsEntry[]) {
     }
   } catch (e) {
     // 逐项删除的失败已在循环内收口，这里兜住意外异常（如路径拼接），避免误报「已删除 0 项」
-    failure ??= { name: targets[done]?.name ?? '所选条目', message: (e as Error).message }
+    failure ??= { name: targets[done]?.name ?? '所选条目', message: errText(e) }
   } finally {
     const total = targets.length
     const stopped = delCancelled && !failure && done < total
@@ -2304,20 +2317,19 @@ async function applyPerm(p: { mode: number; recursive: boolean; scope: 'all' | '
   }
   permBusy.value = true
   try {
-    await invoke('sftp_set_perm', {
-      sessionId: backendId,
+    await invokeSftpWrite('sftp_set_perm', {
       path: permPath.value,
       mode: p.mode,
       recursive: p.recursive,
       scope: p.scope,
-    })
+    }, backendId, '修改权限', permPath.value)
     reportLog('info', SFTP_MANAGE_CHMOD, `修改权限为 ${fmtMode(p.mode)}`, {
       path: permPath.value, mode: fmtMode(p.mode), recursive: p.recursive, scope: p.scope,
     })
     toast(`已修改 ${permEntry.value?.name ?? ''} 权限`, 'ok', 1800)
     permVisible.value = false
   } catch (e) {
-    toast(`修改权限失败：${(e as Error).message}`, 'warn')
+    toast(`修改权限失败：${errText(e)}`, 'warn')
   } finally {
     permBusy.value = false
     void refreshSide('remote')
@@ -2393,7 +2405,7 @@ async function pasteTargets(side: Side) {
       if (cb.mode === 'cut') clipboard.value = null
       void refreshSide(side)
     } catch (e) {
-      toast(`粘贴失败：${(e as Error).message}`, 'warn')
+      toast(`粘贴失败：${errText(e)}`, 'warn')
       void refreshSide(side)
     }
   } else {
@@ -2649,7 +2661,7 @@ async function moveToDir(side: Side, base: string, items: DragItem[], dstDir: st
   try {
     taken = await listNamesAt(side, dstDir)
   } catch (e) {
-    toast(`读取目标目录失败：${(e as Error).message}`, 'warn', 3200)
+    toast(`读取目标目录失败：${errText(e)}`, 'warn', 3200)
     return
   }
 
@@ -2684,7 +2696,7 @@ async function moveToDir(side: Side, base: string, items: DragItem[], dstDir: st
         await invokeSide(side, 'rename', { oldPath: src, newPath: dst })
         done.push(p.name)
       } catch (e) {
-        failed.push(`${p.name}：${(e as Error).message}`)
+        failed.push(`${p.name}：${errText(e)}`)
         reportLog('error', SFTP_MANAGE_RENAME, `移动失败：${p.name}`, { src, dst, err: String(e) })
       }
     }

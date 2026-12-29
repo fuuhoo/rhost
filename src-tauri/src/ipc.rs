@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::ssh::session::connect_via_jumps;
 use crate::ssh::sftp::{TransferPolicy, TransferProgress};
+use crate::ssh::sftp_admin;
 use crate::ssh::{AuthMethod, HostKeyCheck, HostKeyPolicy, JumpSpec, SessionConfig, SessionManager};
 use crate::store::{self, StoredHost};
 
@@ -524,17 +525,30 @@ pub async fn sftp_list_dir(
     })
 }
 
-/// SFTP 创建目录（单层）。
+/// SFTP 创建目录（单层）。普通 SFTP 权限不足时回退 sudo（`sudo_password` 由前端按需传入）。
 #[tauri::command]
 pub async fn sftp_mkdir(
     session_id: &str,
     path: String,
+    sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     slow_span!("sftp_mkdir");
-    manager.sftp_mkdir(session_id, path).await.map_err(|e| {
-        log::error!("sftp_mkdir 失败 (session={session_id}): {e}");
-        e.to_string()
+    let script = sftp_admin::script_mkdir(&path);
+    sftp_admin::run_write(
+        &manager,
+        session_id,
+        sudo_password,
+        || manager.sftp_mkdir(session_id, path),
+        &script,
+        "新建文件夹",
+    )
+    .await
+    .map_err(|e| {
+        if e != crate::toolbox::SUDO_REQUIRED {
+            log::error!("sftp_mkdir 失败 (session={session_id}): {e}");
+        }
+        e
     })
 }
 
@@ -544,12 +558,28 @@ pub async fn sftp_mkdir(
 pub async fn sftp_mkdir_all(
     session_id: &str,
     paths: Vec<String>,
+    sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     slow_span!("sftp_mkdir_all");
-    manager.sftp_mkdir_all(session_id, paths).await.map_err(|e| {
-        log::error!("sftp_mkdir_all 失败 (session={session_id}): {e}");
-        e.to_string()
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let script = sftp_admin::script_mkdir_all(&paths);
+    sftp_admin::run_write(
+        &manager,
+        session_id,
+        sudo_password,
+        || manager.sftp_mkdir_all(session_id, paths),
+        &script,
+        "新建文件夹",
+    )
+    .await
+    .map_err(|e| {
+        if e != crate::toolbox::SUDO_REQUIRED {
+            log::error!("sftp_mkdir_all 失败 (session={session_id}): {e}");
+        }
+        e
     })
 }
 
@@ -615,28 +645,74 @@ pub async fn sftp_upload(
     resume: Option<bool>,
     max_bytes: Option<u64>,
     policy: Option<TransferPolicy>,
+    sudo_password: Option<String>,
     channel: Channel<TransferProgress>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     // 传输命令豁免慢调用统计：大文件传输天然长耗时，进度由 Channel 流式推送，
     // invoke 总时长不反映卡顿（且用户主动暂停期间 invoke 挂起会误报）。
-    manager
-        .sftp_upload(
+    // sudo_password 有值说明前端已完成提权裁决：直接走 /tmp 暂存 + sudo 落位。
+    if let Some(pw) = sudo_password.as_deref() {
+        return sftp_admin::upload_via_staging(
+            &manager,
             session_id,
             task_id,
             local_path,
             remote_path,
             chunk_kb,
-            resume,
             max_bytes,
             policy,
+            Some(pw),
             channel,
         )
         .await
         .map_err(|e| {
-            log::error!("sftp_upload 失败 (session={session_id}, task={task_id}): {e}");
-            e.to_string()
-        })
+            if e != crate::toolbox::SUDO_REQUIRED && e != crate::toolbox::SUDO_INCORRECT {
+                log::error!("sftp_upload(sudo) 失败 (session={session_id}, task={task_id}): {e}");
+            }
+            e
+        });
+    }
+    let r = manager
+        .sftp_upload(
+            session_id,
+            task_id,
+            local_path.clone(),
+            remote_path.clone(),
+            chunk_kb,
+            resume,
+            max_bytes,
+            policy.clone(),
+            channel.clone(),
+        )
+        .await;
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let msg = e.to_string();
+            if !sftp_admin::is_permission_denied(&msg) {
+                log::error!("sftp_upload 失败 (session={session_id}, task={task_id}): {e}");
+                return Err(msg);
+            }
+            // 权限不足：先试免密 sudo，免密可用则直接暂存落位；否则交前端弹密码框
+            if sftp_admin::has_nopasswd_sudo(&manager, session_id).await {
+                return sftp_admin::upload_via_staging(
+                    &manager,
+                    session_id,
+                    task_id,
+                    local_path,
+                    remote_path,
+                    chunk_kb,
+                    max_bytes,
+                    policy,
+                    None,
+                    channel,
+                )
+                .await;
+            }
+            Err(crate::toolbox::SUDO_REQUIRED.into())
+        }
+    }
 }
 
 /// 下载单个文件。本地父目录不存在时自动创建；行为策略同 [`sftp_upload`]；
@@ -738,12 +814,25 @@ pub async fn sftp_transfer_cancel(
 pub async fn sftp_remove(
     session_id: &str,
     path: String,
+    sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     slow_span!("sftp_remove");
-    manager.sftp_remove(session_id, path).await.map_err(|e| {
-        log::error!("sftp_remove 失败 (session={session_id}): {e}");
-        e.to_string()
+    let script = sftp_admin::script_remove(&path);
+    sftp_admin::run_write(
+        &manager,
+        session_id,
+        sudo_password,
+        || manager.sftp_remove(session_id, path),
+        &script,
+        "删除",
+    )
+    .await
+    .map_err(|e| {
+        if e != crate::toolbox::SUDO_REQUIRED {
+            log::error!("sftp_remove 失败 (session={session_id}): {e}");
+        }
+        e
     })
 }
 
@@ -753,16 +842,26 @@ pub async fn sftp_rename(
     session_id: &str,
     old_path: String,
     new_path: String,
+    sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     slow_span!("sftp_rename");
-    manager
-        .sftp_rename(session_id, old_path, new_path)
-        .await
-        .map_err(|e| {
+    let script = sftp_admin::script_rename(&old_path, &new_path);
+    sftp_admin::run_write(
+        &manager,
+        session_id,
+        sudo_password,
+        || manager.sftp_rename(session_id, old_path, new_path),
+        &script,
+        "重命名/移动",
+    )
+    .await
+    .map_err(|e| {
+        if e != crate::toolbox::SUDO_REQUIRED {
             log::error!("sftp_rename 失败 (session={session_id}): {e}");
-            e.to_string()
-        })
+        }
+        e
+    })
 }
 
 /// 创建远端零字节空文件
@@ -770,16 +869,26 @@ pub async fn sftp_rename(
 pub async fn sftp_create_file(
     session_id: &str,
     path: String,
+    sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     slow_span!("sftp_create_file");
-    manager
-        .sftp_create_file(session_id, path)
-        .await
-        .map_err(|e| {
+    let script = sftp_admin::script_create_file(&path);
+    sftp_admin::run_write(
+        &manager,
+        session_id,
+        sudo_password,
+        || manager.sftp_create_file(session_id, path),
+        &script,
+        "新建文件",
+    )
+    .await
+    .map_err(|e| {
+        if e != crate::toolbox::SUDO_REQUIRED {
             log::error!("sftp_create_file 失败 (session={session_id}): {e}");
-            e.to_string()
-        })
+        }
+        e
+    })
 }
 
 /// 同主机远端复制（目录递归；软链复制为同指向软链）
@@ -821,16 +930,26 @@ pub async fn sftp_set_perm(
     mode: u32,
     recursive: bool,
     scope: String,
+    sudo_password: Option<String>,
     manager: State<'_, SessionManager>,
 ) -> Result<(), String> {
     slow_span!("sftp_set_perm");
-    manager
-        .sftp_set_perm(session_id, path, mode, recursive, scope)
-        .await
-        .map_err(|e| {
+    let script = sftp_admin::script_set_perm(&path, mode, recursive, &scope);
+    sftp_admin::run_write(
+        &manager,
+        session_id,
+        sudo_password,
+        || manager.sftp_set_perm(session_id, path, mode, recursive, scope),
+        &script,
+        "修改权限",
+    )
+    .await
+    .map_err(|e| {
+        if e != crate::toolbox::SUDO_REQUIRED {
             log::error!("sftp_set_perm 失败 (session={session_id}): {e}");
-            e.to_string()
-        })
+        }
+        e
+    })
 }
 
 /// 默认动态指标采集间隔（毫秒）；前端始终按设置项显式传入，这里只是缺省兜底

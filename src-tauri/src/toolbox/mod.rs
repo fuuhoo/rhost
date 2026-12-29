@@ -56,8 +56,8 @@ const MIRROR_TIMEOUT: Duration = Duration::from_secs(60);
 /// 日志落盘上限：与远端读取上限（512 KiB 字符）留足 UTF-8 余量
 const MAX_LOG_SAVE_BYTES: u64 = 8 * 1024 * 1024;
 
-struct ToolExec {
-    out: ExecOutput,
+pub(crate) struct ToolExec {
+    pub(crate) out: ExecOutput,
     elevated: bool,
 }
 
@@ -66,7 +66,7 @@ fn err_str(e: impl std::fmt::Display) -> String {
 }
 
 /// 单引号 shell 转义（与 exec_collect 的包装口径一致）
-fn sq(s: &str) -> String {
+pub(crate) fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -143,7 +143,7 @@ async fn exec_plain(
 ///
 /// 密码路径先验证一次，避免把 sudo 的「密码错误」与命令本身失败混在一起；
 /// 无密码路径把 `sudo -n` 的可用性判断折进同一条脚本，只用一次往返。
-async fn exec_root(
+pub(crate) async fn exec_root(
     manager: &SessionManager,
     session_id: &str,
     inner: &str,

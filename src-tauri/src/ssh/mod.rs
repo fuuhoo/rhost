@@ -13,6 +13,7 @@ pub mod manager;
 pub mod relay;
 pub mod session;
 pub mod sftp;
+pub(crate) mod sftp_admin;
 pub mod tunnel;
 
 pub use manager::SessionManager;
