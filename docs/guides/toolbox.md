@@ -180,7 +180,7 @@
 
 **镜像站**：内置阿里云、腾讯云、华为云、清华大学、中科大、网易六个预设，切换时只替换源地址里的主机名，保留协议、端口之外的路径与发行版目录，因此 Debian/Ubuntu 的 `dists` 路径、CentOS 7 的 vault 路径都会原样延续。CentOS 7 的 `mirrorlist.centos.org` 与 EPEL 的 `metalink` 没有镜像站提供等价服务，会改写为对应镜像站的 `baseurl`（`centos-vault/<版本>/{os,updates,extras,...}` 与 `epel/<版本>/$basearch`）；其他无法安全推导的 metalink 会跳过并在提示里说明。
 
-**可达性探测**：默认在写入前用 `curl --range 0-0` / `wget --spider` 探测目标镜像（最多 4 条展开后的地址，各 8 秒），任何一条不可达就整体放弃、不修改任何文件；可在工具内取消勾选跳过探测。
+**可达性探测**：默认在写入前用 `curl --range 0-0` / `wget --spider` 探测目标镜像（最多 4 条展开后的地址，各 8 秒），任何一条不可达就整体放弃、不修改任何文件；可在工具内取消勾选跳过探测。探测地址只取真正的源地址字段——apt 的 `URIs:` 与 `deb` / `deb-src` 行、yum 的 `baseurl=`，且主机名必须是目标镜像站；注释行里的说明链接（如 Ubuntu `ubuntu.sources` 中的 `help.ubuntu.com`）不会参与探测。
 
 **备份与还原**：每次切换前把涉及的源文件按绝对路径结构复制到 `/etc/rhost/mirror-backup/<YYYYmmdd-HHMMSS>/files/`，并写 `manifest`（相对路径清单）与 `meta`（目标镜像站 / 包管理器 / 时间）。备份列表按时间倒序展示，点「还原」会用备份覆盖当前配置；还原前同样先把当前文件另存一份，所以还原操作本身也可以回退。备份目录只由本工具维护，卸载或换机后仍可手工从该目录恢复。
 

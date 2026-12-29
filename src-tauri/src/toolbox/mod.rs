@@ -2667,6 +2667,7 @@ pub async fn toolbox_mirror_apply(
         &changed_files,
         &before.arch,
         &before.distro_major,
+        &target.host,
     );
     let check = probe.unwrap_or(true);
     let script = mirror::apply_script(

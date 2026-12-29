@@ -654,31 +654,48 @@ pub(super) fn validate_backup_id(id: &str) -> Result<String, String> {
 }
 
 /// 把镜像站 URL 里的变量展开成可直接探测的地址（最多 4 条）。
+///
+/// 只认软件源里真正的地址字段：apt 的 `URIs:` 与 `deb` / `deb-src` 行、yum 的 `baseurl=`；
+/// 注释行一律跳过（Ubuntu 的 `ubuntu.sources` 里就带着 `# See http://help.ubuntu.com/...`
+/// 这类说明文字，按 token 扫会把说明里的 URL 当成镜像地址去探测）。并且只探测主机名等于
+/// 目标镜像站的地址，防止文件里其它无关 URL 混进来。
 pub(super) fn concrete_probe_urls(
     contents: &[(String, String)],
     arch: &str,
     releasever: &str,
+    host: &str,
 ) -> Vec<String> {
     let arch = if arch.is_empty() { "$basearch" } else { arch };
     let mut out: Vec<String> = Vec::new();
-    for (_, content) in contents {
+    for (path, content) in contents {
+        let is_apt = path.starts_with("/etc/apt/");
         for line in content.lines() {
             let t = line.trim();
-            let candidates: Vec<&str> = if let Some(rest) = t.strip_prefix("URIs:") {
-                rest.split_whitespace().collect()
+            if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+                continue;
+            }
+            let candidates: Vec<&str> = if is_apt {
+                if let Some(rest) = t.strip_prefix("URIs:") {
+                    rest.split_whitespace().collect()
+                } else if matches!(t.split_whitespace().next(), Some("deb") | Some("deb-src")) {
+                    t.split_whitespace().skip(1).collect()
+                } else {
+                    Vec::new()
+                }
             } else if let Some((k, v)) = t.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("baseurl") {
-                    v.split_whitespace().collect()
+                    v.split([',', ' ', '\t']).filter(|s| !s.is_empty()).collect()
                 } else {
                     Vec::new()
                 }
             } else {
-                t.split_whitespace()
-                    .filter(|tok| !matches!(*tok, "deb" | "deb-src"))
-                    .collect()
+                Vec::new()
             };
             for tok in candidates {
                 if !is_http_url(tok) {
+                    continue;
+                }
+                if !matches!(url_host(tok), Some(h) if h.eq_ignore_ascii_case(host)) {
                     continue;
                 }
                 let url = tok
@@ -969,7 +986,33 @@ FILES 2
             "/etc/yum.repos.d/epel.repo".to_string(),
             "[epel]\nbaseurl=https://mirrors.aliyun.com/epel/7/$basearch/\n".to_string(),
         )];
-        let urls = concrete_probe_urls(&files, "x86_64", "7");
+        let urls = concrete_probe_urls(&files, "x86_64", "7", "mirrors.aliyun.com");
         assert_eq!(urls, vec!["https://mirrors.aliyun.com/epel/7/x86_64/"]);
+    }
+
+    #[test]
+    fn probe_urls_ignore_comment_and_foreign_hosts() {
+        // Ubuntu 24.04 的 ubuntu.sources 里注释带着 help.ubuntu.com 的说明链接：
+        // 不能被当成镜像地址去探测（之前会 curl 404、误报「镜像不可达」）
+        let src = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: main restricted\n\n# See http://help.ubuntu.com/community/UpgradeNotes for how to upgrade to\n# newer versions of the distribution.\n";
+        let (rewritten, changed) = rewrite_apt(src, "mirrors.aliyun.com");
+        assert!(changed >= 1);
+        let files = vec![(
+            "/etc/apt/sources.list.d/ubuntu.sources".to_string(),
+            rewritten,
+        )];
+        let urls = concrete_probe_urls(&files, "x86_64", "24", "mirrors.aliyun.com");
+        assert_eq!(urls, vec!["http://mirrors.aliyun.com/ubuntu/"]);
+        assert!(!urls.iter().any(|u| u.contains("help.ubuntu.com")));
+    }
+
+    #[test]
+    fn probe_urls_parse_apt_list_deb_lines_only() {
+        let list = "# See http://help.ubuntu.com/community/UpgradeNotes\ndeb [arch=amd64] http://archive.ubuntu.com/ubuntu noble main\n";
+        let (rewritten, changed) = rewrite_apt(list, "mirrors.aliyun.com");
+        assert_eq!(changed, 1);
+        let files = vec![("/etc/apt/sources.list".to_string(), rewritten)];
+        let urls = concrete_probe_urls(&files, "x86_64", "24", "mirrors.aliyun.com");
+        assert_eq!(urls, vec!["http://mirrors.aliyun.com/ubuntu"]);
     }
 }
