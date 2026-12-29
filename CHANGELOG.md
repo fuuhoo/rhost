@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.24.0] - 2026-12-29
+
+### Added
+
+- **SFTP writes now fall back to sudo elevation on permission denied**: creating directories (single or recursive), creating empty files, deleting, renaming, changing permissions and uploading / overwriting files in root-owned locations such as `/etc/docker` automatically fall back to sudo when the regular SFTP write is denied. Passwordless sudo is tried first; if a password is needed, a prompt asks for it (cached in memory only for the session; a wrong password clears the cache and re-prompts, and cancelling aborts cleanly). Uploads to protected folders stage into `/tmp` first and then elevate into place — overwriting an existing file preserves its owner and permissions, while only new files are created as root. Directories the user can already write to never invoke sudo, so user-owned files are never turned into root-owned ones. When the target host itself is not POSIX-like (e.g. a Windows OpenSSH server running PowerShell), a clear message explains that Linux sudo elevation is unsupported instead of surfacing a shell parse error
+
+### Fixed
+
+- **Fixed SFTP permission failures showing `undefined`**: string rejections from Tauri commands were read via `Error.message` and rendered as `undefined`; every failure toast in the file panel now shows the real reason (permission denied, missing path, etc.)
+- **Terminal links now open on Ctrl / ⌘ + click, and Ctrl+C copy works on Windows**: plain clicking a URL no longer navigates away (a hint toast explains Ctrl/⌘+click instead). On Windows, `Ctrl+C` copies selected text to the system clipboard when a selection exists and sends `SIGINT` (`\x03`) only when nothing is selected; `Ctrl+Shift+C` remains copy-only
+- **Fixed mirror switching failing with 404 on `help.ubuntu.com/community/UpgradeNotes`**: mirror reachability probing picked up URLs inside apt config comments. It now parses only active source lines (apt `URIs:` / `deb` / `deb-src` and yum `baseurl=`), skips comments, and probes only URLs belonging to the target mirror host
+
 ## [2.23.0] - 2026-12-24
 
 ### Added
