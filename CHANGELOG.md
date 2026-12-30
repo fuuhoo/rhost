@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.24.3] - 2026-12-30
+
+### Fixed
+
+- **Fixed mirror switching failing with 404 (`.../linux/ubuntu`) on hosts with Docker's apt repo**: Docker's official apt source is `https://download.docker.com/linux/ubuntu`. The previous logic replaced its hostname with the target mirror while keeping `/linux/ubuntu`, producing URLs like `https://mirrors.aliyun.com/linux/ubuntu` that don't exist on any mirror and failed the reachability check for every mirror choice. Third-party vendor repos (Docker, NodeSource, VS Code, Kubernetes, etc.) are now left completely untouched — hostname included — and only OS distribution repositories are switched. Their `/linux/ubuntu` paths are normalized to the target mirror's canonical `/ubuntu` (or `/ubuntu-ports`, `/debian`, `/debian-security`). Current-mirror detection now ignores untouched third-party hosts
+
+
 ## [2.24.2] - 2026-12-30
 
 ### Fixed

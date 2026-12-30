@@ -218,12 +218,17 @@ pub(super) fn parse_probe(output: &str) -> Result<(MirrorStatus, Vec<RepoFile>),
         }
     }
     hosts.sort();
-    let current = if hosts.is_empty() {
+    // 第三方厂商源（Docker 等）不参与换源、保留原主机，判断「当前镜像站」时只看系统源主机。
+    let os_hosts: Vec<&String> = hosts
+        .iter()
+        .filter(|h| !is_thirdparty_apt_host(h))
+        .collect();
+    let current = if os_hosts.is_empty() {
         None
     } else {
         presets()
             .into_iter()
-            .find(|p| hosts.iter().all(|h| h == &p.host.to_ascii_lowercase()))
+            .find(|p| os_hosts.iter().all(|h| h.as_str() == p.host.to_ascii_lowercase()))
             .map(|p| p.id)
     };
 
@@ -433,72 +438,38 @@ fn replace_host(url: &str, new_host: &str) -> Option<String> {
     }
 }
 
-/// 已知的发行版镜像 / 官方源主机：仅对这些主机把 `/linux/ubuntu` 这类带 `linux/`
-/// 前缀的仓库根路径归一化成目标镜像站的标准 `/ubuntu`。
-/// 第三方仓库（如 Docker 的 `download.docker.com/linux/ubuntu`）虽然路径尾部也是
-/// `/linux/ubuntu`，但不能改成镜像站的 Ubuntu 主仓库根路径。
-fn is_known_mirror_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if presets().iter().any(|p| p.host.eq_ignore_ascii_case(&h)) {
-        return true;
-    }
-    h.ends_with(".archive.ubuntu.com")
-        || matches!(
-            h.as_str(),
-            "archive.ubuntu.com"
-                | "security.ubuntu.com"
-                | "ports.ubuntu.com"
-                | "old-releases.ubuntu.com"
-                | "deb.debian.org"
-                | "security.debian.org"
-                | "ftp.debian.org"
-                | "ftp.cn.debian.org"
-                | "mirrors.tencentyun.com"
-                | "mirrors.tencent.com"
-                | "repo.huaweicloud.com"
-                | "mirrors.sohu.com"
-                | "mirrors.bfsu.edu.cn"
-                | "mirror.sjtu.edu.cn"
-                | "mirrors.sjtug.sjtu.edu.cn"
-                | "mirrors.nju.edu.cn"
-                | "mirrors.hust.edu.cn"
-                | "mirrors.cqu.edu.cn"
-                | "mirrors.lzu.edu.cn"
-                | "mirrors.neusoft.edu.cn"
-        )
-}
-
-/// 明确使用 `/linux/ubuntu` 路径的第三方软件商仓库主机（非发行版主仓库，需保护路径不改写）。
+/// 第三方软件商仓库主机（Docker、NodeSource、VS Code、K8s 等）：这些仓库由厂商自己维护，
+/// 路径（如 `/linux/ubuntu`、`/linux/centos`）并不是发行版镜像站的目录结构。
+/// 换源时整条保持原样不改——既不把主机改到发行版镜像站上拼出 404 地址去探测，
+/// 也不会误改第三方仓库的套件/组件。返回 None 让上层保留原行。
 fn is_thirdparty_apt_host(host: &str) -> bool {
+    // 去掉可能存在的端口再比较
+    let h = host.to_ascii_lowercase();
+    let name = h.split(':').next().unwrap_or("");
     matches!(
-        host.to_ascii_lowercase().as_str(),
+        name,
         "download.docker.com"
             | "mirrors.docker.com"
             | "apt.dockerproject.org"
             | "deb.nodesource.com"
+            | "rpm.nodesource.com"
             | "packages.microsoft.com"
+            | "pkgs.k8s.io"
+            | "apt.kubernetes.io"
+            | "dl.google.com"
+            | "repo.saltproject.io"
+            | "apt.postgresql.org"
+            | "packages.adoptium.net"
+            | "packagecloud.io"
     )
 }
 
-fn is_ubuntu_like_distro(distro_id: &str) -> bool {
-    matches!(
-        distro_id.to_ascii_lowercase().as_str(),
-        "ubuntu" | "linuxmint" | "mint" | "pop" | "elementary" | "zorin" | "kali" | "deepin"
-    )
-}
-
-fn is_debian_like_distro(distro_id: &str) -> bool {
-    matches!(
-        distro_id.to_ascii_lowercase().as_str(),
-        "debian" | "raspbian" | "kali" | "deepin" | "uos"
-    )
-}
-
-/// apt 仓库地址重写：换目标镜像站主机；对 Ubuntu / Debian 发行版主仓库根路径
-/// （含 `/linux/ubuntu`、`/ubuntu-ports`、`/linux/debian-security` 等前缀变体）
-/// 归一化为目标镜像站的标准根路径（如腾讯云只提供 `/ubuntu`，`/linux/ubuntu` 为 404）。
-/// 其余路径（第三方源、嵌套子仓库）保持原样，只换主机名。
-fn replace_apt_url(url: &str, new_host: &str, distro_id: &str) -> Option<String> {
+/// apt 仓库地址重写：
+/// - 第三方厂商仓库（Docker 等）直接返回 None，原行不改；
+/// - Ubuntu / Debian 发行版主仓库根路径（含 `/linux/ubuntu` 这类镜像站前缀变体）
+///   归一化为目标镜像站的标准根路径（如腾讯云/阿里云只有 `/ubuntu`，没有 `/linux/ubuntu`）；
+/// - 其余嵌套路径只换主机名、保留原路径。
+fn replace_apt_url(url: &str, new_host: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let lower = scheme.to_ascii_lowercase();
     if lower != "http" && lower != "https" {
@@ -506,6 +477,9 @@ fn replace_apt_url(url: &str, new_host: &str, distro_id: &str) -> Option<String>
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let orig_host = &rest[..end];
+    if is_thirdparty_apt_host(orig_host) {
+        return None;
+    }
     let tail = &rest[end..];
     let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
     let path = &tail[..path_end];
@@ -513,23 +487,11 @@ fn replace_apt_url(url: &str, new_host: &str, distro_id: &str) -> Option<String>
 
     let trailing = if path.ends_with('/') { "/" } else { "" };
     let trimmed = path.trim_end_matches('/');
-    let can_rebase_linux_prefix =
-        !is_thirdparty_apt_host(orig_host) && is_known_mirror_host(orig_host);
-    let can_rebase_ubuntu = !is_thirdparty_apt_host(orig_host)
-        && (can_rebase_linux_prefix || is_ubuntu_like_distro(distro_id));
-    let can_rebase_debian = !is_thirdparty_apt_host(orig_host)
-        && (can_rebase_linux_prefix || is_debian_like_distro(distro_id));
     let canonical: Option<&str> = match trimmed {
-        "/ubuntu" if can_rebase_ubuntu => Some("/ubuntu"),
-        "/ubuntu-ports" if can_rebase_ubuntu => Some("/ubuntu-ports"),
-        "/debian" if can_rebase_debian || is_known_mirror_host(orig_host) => Some("/debian"),
-        "/debian-security" if can_rebase_debian || is_known_mirror_host(orig_host) => {
-            Some("/debian-security")
-        }
-        "/linux/ubuntu" if can_rebase_ubuntu => Some("/ubuntu"),
-        "/linux/ubuntu-ports" if can_rebase_ubuntu => Some("/ubuntu-ports"),
-        "/linux/debian" if can_rebase_debian => Some("/debian"),
-        "/linux/debian-security" if can_rebase_debian => Some("/debian-security"),
+        "/ubuntu" | "/linux/ubuntu" => Some("/ubuntu"),
+        "/ubuntu-ports" | "/linux/ubuntu-ports" => Some("/ubuntu-ports"),
+        "/debian" | "/linux/debian" => Some("/debian"),
+        "/debian-security" | "/linux/debian-security" => Some("/debian-security"),
         _ => None,
     };
 
@@ -559,14 +521,14 @@ pub(super) fn rewrite_file(
     distro_major: &str,
 ) -> (String, usize, usize) {
     if kind == "apt" {
-        let (out, changed) = rewrite_apt(content, host, distro_id);
+        let (out, changed) = rewrite_apt(content, host);
         (out, changed, 0)
     } else {
         rewrite_yum(content, host, distro_id, distro_major)
     }
 }
 
-fn rewrite_apt(content: &str, host: &str, distro_id: &str) -> (String, usize) {
+fn rewrite_apt(content: &str, host: &str) -> (String, usize) {
     let mut out = String::with_capacity(content.len());
     let mut changed = 0usize;
     for line in content.split_inclusive('\n') {
@@ -582,7 +544,7 @@ fn rewrite_apt(content: &str, host: &str, distro_id: &str) -> (String, usize) {
             let tokens: Vec<String> = rest
                 .split_whitespace()
                 .map(|tok| {
-                    if let Some(next) = replace_apt_url(tok, host, distro_id) {
+                    if let Some(next) = replace_apt_url(tok, host) {
                         if next != tok {
                             hits += 1;
                         }
@@ -608,7 +570,7 @@ fn rewrite_apt(content: &str, host: &str, distro_id: &str) -> (String, usize) {
             let mut hits = 0usize;
             for token in parts.iter_mut().skip(1) {
                 if is_http_url(token) {
-                    if let Some(next) = replace_apt_url(token, host, distro_id) {
+                    if let Some(next) = replace_apt_url(token, host) {
                         if &next != token {
                             *token = next;
                             hits += 1;
@@ -666,7 +628,11 @@ fn rewrite_yum(
                 let urls: Vec<String> = value
                     .split_whitespace()
                     .map(|tok| {
-                        if let Some(next) = replace_host(tok.trim_end_matches(','), host) {
+                        let clean = tok.trim_end_matches(',');
+                        if url_host(clean).map(|h| is_thirdparty_apt_host(h)).unwrap_or(false) {
+                            return tok.to_string();
+                        }
+                        if let Some(next) = replace_host(clean, host) {
                             if next != tok {
                                 hits += 1;
                             }
@@ -1004,7 +970,6 @@ FILES 2
         let (out, changed) = rewrite_apt(
             "deb http://archive.ubuntu.com/ubuntu focal main\ndeb-src https://mirrors.aliyun.com/ubuntu focal main\n# deb http://archive.ubuntu.com/ubuntu focal universe\n",
             "mirrors.tuna.tsinghua.edu.cn",
-            "ubuntu",
         );
         assert_eq!(changed, 2);
         assert!(out.contains("https://mirrors.tuna.tsinghua.edu.cn/ubuntu focal main"));
@@ -1016,7 +981,6 @@ FILES 2
         let (out, changed) = rewrite_apt(
             "Types: deb\nURIs: https://deb.debian.org/debian https://security.debian.org/debian-security\nSuites: bookworm\n",
             "mirrors.aliyun.com",
-            "debian",
         );
         assert_eq!(changed, 1);
         assert!(out.contains("URIs: https://mirrors.aliyun.com/debian https://mirrors.aliyun.com/debian-security"));
@@ -1104,7 +1068,7 @@ FILES 2
         // Ubuntu 24.04 的 ubuntu.sources 里注释带着 help.ubuntu.com 的说明链接：
         // 不能被当成镜像地址去探测（之前会 curl 404、误报「镜像不可达」）
         let src = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: main restricted\n\n# See http://help.ubuntu.com/community/UpgradeNotes for how to upgrade to\n# newer versions of the distribution.\n";
-        let (rewritten, changed) = rewrite_apt(src, "mirrors.aliyun.com", "ubuntu");
+        let (rewritten, changed) = rewrite_apt(src, "mirrors.aliyun.com");
         assert!(changed >= 1);
         let files = vec![(
             "/etc/apt/sources.list.d/ubuntu.sources".to_string(),
@@ -1118,7 +1082,7 @@ FILES 2
     #[test]
     fn probe_urls_parse_apt_list_deb_lines_only() {
         let list = "# See http://help.ubuntu.com/community/UpgradeNotes\ndeb [arch=amd64] http://archive.ubuntu.com/ubuntu noble main\n";
-        let (rewritten, changed) = rewrite_apt(list, "mirrors.aliyun.com", "ubuntu");
+        let (rewritten, changed) = rewrite_apt(list, "mirrors.aliyun.com");
         assert_eq!(changed, 1);
         let files = vec![("/etc/apt/sources.list".to_string(), rewritten)];
         let urls = concrete_probe_urls(&files, "x86_64", "24", "mirrors.aliyun.com");
@@ -1130,53 +1094,73 @@ FILES 2
         // 用户报错：原路径 /linux/ubuntu 换腾讯云后变成 /linux/ubuntu（404），应为 /ubuntu
         let tencent = "mirrors.cloud.tencent.com";
         assert_eq!(
-            replace_apt_url("https://mirrors.huaweicloud.com/linux/ubuntu", tencent, "ubuntu"),
+            replace_apt_url("https://mirrors.huaweicloud.com/linux/ubuntu", tencent),
             Some("https://mirrors.cloud.tencent.com/ubuntu".to_string())
         );
         assert_eq!(
-            replace_apt_url("http://mirrors.ustc.edu.cn/linux/ubuntu/?x=1", tencent, "ubuntu"),
+            replace_apt_url("http://mirrors.ustc.edu.cn/linux/ubuntu/?x=1", tencent),
             Some("http://mirrors.cloud.tencent.com/ubuntu/?x=1".to_string())
         );
         assert_eq!(
-            replace_apt_url("https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports", tencent, "ubuntu"),
+            replace_apt_url("https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports", tencent),
             Some("https://mirrors.cloud.tencent.com/ubuntu-ports".to_string())
         );
         assert_eq!(
-            replace_apt_url("https://security.debian.org/linux/debian-security", tencent, "debian"),
+            replace_apt_url("https://security.debian.org/linux/debian-security", tencent),
             Some("https://mirrors.cloud.tencent.com/debian-security".to_string())
         );
 
         // 目标机本身已是腾讯云但路径是坏的，再次选择腾讯云也能被修正
         let src = "Types: deb\nURIs: https://mirrors.cloud.tencent.com/linux/ubuntu/\nSuites: noble\n";
-        let (out, changed) = rewrite_apt(src, tencent, "ubuntu");
+        let (out, changed) = rewrite_apt(src, tencent);
         assert_eq!(changed, 1);
         assert!(out.contains("URIs: https://mirrors.cloud.tencent.com/ubuntu/\n"));
 
-        // Docker 官方源路径也叫 /linux/ubuntu，但主机不是发行版镜像站，不能把路径改成主仓库
+        // Docker 官方源：整条保持原样（主机也不改），不能被改写成目标站下的 /linux/ubuntu 去探测
         let docker = "deb https://download.docker.com/linux/ubuntu noble stable\n";
-        let (out, _) = rewrite_apt(docker, tencent, "ubuntu");
-        assert!(out.contains("https://mirrors.cloud.tencent.com/linux/ubuntu noble stable"));
+        let (out, changed) = rewrite_apt(docker, tencent);
+        assert_eq!(changed, 0);
+        assert_eq!(out, docker);
     }
 
     #[test]
     fn probe_urls_use_normalized_tencent_root() {
         let src = "Types: deb\nURIs: https://mirrors.huaweicloud.com/linux/ubuntu/\nSuites: noble\n";
-        let (rewritten, _) = rewrite_apt(src, "mirrors.cloud.tencent.com", "ubuntu");
+        let (rewritten, _) = rewrite_apt(src, "mirrors.cloud.tencent.com");
         let files = vec![("/etc/apt/sources.list.d/ubuntu.sources".to_string(), rewritten)];
         let urls = concrete_probe_urls(&files, "x86_64", "24", "mirrors.cloud.tencent.com");
         assert_eq!(urls, vec!["https://mirrors.cloud.tencent.com/ubuntu/"]);
     }
 
     #[test]
-    fn normalizes_unknown_mirror_linux_ubuntu_for_ubuntu_distro() {
-        // 原源主机不在已知列表里（如内网/小众镜像站），只要本机是 Ubuntu 且路径正好是
-        // 仓库根 /linux/ubuntu（非第三方厂商），切清华也应变成 /ubuntu
-        let (out, changed) = rewrite_apt(
-            "deb http://mirrors.internal-example.cn/linux/ubuntu noble main\n",
-            "mirrors.tuna.tsinghua.edu.cn",
-            "ubuntu",
-        );
-        assert_eq!(changed, 1);
-        assert!(out.contains("http://mirrors.tuna.tsinghua.edu.cn/ubuntu noble main"));
+    fn thirdparty_repos_do_not_leak_into_target_probe_urls() {
+        // 真实场景：主源指向某个镜像的 /linux/ubuntu，另有 Docker 官方源 download.docker.com/linux/ubuntu。
+        // 切阿里云时：主源变 https://mirrors.aliyun.com/ubuntu，Docker 源整条不动，
+        // 探测地址里绝不能出现 /linux/ubuntu 或 Docker 地址。
+        let main_src = "Types: deb\nURIs: https://example-mirror.invalid/linux/ubuntu\nSuites: noble noble-updates\nComponents: main\n";
+        let docker_src = "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable\n";
+        let (main_out, main_changed, _) = rewrite_file("apt", main_src, "mirrors.aliyun.com", "ubuntu", "24");
+        let (docker_out, docker_changed, _) = rewrite_file("apt", docker_src, "mirrors.aliyun.com", "ubuntu", "24");
+        assert_eq!(main_changed, 1);
+        assert_eq!(docker_changed, 0);
+        assert_eq!(docker_out, docker_src);
+        assert!(main_out.contains("URIs: https://mirrors.aliyun.com/ubuntu\n"));
+
+        let files = vec![
+            ("/etc/apt/sources.list.d/ubuntu.sources".to_string(), main_out),
+            ("/etc/apt/sources.list.d/docker.list".to_string(), docker_out),
+        ];
+        let urls = concrete_probe_urls(&files, "x86_64", "24", "mirrors.aliyun.com");
+        assert_eq!(urls, vec!["https://mirrors.aliyun.com/ubuntu"]);
+        assert!(!urls.iter().any(|u| u.contains("/linux/ubuntu")));
+    }
+
+    #[test]
+    fn yum_thirdparty_baseurl_untouched() {
+        let yum = "[docker-ce-stable]\nbaseurl=https://download.docker.com/linux/centos/$releasever/$basearch/stable\n[base]\nbaseurl=http://mirror.centos.org/centos/$releasever/os/$basearch/\n";
+        let (out, changed, _) = rewrite_file("yum", yum, "mirrors.aliyun.com", "centos", "7");
+        assert!(out.contains("baseurl=https://download.docker.com/linux/centos/$releasever/$basearch/stable"));
+        assert!(out.contains("mirrors.aliyun.com"));
+        assert!(changed >= 1);
     }
 }

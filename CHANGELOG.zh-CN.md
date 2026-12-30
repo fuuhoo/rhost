@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+## [2.24.3] - 2026-12-30
+
+### 修复
+
+- **修复装了 Docker 等第三方源的主机切换任何镜像都报 404（`.../linux/ubuntu`）**：Docker 官方 apt 源地址为 `https://download.docker.com/linux/ubuntu`，旧版只把它换成镜像站域名、保留 `/linux/ubuntu` 路径，拼出 `https://mirrors.aliyun.com/linux/ubuntu` 这类镜像站根本不存在的地址去探测，导致无论选哪个镜像站都报「镜像不可达」。现在 Docker、NodeSource、VS Code、K8s 等第三方厂商软件源在切换时整条保持原样（域名也不改），只切换系统发行版自身的软件源；系统源中的 `/linux/ubuntu` 等路径统一规范为目标镜像站的标准 `/ubuntu`（或 `/ubuntu-ports`、`/debian`、`/debian-security`）。已选中的镜像站状态识别也不再被第三方源残留干扰
+
+
 ## [2.24.2] - 2026-12-30
 
 ### 修复
