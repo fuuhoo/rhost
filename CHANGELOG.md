@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [2.24.1] - 2026-12-30
+## [2.24.2] - 2026-12-30
 
 ### Fixed
 
