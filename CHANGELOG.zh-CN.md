@@ -8,9 +8,11 @@
 
 ## [Unreleased]
 
+## [2.24.1] - 2026-12-30
+
 ### 修复
 
-- **修复切换腾讯云等镜像站时报 404（`https://mirrors.cloud.tencent.com/linux/ubuntu`）**：换源原先只替换域名、保留原路径，当原软件源使用 `/linux/ubuntu` 路径而目标镜像站（如腾讯云）只提供 `/ubuntu` 时就会拼出 404 地址。现在 Ubuntu / Debian 主仓库根路径（`/ubuntu`、`/ubuntu-ports`、`/debian`、`/debian-security` 及镜像站的 `/linux/...` 前缀变体）会归一化为目标镜像站的标准路径，Docker 等第三方源路径不猜测改写；源主机已指向目标镜像但路径不标准时，再次选择该镜像也会自动修正
+- **修复切换阿里云 / 腾讯云 / 清华等镜像站时报 404（`.../linux/ubuntu`）**：换源原先只替换域名、保留原路径，当原软件源使用 `/linux/ubuntu` 路径而目标镜像站（如腾讯云）只提供 `/ubuntu` 时就会拼出 404 地址。现在 Ubuntu / Debian 主仓库根路径（`/ubuntu`、`/ubuntu-ports`、`/debian`、`/debian-security` 及镜像站的 `/linux/...` 前缀变体）会归一化为目标镜像站的标准路径，Docker 等第三方源路径不猜测改写；源主机已指向目标镜像但路径不标准时，再次选择该镜像也会自动修正
 
 ## [2.24.0] - 2026-12-29
 
