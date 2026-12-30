@@ -22,13 +22,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-22.04, windows-latest]
+        # macOS 锁定 macos-15（Apple Silicon arm64）：macos-latest 已迁移到 macOS 26
+        # 新池，近期频繁排队满 15 分钟无 runner 接单被取消；macos-13/14 已退役不可用。
+        os: [macos-15, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60  # 首次无缓存构建可能 30-60min，卡死时及时止损
-    # macOS 托管 runner 经常排队十几分钟也拿不到（账号额度/队列拥堵），
-    # 排队失败会整个卡住发布。macOS 不阻塞发布：产物缺失时 Release 里就没有
+    # macOS 托管 runner 排队失败不阻塞发布：产物缺失时 Release 里就没有
     # dmg，等 runner 恢复了再补一次构建即可。
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
+    continue-on-error: ${{ startsWith(matrix.os, 'macos') }}
     steps:
       - name: Checkout
         # v5 是最小 node24 major：v6 把 credentials 移出 .git/config，v7 默认阻止 fork-PR checkout，不越级
