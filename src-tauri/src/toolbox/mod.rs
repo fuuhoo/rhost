@@ -2633,9 +2633,6 @@ pub async fn toolbox_mirror_apply(
             .unwrap_or_else(|| "当前系统未发现可管理的软件源".to_string()));
     }
     let target = mirror::preset_by_id(&preset).ok_or_else(|| "未知的镜像站".to_string())?;
-    if before.current.as_deref() == Some(target.id.as_str()) {
-        return Err(format!("软件源已指向 {}，无需切换", target.label));
-    }
 
     let mut changed_files: Vec<(String, String)> = Vec::new();
     let mut changed_lines = 0usize;
@@ -2655,6 +2652,11 @@ pub async fn toolbox_mirror_apply(
         }
     }
     if changed_files.is_empty() {
+        // 已指向目标镜像且没有任何路径/地址需要修正时才短路；若主机已是目标镜像
+        // 但路径不对（如 /linux/ubuntu），上面的重写会产生改动，继续执行以自纠。
+        if before.current.as_deref() == Some(target.id.as_str()) {
+            return Err(format!("软件源已指向 {}，无需切换", target.label));
+        }
         let hint = if skipped > 0 {
             "（存在 mirrorlist/metalink 地址，暂不支持自动改写）"
         } else {

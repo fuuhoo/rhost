@@ -178,7 +178,7 @@
 
 「软件源」卡片把远端包管理器的软件源一键切换到国内镜像站，并在修改前自动备份、支持随时还原。进入工具先跑一段只读探测：`/etc/os-release`、包管理器（`apt-get` / `dnf` / `yum`）与 `/etc/apt/sources.list`、`/etc/apt/sources.list.d/*.list|*.sources`、`/etc/yum.repos.d/*.repo`。
 
-**镜像站**：内置阿里云、腾讯云、华为云、清华大学、中科大、网易六个预设，切换时只替换源地址里的主机名，保留协议、端口之外的路径与发行版目录，因此 Debian/Ubuntu 的 `dists` 路径、CentOS 7 的 vault 路径都会原样延续。CentOS 7 的 `mirrorlist.centos.org` 与 EPEL 的 `metalink` 没有镜像站提供等价服务，会改写为对应镜像站的 `baseurl`（`centos-vault/<版本>/{os,updates,extras,...}` 与 `epel/<版本>/$basearch`）；其他无法安全推导的 metalink 会跳过并在提示里说明。
+**镜像站**：内置阿里云、腾讯云、华为云、清华大学、中科大、网易六个预设，切换时替换源地址里的主机名（保留协议）；对 Ubuntu / Debian 发行版主仓库根路径（含 `/ubuntu`、`/ubuntu-ports`、`/debian`、`/debian-security`，以及部分镜像站使用的 `/linux/ubuntu` 等 `linux/` 前缀变体）会同时归一化为目标镜像站的标准根路径——例如腾讯云使用 `/ubuntu`，不提供 `/linux/ubuntu`，只换域名会导致 404。第三方仓库（如 Docker 的 `download.docker.com/linux/ubuntu`）与普通嵌套路径只换主机名、不猜测改写路径。CentOS 7 的 `mirrorlist.centos.org` 与 EPEL 的 `metalink` 没有镜像站提供等价服务，会改写为对应镜像站的 `baseurl`（`centos-vault/<版本>/{os,updates,extras,...}` 与 `epel/<版本>/$basearch`）；其他无法安全推导的 metalink 会跳过并在提示里说明。若当前源的主机名已指向目标镜像但路径不标准（如 `/linux/ubuntu`），再次选择该镜像站也会执行修正而不是直接提示「无需切换」。
 
 **可达性探测**：默认在写入前用 `curl --range 0-0` / `wget --spider` 探测目标镜像（最多 4 条展开后的地址，各 8 秒），任何一条不可达就整体放弃、不修改任何文件；可在工具内取消勾选跳过探测。探测地址只取真正的源地址字段——apt 的 `URIs:` 与 `deb` / `deb-src` 行、yum 的 `baseurl=`，且主机名必须是目标镜像站；注释行里的说明链接（如 Ubuntu `ubuntu.sources` 中的 `help.ubuntu.com`）不会参与探测。
 
@@ -219,7 +219,7 @@
 - 容器终端与端口扫描一样需要额外 exec 通道：堡垒机等单通道会话不支持，会直接返回错误，不会影响现有终端。
 - 容器终端依赖镜像内存在 `sh`（优先 `bash`）；distroless 等无 shell 镜像无法进入。
 - 时间同步覆盖 chrony / ntpd（含 RHEL 的 `ntp` 单元）/ systemd-timesyncd 与 OpenRC 发行版；`chronyc tracking`、`ntpq -pn` 读不到时同步状态与偏差显示为未知。时间源地址只接受 IPv4 / IPv6 / 主机名（字母、数字、`-`、`.`，允许 `[IPv6]` 括号形式），最多 6 个；保存会注释原配置中的时间源行，不做去重之外的合并。Windows OpenSSH、无 `systemctl`/OpenRC 且包管理器未识别的系统只读展示。
-- 软件源切换只覆盖 apt（含 deb822 `.sources`）与 dnf/yum（`.repo` 的 `baseurl` / CentOS 7 `mirrorlist` / EPEL `metalink`）；zypper、apk 与 macOS 只读展示。镜像站按主机名替换，保留原有路径，因此仅适用于镜像站路径与官方一致的发行版仓库；企业内网源、带自定义端口的地址与非标准仓库不会被猜测改写。备份目录 `/etc/rhost/mirror-backup/` 需自行控制权限与清理。
+- 软件源切换只覆盖 apt（含 deb822 `.sources`）与 dnf/yum（`.repo` 的 `baseurl` / CentOS 7 `mirrorlist` / EPEL `metalink`）；zypper、apk 与 macOS 只读展示。镜像站替换主机名，并将发行版主仓库根路径（`/ubuntu` / `/ubuntu-ports` / `/debian` / `/debian-security` 及镜像站的 `/linux/...` 前缀变体）归一化为目标镜像站标准路径，第三方仓库与嵌套路径保留原路径；企业内网源与带自定义端口的地址不会被猜测改写。备份目录 `/etc/rhost/mirror-backup/` 需自行控制权限与清理。
 - 防火墙变更会立即影响线上流量，请在操作前确认规则与来源网段；停用防火墙等于按默认策略暴露端口。
 
 ## 12. 日志

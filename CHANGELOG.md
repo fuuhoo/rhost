@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fixed 404 when switching to mirrors such as Tencent Cloud (`https://mirrors.cloud.tencent.com/linux/ubuntu`)**: mirror switching only replaced the hostname and kept the original path, so an original path of `/linux/ubuntu` produced a non-existent `/linux/ubuntu` on mirrors that only serve `/ubuntu`. Standard Ubuntu / Debian repository roots (`/ubuntu`, `/ubuntu-ports`, `/debian`, `/debian-security` and mirror `/linux/...` prefix variants) are now normalized to the target mirror's canonical root while third-party repo paths (e.g. Docker's) are left alone; re-selecting the already-matching mirror also repairs a non-standard path instead of short-circuiting with "no change needed"
+
 ## [2.24.0] - 2026-12-29
 
 ### Added

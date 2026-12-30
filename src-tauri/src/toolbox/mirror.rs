@@ -433,6 +433,81 @@ fn replace_host(url: &str, new_host: &str) -> Option<String> {
     }
 }
 
+/// 已知的发行版镜像 / 官方源主机：仅对这些主机把 `/linux/ubuntu` 这类带 `linux/`
+/// 前缀的仓库根路径归一化成目标镜像站的标准 `/ubuntu`。
+/// 第三方仓库（如 Docker 的 `download.docker.com/linux/ubuntu`）虽然路径尾部也是
+/// `/linux/ubuntu`，但不能改成镜像站的 Ubuntu 主仓库根路径。
+fn is_known_mirror_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    if presets().iter().any(|p| p.host.eq_ignore_ascii_case(&h)) {
+        return true;
+    }
+    h.ends_with(".archive.ubuntu.com")
+        || matches!(
+            h.as_str(),
+            "archive.ubuntu.com"
+                | "security.ubuntu.com"
+                | "ports.ubuntu.com"
+                | "old-releases.ubuntu.com"
+                | "deb.debian.org"
+                | "security.debian.org"
+                | "ftp.debian.org"
+                | "ftp.cn.debian.org"
+                | "mirrors.tencentyun.com"
+                | "mirrors.tencent.com"
+                | "repo.huaweicloud.com"
+                | "mirrors.sohu.com"
+                | "mirrors.bfsu.edu.cn"
+                | "mirror.sjtu.edu.cn"
+                | "mirrors.sjtug.sjtu.edu.cn"
+                | "mirrors.nju.edu.cn"
+                | "mirrors.hust.edu.cn"
+                | "mirrors.cqu.edu.cn"
+                | "mirrors.lzu.edu.cn"
+                | "mirrors.neusoft.edu.cn"
+        )
+}
+
+/// apt 仓库地址重写：换目标镜像站主机；对 Ubuntu / Debian 发行版主仓库根路径
+/// （含 `/linux/ubuntu`、`/ubuntu-ports`、`/linux/debian-security` 等前缀变体）
+/// 归一化为目标镜像站的标准根路径（如腾讯云只提供 `/ubuntu`，`/linux/ubuntu` 为 404）。
+/// 其余路径（第三方源、嵌套子仓库）保持原样，只换主机名。
+fn replace_apt_url(url: &str, new_host: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let lower = scheme.to_ascii_lowercase();
+    if lower != "http" && lower != "https" {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let orig_host = &rest[..end];
+    let tail = &rest[end..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    let suffix = &tail[path_end..];
+
+    let trailing = if path.ends_with('/') { "/" } else { "" };
+    let trimmed = path.trim_end_matches('/');
+    let canonical: Option<&str> = match trimmed {
+        "/ubuntu" => Some("/ubuntu"),
+        "/ubuntu-ports" => Some("/ubuntu-ports"),
+        "/debian" => Some("/debian"),
+        "/debian-security" => Some("/debian-security"),
+        "/linux/ubuntu" if is_known_mirror_host(orig_host) => Some("/ubuntu"),
+        "/linux/ubuntu-ports" if is_known_mirror_host(orig_host) => Some("/ubuntu-ports"),
+        "/linux/debian" if is_known_mirror_host(orig_host) => Some("/debian"),
+        "/linux/debian-security" if is_known_mirror_host(orig_host) => {
+            Some("/debian-security")
+        }
+        _ => None,
+    };
+
+    match canonical {
+        Some(c) => Some(format!("{scheme}://{new_host}{c}{trailing}{suffix}")),
+        None if path.is_empty() => Some(format!("{scheme}://{new_host}/{suffix}")),
+        None => Some(format!("{scheme}://{new_host}{tail}")),
+    }
+}
+
 fn split_nl(line: &str) -> (&str, &str) {
     if let Some(s) = line.strip_suffix("\r\n") {
         (s, "\r\n")
@@ -475,7 +550,7 @@ fn rewrite_apt(content: &str, host: &str) -> (String, usize) {
             let tokens: Vec<String> = rest
                 .split_whitespace()
                 .map(|tok| {
-                    if let Some(next) = replace_host(tok, host) {
+                    if let Some(next) = replace_apt_url(tok, host) {
                         if next != tok {
                             hits += 1;
                         }
@@ -501,7 +576,7 @@ fn rewrite_apt(content: &str, host: &str) -> (String, usize) {
             let mut hits = 0usize;
             for token in parts.iter_mut().skip(1) {
                 if is_http_url(token) {
-                    if let Some(next) = replace_host(token, host) {
+                    if let Some(next) = replace_apt_url(token, host) {
                         if &next != token {
                             *token = next;
                             hits += 1;
@@ -1014,5 +1089,47 @@ FILES 2
         let files = vec![("/etc/apt/sources.list".to_string(), rewritten)];
         let urls = concrete_probe_urls(&files, "x86_64", "24", "mirrors.aliyun.com");
         assert_eq!(urls, vec!["http://mirrors.aliyun.com/ubuntu"]);
+    }
+
+    #[test]
+    fn normalizes_linux_ubuntu_prefix_to_target_root() {
+        // 用户报错：原路径 /linux/ubuntu 换腾讯云后变成 /linux/ubuntu（404），应为 /ubuntu
+        let tencent = "mirrors.cloud.tencent.com";
+        assert_eq!(
+            replace_apt_url("https://mirrors.huaweicloud.com/linux/ubuntu", tencent),
+            Some("https://mirrors.cloud.tencent.com/ubuntu".to_string())
+        );
+        assert_eq!(
+            replace_apt_url("http://mirrors.ustc.edu.cn/linux/ubuntu/?x=1", tencent),
+            Some("http://mirrors.cloud.tencent.com/ubuntu/?x=1".to_string())
+        );
+        assert_eq!(
+            replace_apt_url("https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports", tencent),
+            Some("https://mirrors.cloud.tencent.com/ubuntu-ports".to_string())
+        );
+        assert_eq!(
+            replace_apt_url("https://security.debian.org/linux/debian-security", tencent),
+            Some("https://mirrors.cloud.tencent.com/debian-security".to_string())
+        );
+
+        // 目标机本身已是腾讯云但路径是坏的，再次选择腾讯云也能被修正
+        let src = "Types: deb\nURIs: https://mirrors.cloud.tencent.com/linux/ubuntu/\nSuites: noble\n";
+        let (out, changed) = rewrite_apt(src, tencent);
+        assert_eq!(changed, 1);
+        assert!(out.contains("URIs: https://mirrors.cloud.tencent.com/ubuntu/\n"));
+
+        // Docker 官方源路径也叫 /linux/ubuntu，但主机不是发行版镜像站，不能把路径改成主仓库
+        let docker = "deb https://download.docker.com/linux/ubuntu noble stable\n";
+        let (out, _) = rewrite_apt(docker, tencent);
+        assert!(out.contains("https://mirrors.cloud.tencent.com/linux/ubuntu noble stable"));
+    }
+
+    #[test]
+    fn probe_urls_use_normalized_tencent_root() {
+        let src = "Types: deb\nURIs: https://mirrors.huaweicloud.com/linux/ubuntu/\nSuites: noble\n";
+        let (rewritten, _) = rewrite_apt(src, "mirrors.cloud.tencent.com");
+        let files = vec![("/etc/apt/sources.list.d/ubuntu.sources".to_string(), rewritten)];
+        let urls = concrete_probe_urls(&files, "x86_64", "24", "mirrors.cloud.tencent.com");
+        assert_eq!(urls, vec!["https://mirrors.cloud.tencent.com/ubuntu/"]);
     }
 }
