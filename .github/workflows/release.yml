@@ -22,10 +22,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS 用 Intel 池 macos-15-intel（arm64 的 macos-latest/macos-15 近期均排队满
-        # 15 分钟无 runner 接单被取消；macos-13/14 已退役）。Intel runner 上通过
-        # --target aarch64-apple-darwin 交叉编译，产物仍是 Apple Silicon 原生 arm64 dmg。
-        os: [macos-15-intel, ubuntu-22.04, windows-latest]
+        # macOS 用 macos-15（arm64 原生）：避开 macos-latest 当前指向的 macOS 26 池。
+        # 若 GitHub 托管 macOS runner 持续排队 15 分钟未接单被取消，流水线不阻塞发布，
+        # 可在本机 Mac 执行 `npm run tauri build` 后把 dmg 上传到对应 Release。
+        os: [macos-15, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60  # 首次无缓存构建可能 30-60min，卡死时及时止损
     # macOS 托管 runner 排队失败不阻塞发布：产物缺失时 Release 里就没有
@@ -62,10 +62,6 @@ jobs:
             libayatana-appindicator3-dev librsvg2-dev patchelf \
             libdbus-1-dev pkg-config
 
-      - name: Add macOS aarch64 target
-        if: runner.os == 'macOS'
-        run: rustup target add aarch64-apple-darwin
-
       # beforeBuildCommand 会在 frontend/ 里跑 npm run build（含 vue-tsc 类型检查）
       - name: Install frontend deps
         working-directory: frontend
@@ -78,7 +74,6 @@ jobs:
           projectPath: src-tauri
           tagName: ''
           includeUpdaterJson: false
-          args: ${{ runner.os == 'macOS' && '--target aarch64-apple-darwin' || '' }}
 
       # build 产物上传 workflow artifact；tag 触发时由 release job 下载后统一挂载到 Release
       # upload-artifact 必须用 v6：v5 仍声明 node20，会被强制跑 Node 24 并报警告
@@ -89,8 +84,6 @@ jobs:
           path: |
             src-tauri/target/release/bundle/dmg/*.dmg
             src-tauri/target/release/bundle/macos/*.app
-            src-tauri/target/*/release/bundle/dmg/*.dmg
-            src-tauri/target/*/release/bundle/macos/*.app
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/deb/*.deb
